@@ -8,7 +8,6 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
-use url::Url;
 
 const RESERVED_KEY_PARTS: [&str; 5] = ["script", "eval", "javascript", "redirect", "url"];
 const CREDENTIAL_KEY_PARTS: [&str; 6] = [
@@ -117,7 +116,26 @@ pub fn extract_json_path<'a>(payload: &'a Value, path: &str) -> Option<&'a Value
 }
 
 fn has_scheme(s: &str) -> bool {
-    Url::parse(s).is_ok()
+    let low = s.trim().to_ascii_lowercase();
+    if low.contains("://") {
+        return true;
+    }
+    matches!(
+        low.split_once(':').map(|(scheme, _)| scheme),
+        Some(
+            "http"
+                | "https"
+                | "javascript"
+                | "vbscript"
+                | "data"
+                | "file"
+                | "mailto"
+                | "ftp"
+                | "ws"
+                | "wss"
+                | "ssh"
+        )
+    )
 }
 
 fn as_object<'a>(val: Option<&'a Value>, label: &str) -> Result<&'a Map<String, Value>> {
@@ -125,13 +143,45 @@ fn as_object<'a>(val: Option<&'a Value>, label: &str) -> Result<&'a Map<String, 
         .ok_or_else(|| PlanInputError(format!("{label} must be an object")))
 }
 
+fn key_tokens(key: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in key.chars() {
+        if ch == '_' || ch == '-' || ch == '.' || ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(cur.to_lowercase());
+                cur.clear();
+            }
+        } else if ch.is_uppercase()
+            && !cur.is_empty()
+            && cur.chars().last().is_some_and(|c| c.is_lowercase())
+        {
+            tokens.push(cur.to_lowercase());
+            cur.clear();
+            cur.push(ch);
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur.to_lowercase());
+    }
+    tokens
+}
+
+fn has_reserved_key_part(key: &str) -> bool {
+    let tokens = key_tokens(key);
+    tokens
+        .iter()
+        .any(|t| RESERVED_KEY_PARTS.contains(&t.as_str()))
+}
+
 fn check_keys(obj: &Map<String, Value>, allowed: &[&str], label: &str) -> Result<()> {
     let set: HashSet<&str> = allowed.iter().copied().collect();
     let mut unknown: Vec<&String> = obj.keys().filter(|k| !set.contains(k.as_str())).collect();
     unknown.sort();
     if let Some(key) = unknown.first() {
-        let low = key.to_lowercase();
-        if RESERVED_KEY_PARTS.iter().any(|p| low.contains(p)) || key.starts_with('$') {
+        if has_reserved_key_part(key) || key.starts_with('$') {
             return fail(format!("{label} contains a forbidden field"));
         }
         return fail(format!("{label} contains an unknown field"));
@@ -433,10 +483,10 @@ fn validate_body_value(val: &Value, label: &str, depth: usize) -> Result<Value> 
                 non_empty_string(Some(&Value::String(k.clone())), &format!("{label} key"))?;
                 let low = k.to_lowercase();
                 if k.starts_with('$')
-                    || RESERVED_KEY_PARTS.iter().any(|p| low.contains(p))
+                    || has_reserved_key_part(k)
                     || CREDENTIAL_KEY_PARTS.iter().any(|p| low.contains(p))
                 {
-                    return fail(format!("{label} contains a forbidden field"));
+                    return fail(format!("{label}.{k} contains a forbidden field"));
                 }
                 out.insert(
                     k.clone(),
@@ -460,10 +510,10 @@ fn validate_query(val: Option<&Value>, label: &str) -> Result<Map<String, Value>
         non_empty_string(Some(&Value::String(k.clone())), &format!("{label} key"))?;
         let low = k.to_lowercase();
         if k.starts_with('$')
-            || RESERVED_KEY_PARTS.iter().any(|p| low.contains(p))
+            || has_reserved_key_part(k)
             || CREDENTIAL_KEY_PARTS.iter().any(|p| low.contains(p))
         {
-            return fail(format!("{label} contains a forbidden field"));
+            return fail(format!("{label}.{k} contains a forbidden field"));
         }
         out.insert(
             k.clone(),

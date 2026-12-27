@@ -468,18 +468,18 @@ where
             }
             let spec_doc = match load_spec(&spec) {
                 Ok(v) => v,
-                Err(_) => {
-                    return cli_err(
-                        "invalid plan specification; check local JSON and schema constraints",
-                    )
+                Err(e) => {
+                    return cli_err(&format!(
+                        "invalid plan specification ({e}); check local JSON and schema constraints"
+                    ))
                 }
             };
             let result = match review_plan(&spec_doc) {
                 Ok(v) => v,
-                Err(_) => {
-                    return cli_err(
-                        "invalid plan specification; check local JSON and schema constraints",
-                    )
+                Err(e) => {
+                    return cli_err(&format!(
+                        "invalid plan specification ({e}); check local JSON and schema constraints"
+                    ))
                 }
             };
             let md = format!("{}\n", review_markdown_lang(&result, lang));

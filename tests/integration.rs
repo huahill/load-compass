@@ -306,6 +306,14 @@ fn l1_l2_l3_examples_plan_review_and_safety_gates() {
     bad_step_hdr["scenarios"][0]["steps"][0]["headers"] = json!({"X-Api-Token": "plain"});
     assert!(validate_spec_doc(&bad_step_hdr).is_err());
 
+    // Normal business body fields like `description` / `subscription` are allowed,
+    // while token-matched script/eval fields remain forbidden.
+    let mut desc_body = read_json_file(&repo_root().join("examples/l2-write-plan.example.json"));
+    desc_body["scenarios"][0]["steps"][0]["body"]["description"] = json!("lc-run:{{run_id}}");
+    assert!(validate_spec_doc(&desc_body).is_ok());
+    desc_body["scenarios"][0]["steps"][0]["body"]["inlineScript"] = json!("alert(1)");
+    assert!(validate_spec_doc(&desc_body).is_err());
+
     let mut bad_env = read_json_file(&repo_root().join("examples/l1.1-plan.example.json"));
     bad_env["scenarios"][0]["headers_from_env"] = json!({"Authorization": "AWS_SECRET_KEY"});
     assert!(validate_spec_doc(&bad_env).is_err());
