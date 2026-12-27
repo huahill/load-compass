@@ -98,6 +98,8 @@ details.sub-details{background:#f8fbfc;border:1px solid #dce5ea;border-radius:10
 details.sub-details summary{cursor:pointer;font-weight:600;color:#2c4a60;font-size:13.5px;list-style:none;display:flex;justify-content:space-between;align-items:center}
 details.sub-details summary::-webkit-details-marker{display:none}
 details.sub-details[open] summary{padding-bottom:8px;border-bottom:1px solid #e5edf1;margin-bottom:8px}
+.step-trace-card{background:#fff;border:1px solid #dce5ea;border-radius:12px;padding:14px 16px;margin-top:12px}
+.step-trace-card .pane{border:none;padding:4px 0 0;margin-top:6px}
 footer{margin-top:24px}
 @media(max-width:720px){section,.tri-grid,.layers-grid,.subchecks{grid-template-columns:1fr}main{padding:15px}}
 @media print{article,.pane,.hero,.layer-card,.bar-card{break-inside:avoid}main{padding:0}td,th{font-size:11px;padding:5px}}
@@ -1340,42 +1342,131 @@ fn render_trace_breakdown_panel(facts: &Value, lang: Lang) -> String {
             )
         };
 
-        let mut primary_rows = String::new();
-        let mut extra_rows = String::new();
-        let mut extra_count: usize = 0;
-        let mut extra_max_ms: f64 = 0.0;
-        for (idx, sp) in top_spans.iter().take(15).enumerate() {
-            let sh = sp["share_of_trace_avg"].as_f64().unwrap_or(0.0);
-            let n1 = sp["n_plus_one_suspect"].as_bool().unwrap_or(false);
-            if idx < 5 || sh >= 0.02 || n1 {
-                primary_rows.push_str(&render_span_row(sp));
-            } else {
-                extra_rows.push_str(&render_span_row(sp));
-                extra_count += 1;
-                extra_max_ms =
-                    extra_max_ms.max(sp["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0));
-            }
-        }
-        let extra_html = if extra_count > 0 {
-            format!(
-                r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><div class="pane"><table class="wrap"><thead>{}</thead><tbody>{extra_rows}</tbody></table></div></details>"#,
-                escape_html(&i18n::rpt_trace_more_spans_summary(
-                    extra_count,
-                    &fmt_1dp(Some(extra_max_ms)),
-                    lang
-                )),
-                i18n::rpt("app_toggle", lang),
-                i18n::rpt("trace_cols", lang),
-            )
-        } else {
-            String::new()
-        };
+        let mut step_groups: Vec<(&str, &Vec<Value>)> = tb
+            .get("by_step")
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        let arr = v.as_array()?;
+                        if arr.is_empty() {
+                            None
+                        } else {
+                            Some((k.as_str(), arr))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        step_groups.sort_by(|a, b| {
+            let ta = a.1[0]["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0);
+            let tb_v = b.1[0]["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0);
+            tb_v.total_cmp(&ta)
+        });
 
-        html.push_str(&format!(
-            r#"<h2>{}</h2>{bar_html}<div class="pane"><table class="wrap"><thead>{}</thead><tbody>{primary_rows}</tbody></table></div>{extra_html}"#,
-            i18n::rpt("trace_heading", lang),
-            i18n::rpt("trace_cols", lang),
-        ));
+        if step_groups.len() >= 2 {
+            let mut step_trace_counts: HashMap<&str, usize> = HashMap::new();
+            for tr in traces {
+                if tr["found"].as_bool() == Some(true) {
+                    if let Some(st) = tr["step"].as_str() {
+                        *step_trace_counts.entry(st).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut step_cards = String::new();
+            for (step_name, spans) in &step_groups {
+                let tr_cnt = step_trace_counts
+                    .get(step_name)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        spans
+                            .first()
+                            .and_then(|s| s["trace_count"].as_u64())
+                            .unwrap_or(1) as usize
+                    });
+                let top0 = &spans[0];
+                let top_ms = fmt_val_1(&top0["total_ms_per_trace_avg"]);
+                let top_sh = pct(top0["share_of_trace_avg"].as_f64());
+
+                let mut primary_rows = String::new();
+                let mut extra_rows = String::new();
+                let mut extra_count: usize = 0;
+                let mut extra_max_ms: f64 = 0.0;
+                for (idx, sp) in spans.iter().take(15).enumerate() {
+                    let sh = sp["share_of_trace_avg"].as_f64().unwrap_or(0.0);
+                    let n1 = sp["n_plus_one_suspect"].as_bool().unwrap_or(false);
+                    if idx < 3 || sh >= 0.02 || n1 {
+                        primary_rows.push_str(&render_span_row(sp));
+                    } else {
+                        extra_rows.push_str(&render_span_row(sp));
+                        extra_count += 1;
+                        extra_max_ms =
+                            extra_max_ms.max(sp["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0));
+                    }
+                }
+                let extra_html = if extra_count > 0 {
+                    format!(
+                        r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><div class="pane"><table class="wrap"><thead>{}</thead><tbody>{extra_rows}</tbody></table></div></details>"#,
+                        escape_html(&i18n::rpt_trace_step_more_summary(
+                            step_name,
+                            extra_count,
+                            &fmt_1dp(Some(extra_max_ms)),
+                            lang
+                        )),
+                        i18n::rpt("app_toggle", lang),
+                        i18n::rpt("trace_cols", lang),
+                    )
+                } else {
+                    String::new()
+                };
+                step_cards.push_str(&format!(
+                    r#"<div class="step-trace-card">{}<div class="pane"><table class="wrap"><thead>{}</thead><tbody>{primary_rows}</tbody></table></div>{extra_html}</div>"#,
+                    i18n::rpt_trace_step_hdr(&escape_html(step_name), tr_cnt, &top_ms, &top_sh, lang),
+                    i18n::rpt("trace_cols", lang),
+                ));
+            }
+            html.push_str(&format!(
+                r#"<h2>{}</h2>{bar_html}{step_cards}"#,
+                i18n::rpt("trace_heading", lang),
+            ));
+        } else {
+            let mut primary_rows = String::new();
+            let mut extra_rows = String::new();
+            let mut extra_count: usize = 0;
+            let mut extra_max_ms: f64 = 0.0;
+            for (idx, sp) in top_spans.iter().take(15).enumerate() {
+                let sh = sp["share_of_trace_avg"].as_f64().unwrap_or(0.0);
+                let n1 = sp["n_plus_one_suspect"].as_bool().unwrap_or(false);
+                if idx < 5 || sh >= 0.02 || n1 {
+                    primary_rows.push_str(&render_span_row(sp));
+                } else {
+                    extra_rows.push_str(&render_span_row(sp));
+                    extra_count += 1;
+                    extra_max_ms =
+                        extra_max_ms.max(sp["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0));
+                }
+            }
+            let extra_html = if extra_count > 0 {
+                format!(
+                    r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><div class="pane"><table class="wrap"><thead>{}</thead><tbody>{extra_rows}</tbody></table></div></details>"#,
+                    escape_html(&i18n::rpt_trace_more_spans_summary(
+                        extra_count,
+                        &fmt_1dp(Some(extra_max_ms)),
+                        lang
+                    )),
+                    i18n::rpt("app_toggle", lang),
+                    i18n::rpt("trace_cols", lang),
+                )
+            } else {
+                String::new()
+            };
+
+            html.push_str(&format!(
+                r#"<h2>{}</h2>{bar_html}<div class="pane"><table class="wrap"><thead>{}</thead><tbody>{primary_rows}</tbody></table></div>{extra_html}"#,
+                i18n::rpt("trace_heading", lang),
+                i18n::rpt("trace_cols", lang),
+            ));
+        }
     } else {
         html.push_str(&format!(
             r#"<h2>{}</h2><aside>{}</aside>"#,

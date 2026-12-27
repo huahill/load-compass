@@ -2177,6 +2177,39 @@ pub fn rpt_trace_more_spans_summary(extra_count: usize, max_ms: &str, lang: Lang
     }
 }
 
+pub fn rpt_trace_step_hdr(
+    step_esc: &str,
+    trace_count: usize,
+    top_ms: &str,
+    top_share: &str,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!(
+            r#"<div class="line"><div><strong>Endpoint <code>{step_esc}</code></strong> <span class="badge">{trace_count} slow trace(s)</span></div><small>Top span {top_ms} ms ({top_share})</small></div>"#
+        ),
+        Lang::Zh => format!(
+            r#"<div class="line"><div><strong>接口 <code>{step_esc}</code></strong> <span class="badge">命中 {trace_count} 条慢链路</span></div><small>最慢 Span 占单请求 {top_ms} ms（{top_share}）</small></div>"#
+        ),
+    }
+}
+
+pub fn rpt_trace_step_more_summary(
+    step: &str,
+    extra_count: usize,
+    max_ms: &str,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!(
+            "Show {extra_count} remaining low-latency span(s) for {step} (each <= {max_ms} ms)"
+        ),
+        Lang::Zh => {
+            format!("展开 {step} 其余 {extra_count} 个低耗时 Span（单请求累计均 <= {max_ms} ms）")
+        }
+    }
+}
+
 pub fn rpt_trace_samples_summary(count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!(

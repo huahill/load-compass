@@ -2200,6 +2200,8 @@ fn w3c_traceparent_injection_tempo_jaeger_zipkin_parsing_and_diagnose_report_e2e
     let diag_dir = tmp.path().join("diag-traced");
     let diag_code = run_from_args([
         "lc",
+        "--lang",
+        "en",
         "diagnose",
         "--execution",
         run_dir.join("execution.json").to_str().unwrap(),
@@ -2259,6 +2261,80 @@ fn w3c_traceparent_injection_tempo_jaeger_zipkin_parsing_and_diagnose_report_e2e
     assert_safe_html(&html_zh);
     assert!(html_zh.contains("分布式链路内部 Span 拆解"));
     assert!(html_zh.contains("疑似 N+1"));
+
+    // 4b. Multi-endpoint `by_step` renders per-endpoint `.step-trace-card` sections (EN + ZH)
+    let mut multi_diag = diag_doc.clone();
+    multi_diag["facts"]["trace_breakdown"]["by_step"] = json!({
+        "list-envs": [
+            {
+                "operation": "POST /downstream/env-pipelines",
+                "kind": "http_client",
+                "peer": "ci-svc",
+                "trace_count": 10,
+                "avg_calls_per_trace": 1.0,
+                "p50_ms": 1850.0,
+                "p95_ms": 1920.0,
+                "total_ms_per_trace_avg": 1909.6,
+                "share_of_trace_avg": 0.97,
+                "n_plus_one_suspect": false
+            }
+        ],
+        "env-detail": [
+            {
+                "operation": "POST /downstream/env-pipelines",
+                "kind": "http_client",
+                "peer": "ci-svc",
+                "trace_count": 2,
+                "avg_calls_per_trace": 1.0,
+                "p50_ms": 1950.0,
+                "p95_ms": 1960.0,
+                "total_ms_per_trace_avg": 1956.6,
+                "share_of_trace_avg": 0.977,
+                "n_plus_one_suspect": false
+            },
+            {
+                "operation": "EnvMapper.selectDetail",
+                "kind": "db",
+                "trace_count": 2,
+                "avg_calls_per_trace": 1.0,
+                "p50_ms": 6.2,
+                "p95_ms": 7.1,
+                "total_ms_per_trace_avg": 6.5,
+                "share_of_trace_avg": 0.003,
+                "n_plus_one_suspect": false
+            }
+        ]
+    });
+    let html_multi_en =
+        loadcompass::report::render_diagnosis_lang(&multi_diag, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_multi_en);
+    assert_eq!(
+        html_multi_en.matches(r#"class="step-trace-card""#).count(),
+        2
+    );
+    assert!(html_multi_en.contains("Endpoint <code>env-detail</code>"));
+    assert!(html_multi_en.contains("Endpoint <code>list-envs</code>"));
+    assert!(
+        html_multi_en
+            .find("Endpoint <code>env-detail</code>")
+            .unwrap()
+            < html_multi_en
+                .find("Endpoint <code>list-envs</code>")
+                .unwrap()
+    );
+    assert!(!html_multi_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let html_multi_zh =
+        loadcompass::report::render_diagnosis_lang(&multi_diag, None, loadcompass::i18n::Lang::Zh);
+    assert_safe_html(&html_multi_zh);
+    assert_eq!(
+        html_multi_zh.matches(r#"class="step-trace-card""#).count(),
+        2
+    );
+    assert!(html_multi_zh.contains("接口 <code>env-detail</code>"));
+    assert!(html_multi_zh.contains("接口 <code>list-envs</code>"));
 
     // 5. `lc diagnose` without `--traces` still exposes captured slow_traces + hint in HTML
     let diag_no_tr = tmp.path().join("diag-no-traces");
