@@ -130,8 +130,8 @@ See [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.j
 
 Declare `"level": "L2"` and an `"isolation"` contract:
 1. **6 Isolation Domains**: `credentials`, `database`, `cache`, `queue`, `scheduler`, `external_calls` — each must be `"isolated"`, `"mock"`, or `"blocked"` (`"shared"` or `"unknown"` is blocked).
-2. **Pre-flight Misrouting Probe** (`isolation.misrouting_probe`): sent *without* `marker_header` before load starts; must return an expected `4xx` status or execution aborts with zero load.
-3. **Declarative Write & Async Polling**: steps support safe JSON `body` templates (`{{run_id}}`, `{{iter}}`, `{{vu}}`, `{{extracted.<var>}}`), `extract` JSON paths, and `poll` (with `done_values`, `failed_values`, `timeout_ms`, and optional `cancel`).
+2. **Pre-flight Misrouting Probe** (`isolation.misrouting_probe`): sent *without* `marker_header` before load starts (supports safe non-credential `headers` such as `Idempotency-Key`); must return an expected `4xx` status or execution aborts with zero load.
+3. **Declarative Write, Safe Dynamic Headers & Async Polling**: steps support safe JSON `body` templates and non-credential `headers` templates (e.g. `"Idempotency-Key": "lc-{{run_id}}-{{iter}}"` — credential headers/values remain strictly forbidden and must use `headers_from_env` with `LC_*`), `extract` JSON paths, and `poll` (with `done_values`, `failed_values`, `timeout_ms`, and optional `cancel`).
 4. **Dual Accounting & Auto-Cleanup**: tracks `lc_submit_ok` / `lc_submit_duration_ms` separately from `lc_terminal_ok` / `lc_completion_duration_ms` (`--max-terminal-failure-rate` stop guard), drains in-flight tasks via `gracefulStop`, runs `isolation.cleanup` in `finally`, and verifies zero leftover records via `isolation.residue_check`.
 
 ---

@@ -19,13 +19,28 @@ const CREDENTIAL_KEY_PARTS: [&str; 6] = [
     "cookie",
     "credential",
 ];
-const FORBIDDEN_HEADERS: [&str; 6] = [
+const CREDENTIAL_HEADER_PARTS: [&str; 12] = [
+    "token",
+    "secret",
+    "password",
+    "authorization",
+    "cookie",
+    "credential",
+    "bearer",
+    "apikey",
+    "api-key",
+    "api_key",
+    "session",
+    "jwt",
+];
+const FORBIDDEN_HEADERS: [&str; 7] = [
     "host",
     "content-length",
     "transfer-encoding",
     "connection",
     "upgrade",
     "proxy-connection",
+    "proxy-authorization",
 ];
 const ISOLATION_DOMAINS: [&str; 6] = [
     "credentials",
@@ -286,6 +301,63 @@ fn validate_placeholders(
         return fail(format!("{label} contains malformed placeholder syntax"));
     }
     Ok(refs)
+}
+
+fn validate_safe_headers(
+    val: &Value,
+    label: &str,
+    allow_placeholders: bool,
+    allow_extracted: bool,
+    allow_iter: bool,
+) -> Result<BTreeMap<String, String>> {
+    let mapping = as_object(Some(val), label)?;
+    if mapping.len() > MAX_HEADERS {
+        return fail(format!("{label} exceeds the maximum header count"));
+    }
+    let mut seen_lower = HashSet::new();
+    let mut out = BTreeMap::new();
+    for (hdr, raw_v) in mapping {
+        if !header_name_ok(hdr) {
+            return fail(format!("{label} contains an invalid HTTP header name"));
+        }
+        let low = hdr.to_lowercase();
+        if FORBIDDEN_HEADERS.contains(&low.as_str())
+            || CREDENTIAL_HEADER_PARTS.iter().any(|p| low.contains(p))
+        {
+            return fail(format!(
+                "{label}.{hdr} is forbidden in static/template headers (use headers_from_env with LC_* for credentials)"
+            ));
+        }
+        if !seen_lower.insert(low) {
+            return fail(format!("{label} contains duplicate HTTP header names"));
+        }
+        let val_s = raw_v
+            .as_str()
+            .ok_or_else(|| PlanInputError(format!("{label}.{hdr} must be a non-empty string")))?;
+        if val_s.is_empty() || val_s.len() > 256 || val_s.chars().any(|c| c.is_control()) {
+            return fail(format!("{label}.{hdr} has an invalid header value"));
+        }
+        let vlow = val_s.to_lowercase();
+        if CREDENTIAL_HEADER_PARTS.iter().any(|p| vlow.contains(p)) {
+            return fail(format!(
+                "{label}.{hdr} contains sensitive text (use headers_from_env with LC_*)"
+            ));
+        }
+        if allow_placeholders {
+            validate_placeholders(
+                val_s,
+                &format!("{label}.{hdr}"),
+                allow_extracted,
+                allow_iter,
+            )?;
+        } else if val_s.contains("{{") || val_s.contains("}}") {
+            return fail(format!(
+                "{label}.{hdr} placeholders are only supported in L2/L3 plans"
+            ));
+        }
+        out.insert(hdr.clone(), val_s.to_string());
+    }
+    Ok(out)
 }
 
 fn validate_headers_from_env(val: &Value, label: &str) -> Result<BTreeMap<String, String>> {
@@ -595,7 +667,7 @@ fn validate_poll(val: &Value, label: &str) -> Result<Value> {
         let cmap = as_object(Some(cv), &format!("{label}.cancel"))?;
         check_keys(
             cmap,
-            &["method", "path", "body"],
+            &["method", "path", "headers", "body"],
             &format!("{label}.cancel"),
         )?;
         let cm =
@@ -606,6 +678,13 @@ fn validate_poll(val: &Value, label: &str) -> Result<Value> {
         let cp = relative_path(cmap.get("path"), &format!("{label}.cancel.path"))?;
         validate_placeholders(&cp, &format!("{label}.cancel.path"), true, true)?;
         let mut cobj = json!({"method": cm, "path": cp});
+        if let Some(ch) = cmap.get("headers").filter(|v| !v.is_null()) {
+            let hdrs =
+                validate_safe_headers(ch, &format!("{label}.cancel.headers"), true, true, true)?;
+            if !hdrs.is_empty() {
+                cobj["headers"] = json!(hdrs);
+            }
+        }
         if let Some(cb) = cmap.get("body").filter(|v| !v.is_null()) {
             cobj["body"] = validate_body_value(cb, &format!("{label}.cancel.body"), 0)?;
         }
@@ -667,7 +746,14 @@ fn validate_isolation(val: &Value, label: &str) -> Result<Value> {
         let pmap = as_object(Some(pv), &format!("{label}.misrouting_probe"))?;
         check_keys(
             pmap,
-            &["method", "path", "query", "body", "expect_status"],
+            &[
+                "method",
+                "path",
+                "query",
+                "headers",
+                "body",
+                "expect_status",
+            ],
             &format!("{label}.misrouting_probe"),
         )?;
         let pm = non_empty_string(
@@ -692,6 +778,18 @@ fn validate_isolation(val: &Value, label: &str) -> Result<Value> {
             499,
         )?;
         let mut pobj = json!({"method": pm, "path": pp, "query": pq, "expect_status": pe});
+        if let Some(ph) = pmap.get("headers").filter(|v| !v.is_null()) {
+            let hdrs = validate_safe_headers(
+                ph,
+                &format!("{label}.misrouting_probe.headers"),
+                true,
+                false,
+                false,
+            )?;
+            if !hdrs.is_empty() {
+                pobj["headers"] = json!(hdrs);
+            }
+        }
         if let Some(pb) = pmap.get("body").filter(|v| !v.is_null()) {
             pobj["body"] = validate_body_value(pb, &format!("{label}.misrouting_probe.body"), 0)?;
         }
@@ -702,7 +800,14 @@ fn validate_isolation(val: &Value, label: &str) -> Result<Value> {
         let cmap = as_object(Some(cv), &format!("{label}.cleanup"))?;
         check_keys(
             cmap,
-            &["method", "path", "query", "body", "expect_status"],
+            &[
+                "method",
+                "path",
+                "query",
+                "headers",
+                "body",
+                "expect_status",
+            ],
             &format!("{label}.cleanup"),
         )?;
         let cm = non_empty_string(cmap.get("method"), &format!("{label}.cleanup.method"))?
@@ -721,6 +826,13 @@ fn validate_isolation(val: &Value, label: &str) -> Result<Value> {
             299,
         )?;
         let mut cobj = json!({"method": cm, "path": cp, "query": cq, "expect_status": ce});
+        if let Some(ch) = cmap.get("headers").filter(|v| !v.is_null()) {
+            let hdrs =
+                validate_safe_headers(ch, &format!("{label}.cleanup.headers"), true, false, false)?;
+            if !hdrs.is_empty() {
+                cobj["headers"] = json!(hdrs);
+            }
+        }
         if let Some(cb) = cmap.get("body").filter(|v| !v.is_null()) {
             cobj["body"] = validate_body_value(cb, &format!("{label}.cleanup.body"), 0)?;
         }
@@ -964,6 +1076,7 @@ fn validate_step(val: &Value, label: &str, selection: &str, level: &str) -> Resu
             "assertions",
             "evidence",
             "weight",
+            "headers",
             "headers_from_env",
             "body",
             "extract",
@@ -1028,6 +1141,16 @@ fn validate_step(val: &Value, label: &str, selection: &str, level: &str) -> Resu
         None
     };
 
+    let safe_headers = match map.get("headers").filter(|v| !v.is_null()) {
+        Some(v) => validate_safe_headers(
+            v,
+            &format!("{label}.headers"),
+            is_write_lvl,
+            is_write_lvl,
+            is_write_lvl,
+        )?,
+        None => BTreeMap::new(),
+    };
     let headers = match map.get("headers_from_env").filter(|v| !v.is_null()) {
         Some(v) => validate_headers_from_env(v, &format!("{label}.headers_from_env"))?,
         None => BTreeMap::new(),
@@ -1044,6 +1167,9 @@ fn validate_step(val: &Value, label: &str, selection: &str, level: &str) -> Resu
     });
     if let Some(w) = weight {
         out["weight"] = json!(w);
+    }
+    if !safe_headers.is_empty() {
+        out["headers"] = json!(safe_headers);
     }
     if !headers.is_empty() {
         out["headers_from_env"] = json!(headers);

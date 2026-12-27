@@ -126,12 +126,12 @@ lc collect \
 
 ## 4. L2 · 隔离写入与异步任务验证
 
-完整示例见 [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.json)。
+完整示例见 [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.json)，跨项目通用接入与三端点隔离契约见 [L2/L3 隔离写入与全链路标准化手册](../../skills/load-compass/references/l2-l3-playbook.md)。
 
 顶层声明 `"level": "L2"` 与 `"isolation"` 契约：
 1. **六域隔离声明**：`credentials`、`database`、`cache`、`queue`、`scheduler`、`external_calls` 全部必须为 `isolated`、`mock` 或 `blocked`（出现 `shared` 或 `unknown` 立即阻断）。
-2. **发压前防误路由探针**（`isolation.misrouting_probe`）：发压前发送不带 `marker_header` 的探测写入，未返回预期 `4xx` 拒绝则零发压中止。
-3. **声明式写入与异步轮询**：支持安全 JSON 请求体占位符（`{{run_id}}`、`{{iter}}`、`{{vu}}`、`{{extracted.<var>}}`）、`extract` 响应提取与 `poll` 状态轮询（含 `done_values`、`failed_values`、`timeout_ms` 与可选 `cancel`）。
+2. **发压前防误路由探针**（`isolation.misrouting_probe`）：发压前发送不带 `marker_header` 的探测写入（支持配置非凭据 `headers` 如 `Idempotency-Key`），未返回预期 `4xx` 拒绝则零发压中止。
+3. **声明式写入、动态幂等头与异步轮询**：步骤支持安全 JSON 请求体与非凭据 `headers` 模板（例如 `"Idempotency-Key": "lc-{{run_id}}-{{iter}}"`，严禁凭据头名或敏感值，鉴权仍统一走 `headers_from_env` + `LC_*`）、`extract` 响应提取与 `poll` 状态轮询（含 `done_values`、`failed_values`、`timeout_ms` 与可选 `cancel`）。
 4. **双口径统计与自动清理**：独立统计 `lc_submit_ok` / `lc_submit_duration_ms` 与 `lc_terminal_ok` / `lc_completion_duration_ms`（支持 `--max-terminal-failure-rate` 自动停测），通过 `gracefulStop` 排空在途任务，在 `finally` 中自动调用 `isolation.cleanup` 并以 `isolation.residue_check` 核验残留归零。
 
 ---

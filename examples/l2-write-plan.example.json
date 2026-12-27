@@ -28,6 +28,9 @@
     "misrouting_probe": {
       "method": "POST",
       "path": "/jobs",
+      "headers": {
+        "Idempotency-Key": "lc-{{run_id}}-probe"
+      },
       "body": {
         "kind": "probe"
       },
@@ -54,6 +57,9 @@
           "method": "POST",
           "path": "/jobs",
           "effect": "async",
+          "headers": {
+            "Idempotency-Key": "lc-{{run_id}}-{{iter}}"
+          },
           "body": {
             "run": "{{run_id}}",
             "seq": "{{iter}}"

@@ -1,0 +1,80 @@
+# LoadCompass · L2 / L3 隔离写入与全链路标准化手册
+
+本手册给出**任何微服务（Java / Go / Node / Python / Rust）**可直接复用的 L2（隔离写入与异步任务）与 L3（多服务全链路）开箱即用接入方案。所有路径与名称均为合成示例，严禁指向生产或共享环境。
+
+---
+
+## 一、三端点通用隔离契约（跨项目复用，业务代码零侵入或极低侵入）
+
+LoadCompass 的 L2 / L3 只依赖标准 HTTP 契约，背后可由 **K8s 压测网关/Sidecar**、**共享公共 Starter** 或 **服务内 `@Profile("loadtest")` 薄适配层** 任意一种方式实现：
+
+| 契约能力 | 协议约定 | 预期行为 |
+| --- | --- | --- |
+| **1. 防误路由门禁**（`misrouting_probe`） | 对写接口发一笔**不带 `X-LoadCompass-Run`**（但带合法 `Idempotency-Key` 等业务头）的探针请求 | 必须返回 `400` / `403` 拒绝；若被放行，LoadCompass 零发压直接中止（退出码 `4`） |
+| **2. 按批次清理**（`cleanup`） | `DELETE /internal/loadtest/runs/{{run_id}}`（可带 `X-LoadCompass-Run` 与鉴权头） | 删除该 `run_id` 产生的所有表记录、异步工作流记录与配额占用，返回 `200` / `204` |
+| **3. 残留归零核验**（`residue_check`） | `GET /internal/loadtest/runs/{{run_id}}/count` | 返回 `200` 及 `{"remaining": 0}`；任何非零值均判为隔离/清理缺陷 |
+
+> **L3 额外增加 2 项契约**：
+> - **晚到回调拒绝探针**（`chain.late_callback_probe`）：向回调接口发送无 `X-LoadCompass-Trace` / 未知 trace 的请求，必须返回 `4xx`。
+> - **逐跳追踪查询**（`chain.trace_query`）：`GET /internal/loadtest/traces/runs/{{run_id}}` 返回该批次脱敏逐跳耗时数组（`$.traces`），用于定位跨服务主瓶颈跳（`CHAIN_HOP_BOTTLENECK`）。
+
+---
+
+## 二、外部重依赖 Mock 桩规范（防止 0ms 假压测）
+
+当被测写链路依赖外部昂贵或不可控系统（如云资源编排、支付网关、第三方开户系统）时，通过配置把压测实例的下游 URL 指到独立 Mock 桩（如 WireMock / 轻量 HTTP Stub）：
+
+1. **禁止全 0ms 瞬回**：为外部同步接口配置贴近线上的固定或分布延迟（例如 `50ms ~ 200ms`），否则压测无法暴露真实连接池、线程池与事务锁争用。
+2. **模拟真实异步状态机**：对异步轮询类外部依赖，前 1~2 次轮询返回 `RUNNING`，后续返回 `SUCCEEDED`（也可按比例注入超时或失败验证补偿链路）。
+3. **关闭后台定时清理任务**：在压测实例中禁用定时清理/回收调度器，满足 `isolation.dependencies.scheduler: "blocked"`，避免定时任务与压测清理互相干扰。
+
+---
+
+## 三、L2 计划核心要点（支持 `Idempotency-Key` 动态安全头）
+
+参考完整模板 [examples/l2-write-plan.example.json](../../../examples/l2-write-plan.example.json)：
+
+- **鉴权凭据走 `headers_from_env`**（仅限 `LC_*` 环境变量，绝不落盘）。
+- **幂等键等非凭据业务头走 `headers`**（支持 `{{run_id}}`、`{{iter}}`、`{{vu}}`、`{{trace_id}}`、`{{extracted.<var>}}` 模板，自动禁止任何凭据类头名或值）：
+  ```json
+  "headers": {
+    "Idempotency-Key": "lc-{{run_id}}-{{iter}}"
+  }
+  ```
+- **防“假 202”**：对 `effect: "async"` 步骤必须配置 `extract`（提取任务/工作流 ID）与 `poll`（轮询终态 `status_path`、`done_values`、`failed_values`、`timeout_ms` 与可选 `cancel`）。
+
+---
+
+## 四、标准执行闭环（L2 / L3 通用）
+
+```sh
+OUT=$(mktemp -d)
+export LC_AUTH_TOKEN="Bearer <isolated-nonprod-token>"
+HOST="isolated-lab.example.test"
+
+# 1. 离线六域隔离安全审查（必须为 ready，含 shared/unknown 自动 blocked）
+lc plan --spec "$OUT/l2-spec.json" --out "$OUT/plan"
+
+# 2. 零流量演练校验
+lc run --plan "$OUT/plan/plan.json" --scenario async-job-lifecycle \
+  --base-url "https://${HOST}" --dry-run --out "$OUT/dry"
+
+# 3. 受控执行（发压前自动跑防误路由探针，发压中监控终态失败率，收尾自动排空 + 清理 + 残留归零核验）
+lc run --plan "$OUT/plan/plan.json" --scenario async-job-lifecycle \
+  --base-url "https://${HOST}" \
+  --allow-remote-host "$HOST" \
+  --max-error-rate 0.05 \
+  --max-terminal-failure-rate 0.05 \
+  --max-stale-seconds 15 \
+  --out "$OUT/run"
+
+# 4. 对齐主窗采集 L0 资源/锁/连接池时序，按需拉取分布式链路，再离线诊断与出报告
+lc collect --kubeconfig "$NONPROD_KUBECONFIG" --environment isolated-lab \
+  --namespace loadtest-ns --deployment my-service --container api \
+  --prom-namespace monitoring --minutes 5 --step-seconds 10 --out "$OUT/l0"
+
+lc diagnose --execution "$OUT/run/execution.json" --service "$OUT/l0/summary.json" \
+  --out "$OUT/diag"
+lc report --diagnosis "$OUT/diag/diagnosis.json" --metrics "$OUT/run/metrics.json" \
+  --out "$OUT/report"
+```

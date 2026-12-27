@@ -297,6 +297,15 @@ fn l1_l2_l3_examples_plan_review_and_safety_gates() {
     bad_l1["scenarios"][0]["headers"] = json!({"Authorization": "Bearer secret"});
     assert!(validate_spec_doc(&bad_l1).is_err());
 
+    // Step-level static/template headers reject credentials in header names or values
+    let mut bad_step_hdr = read_json_file(&repo_root().join("examples/l2-write-plan.example.json"));
+    bad_step_hdr["scenarios"][0]["steps"][0]["headers"] = json!({"Authorization": "Bearer abc"});
+    assert!(validate_spec_doc(&bad_step_hdr).is_err());
+    bad_step_hdr["scenarios"][0]["steps"][0]["headers"] = json!({"X-Custom": "Bearer leak"});
+    assert!(validate_spec_doc(&bad_step_hdr).is_err());
+    bad_step_hdr["scenarios"][0]["steps"][0]["headers"] = json!({"X-Api-Token": "plain"});
+    assert!(validate_spec_doc(&bad_step_hdr).is_err());
+
     let mut bad_env = read_json_file(&repo_root().join("examples/l1.1-plan.example.json"));
     bad_env["scenarios"][0]["headers_from_env"] = json!({"Authorization": "AWS_SECRET_KEY"});
     assert!(validate_spec_doc(&bad_env).is_err());
@@ -623,17 +632,20 @@ fn l2_async_lifecycle_normal_and_misrouting_abort_and_fake_202() {
     let reject_unmarked = Arc::new(AtomicBool::new(true));
     let fail_terminal = Arc::new(AtomicBool::new(false));
     let submit_count = Arc::new(AtomicUsize::new(0));
+    let seen_idem_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
     let j_c = Arc::clone(&jobs);
     let r_c = Arc::clone(&reject_unmarked);
     let f_c = Arc::clone(&fail_terminal);
     let s_c = Arc::clone(&submit_count);
+    let ik_c = Arc::clone(&seen_idem_keys);
 
     let (addr, server_handle) = rt.block_on(spawn_server(move |req| {
         let j = Arc::clone(&j_c);
         let r = Arc::clone(&r_c);
         let f = Arc::clone(&f_c);
         let s = Arc::clone(&s_c);
+        let ik = Arc::clone(&ik_c);
         async move {
             let method = req.method().as_str().to_string();
             let path = req.uri().path().to_string();
@@ -642,8 +654,16 @@ fn l2_async_lifecycle_normal_and_misrouting_abort_and_fake_202() {
                 .get("x-loadcompass-run")
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
+            let idem = req
+                .headers()
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
 
             if method == "POST" && path == "/jobs" {
+                if let Some(ref k) = idem {
+                    ik.lock().unwrap().push(k.clone());
+                }
                 if marker.is_none() {
                     if r.load(Ordering::SeqCst) {
                         return json_resp(
@@ -653,6 +673,14 @@ fn l2_async_lifecycle_normal_and_misrouting_abort_and_fake_202() {
                     }
                     return json_resp(StatusCode::ACCEPTED, json!({"id": "leaked"}));
                 }
+                let Some(ref key) = idem else {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "missing Idempotency-Key"}),
+                    );
+                };
+                assert!(key.starts_with("lc-"));
+                assert!(!key.contains("{{"));
                 let id = format!("job-{}", s.fetch_add(1, Ordering::SeqCst) + 1);
                 j.lock().unwrap().insert(id.clone(), (marker.unwrap(), 0));
                 return json_resp(StatusCode::ACCEPTED, json!({"id": id, "status": "queued"}));
@@ -737,6 +765,13 @@ fn l2_async_lifecycle_normal_and_misrouting_abort_and_fake_202() {
     assert_eq!(exec_ok["l2_lifecycle"]["residue_check"]["passed"], true);
     assert_eq!(exec_ok["l2_lifecycle"]["residue_check"]["remaining"], 0);
     assert_eq!(exec_ok["summary"]["l2_metrics"]["terminal_ok"], 10);
+    {
+        let keys = seen_idem_keys.lock().unwrap();
+        assert!(keys.iter().any(|k| k == "lc-misrouting-probe-probe"));
+        let uniq: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(uniq.len(), keys.len());
+        assert_eq!(keys.len(), 11);
+    }
 
     // 2. Misrouting probe fails -> ZERO traffic sent!
     let before = submit_count.load(Ordering::SeqCst);

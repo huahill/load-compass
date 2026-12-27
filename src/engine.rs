@@ -976,6 +976,46 @@ fn check_assertions(resp: &HttpResponse, assertions: &[Value]) -> bool {
 // L2 / L3 Pre-flight probes, trace collection, cleanup & residue check
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
+fn append_safe_headers(
+    headers: &mut Vec<(String, String)>,
+    obj: &Value,
+    is_write_lvl: bool,
+    run_id: &str,
+    iter: u64,
+    vu_id: usize,
+    trace_id: &str,
+    extracted: &HashMap<String, String>,
+    skip_lower: Option<&str>,
+) {
+    let Some(map) = obj.get("headers").and_then(|v| v.as_object()) else {
+        return;
+    };
+    for (k, v) in map {
+        if let Some(skip) = skip_lower {
+            if k.eq_ignore_ascii_case(skip) {
+                continue;
+            }
+        }
+        let Some(raw) = v.as_str() else {
+            continue;
+        };
+        let rendered = if is_write_lvl {
+            fill_template_str(raw, run_id, iter, vu_id, trace_id, extracted)
+        } else {
+            raw.to_string()
+        };
+        if let Some(existing) = headers
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
+            existing.1 = rendered;
+        } else {
+            headers.push((k.clone(), rendered));
+        }
+    }
+}
+
 pub async fn run_misrouting_probe(execution: &Value) -> Value {
     let iso = &execution["isolation"];
     let probe = &iso["misrouting_probe"];
@@ -983,13 +1023,27 @@ pub async fn run_misrouting_probe(execution: &Value) -> Value {
         .as_str()
         .unwrap_or("X-LoadCompass-Run")
         .to_lowercase();
+    let empty_ext = HashMap::new();
+    let probe_run = "misrouting-probe";
     let mut headers: Vec<(String, String)> = resolve_runtime_headers(execution, None)
         .into_iter()
         .filter(|(k, _)| k.to_lowercase() != marker_low)
         .collect();
+    append_safe_headers(
+        &mut headers,
+        probe,
+        true,
+        probe_run,
+        0,
+        0,
+        "",
+        &empty_ext,
+        Some(&marker_low),
+    );
     let body = probe.get("body").map(|b| {
         headers.push(("Content-Type".into(), "application/json".into()));
-        serde_json::to_vec(b).unwrap_or_default()
+        let filled = fill_template(b, probe_run, 0, 0, "", &empty_ext);
+        serde_json::to_vec(&filled).unwrap_or_default()
     });
     let url = build_url_with_query(
         execution["base_url"].as_str().unwrap_or(""),
@@ -1094,6 +1148,7 @@ pub async fn run_cleanup(execution: &Value, run_id: &str) -> Value {
     let cln = &iso["cleanup"];
     let empty_ext = HashMap::new();
     let mut headers = resolve_runtime_headers(execution, None);
+    append_safe_headers(&mut headers, cln, true, run_id, 0, 0, "", &empty_ext, None);
     headers.push((
         iso["marker_header"]
             .as_str()
@@ -1153,6 +1208,7 @@ pub async fn run_residue_check(execution: &Value, run_id: &str) -> Value {
     let chk = &iso["residue_check"];
     let empty_ext = HashMap::new();
     let mut headers = resolve_runtime_headers(execution, None);
+    append_safe_headers(&mut headers, chk, true, run_id, 0, 0, "", &empty_ext, None);
     headers.push((
         iso["marker_header"]
             .as_str()
@@ -1216,6 +1272,7 @@ pub async fn collect_chain_traces(execution: &Value, run_id: &str) -> Value {
     let tq = &execution["chain"]["trace_query"];
     let empty_ext = HashMap::new();
     let mut headers = resolve_runtime_headers(execution, None);
+    append_safe_headers(&mut headers, tq, true, run_id, 0, 0, "", &empty_ext, None);
     headers.push((
         iso["marker_header"]
             .as_str()
@@ -1877,6 +1934,17 @@ async fn execute_step(
         step.get("query").and_then(|v| v.as_object()),
     );
     let mut headers = resolve_runtime_headers(execution, Some(step));
+    append_safe_headers(
+        &mut headers,
+        step,
+        is_write_lvl,
+        run_id,
+        iter,
+        vu_id,
+        trace_id,
+        extracted,
+        None,
+    );
     if let Some(mh) = marker_header {
         headers.push((mh.to_string(), run_id.to_string()));
     }
@@ -2033,6 +2101,17 @@ async fn execute_step(
                         );
                         let c_url = build_url_with_query(base_url, &c_path, None);
                         let mut c_hdrs = p_headers.clone();
+                        append_safe_headers(
+                            &mut c_hdrs,
+                            &Value::Object(cancel.clone()),
+                            true,
+                            run_id,
+                            iter,
+                            vu_id,
+                            trace_id,
+                            extracted,
+                            None,
+                        );
                         let c_body = cancel.get("body").map(|b| {
                             c_hdrs.push(("Content-Type".into(), "application/json".into()));
                             serde_json::to_vec(&fill_template(
