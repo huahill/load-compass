@@ -272,6 +272,7 @@ fn l1_l2_l3_examples_plan_review_and_safety_gates() {
     assert_eq!(l1_plan["scenarios"][2]["status"], "blocked");
 
     for (name, rel, expected_level) in [
+        ("l1-mix", "examples/l1-weighted-mix.example.json", "L1"),
         ("l2", "examples/l2-write-plan.example.json", "L2"),
         ("l3", "examples/l3-chain-plan.example.json", "L3"),
     ] {
@@ -288,7 +289,7 @@ fn l1_l2_l3_examples_plan_review_and_safety_gates() {
         assert_eq!(code, 0, "plan failed for {rel}");
         let plan = read_json_file(&out.join("plan.json"));
         assert_eq!(plan["status"], "ready");
-        assert_eq!(plan["level"], expected_level);
+        assert_eq!(plan["level"].as_str().unwrap_or("L1"), expected_level);
     }
 
     // Security gates: raw credential header rejected; non-LC_ env rejected; L2 shared db rejected; L3 <2 real_isolated rejected

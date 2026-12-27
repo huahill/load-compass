@@ -114,19 +114,21 @@ lc collect \
 
 ### 4. L1 · Guarded Read-Only Load, Diagnosis & Regression
 
+Start directly from the multi-endpoint weighted template [examples/l1-weighted-mix.example.json](examples/l1-weighted-mix.example.json) (or single-endpoint [examples/l1.1-plan.example.json](examples/l1.1-plan.example.json)):
+
 ```sh
 out=$(mktemp -d)
 
 # 1) Offline safety review (zero network requests)
-lc plan --spec examples/l1.1-plan.example.json --out "$out/plan"
+lc plan --spec examples/l1-weighted-mix.example.json --out "$out/plan"
 
 # 2) Dry-run to validate execution config without sending traffic (runtime auth uses LC_* env vars only)
 export LC_AUTH_TOKEN="Bearer your-nonprod-token"
-lc run --plan "$out/plan/plan.json" --scenario browse \
+lc run --plan "$out/plan/plan.json" --scenario readonly-weighted-mix \
   --base-url http://127.0.0.1:8080 --dry-run --out "$out/dry"
 
 # 3) Guarded execution via built-in native Rust engine (remote non-prod requires --allow-remote-host + stop guards)
-lc run --plan "$out/plan/plan.json" --scenario browse \
+lc run --plan "$out/plan/plan.json" --scenario readonly-weighted-mix \
   --base-url https://staging.example.test \
   --allow-remote-host staging.example.test \
   --max-error-rate 0.05 --max-stale-seconds 10 --max-p95-latency-ms 1000 \

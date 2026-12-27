@@ -114,19 +114,21 @@ lc collect \
 
 ### 4. L1 · 受控只读压测、瓶颈诊断与回归对比
 
+可直接从多接口加权混合标准模板 [examples/l1-weighted-mix.example.json](examples/l1-weighted-mix.example.json)（或单接口示例 [examples/l1.1-plan.example.json](examples/l1.1-plan.example.json)）起步：
+
 ```sh
 out=$(mktemp -d)
 
 # 1）离线安全审查（规划阶段零网络请求）
-lc plan --spec examples/l1.1-plan.example.json --out "$out/plan"
+lc plan --spec examples/l1-weighted-mix.example.json --out "$out/plan"
 
 # 2）先用 --dry-run 校验执行配置（零请求；鉴权仅通过 LC_* 环境变量注入，绝不落盘）
 export LC_AUTH_TOKEN="Bearer your-nonprod-token"
-lc run --plan "$out/plan/plan.json" --scenario browse \
+lc run --plan "$out/plan/plan.json" --scenario readonly-weighted-mix \
   --base-url http://127.0.0.1:8080 --dry-run --out "$out/dry"
 
 # 3）使用内置 Rust 异步引擎执行受控压测（非生产远程目标须显式传 --allow-remote-host 并开启停测保护）
-lc run --plan "$out/plan/plan.json" --scenario browse \
+lc run --plan "$out/plan/plan.json" --scenario readonly-weighted-mix \
   --base-url https://staging.example.test \
   --allow-remote-host staging.example.test \
   --max-error-rate 0.05 --max-stale-seconds 10 --max-p95-latency-ms 1000 \

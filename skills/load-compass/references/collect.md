@@ -10,7 +10,7 @@ lc collect --kubeconfig "$LAB_CONFIG" --context lab --environment lab \
   --out /tmp/catalog-snapshot
 ```
 
-每次指定一个 kubeconfig，默认用该文件的当前 context。多 context 文件建议明确指定。环境别名只负责标注报告，不能验证集群身份。未安装短命令时，从 LoadCompass 仓库根目录使用 `./bin/lc collect`。
+每次指定一个 kubeconfig，默认用该文件的当前 context。多 context 文件建议明确指定。环境别名只负责标注报告，不能验证集群身份。未安装全局短命令时，从 LoadCompass 仓库根目录使用 `./target/release/lc collect`。
 
 - 未指定 Deployment 时只接受命名空间里恰好一个 Deployment。多容器必须指定容器名。仅支持带 matchLabels 的 Deployment。先用标签筛选，再按 Deployment、ReplicaSet、Pod 的控制器 UID 核对归属。只纳入未终止且处于 Running 的 Pod。
 - 展示当前 Deployment 修订号、期望、就绪、可用副本数，以及指定容器模板的 request 和 limit。副本的上限占比根据实际 Pod 计算，要求同一资源的 limit 已配置且各副本一致。

@@ -26,6 +26,30 @@ This guide covers all LoadCompass (`lc` / `loadcompass`) commands, plan schemas 
 
 ## 2. L0 · Read-Only Resource & Traffic Collection
 
+### Standard L0 Pre-Flight Checklist (Before Any Load Test)
+
+Before sending load, run a read-only short-window collection to verify replica health, resource limits, Prometheus coverage, and read-only endpoint shares:
+
+```sh
+out=$(mktemp -d)
+lc collect \
+  --kubeconfig /path/to/nonprod.kubeconfig \
+  --environment staging \
+  --namespace app-ns \
+  --deployment catalog \
+  --container api \
+  --prom-namespace monitoring \
+  --minutes 30 \
+  --step-seconds 15 \
+  --out "$out/l0-30m"
+```
+
+Verify four prerequisites in `$out/l0-30m/summary.json`:
+1. **Stable replicas & revision**: `desired == ready == available` with no active rollout.
+2. **Consistent container limits**: CPU and memory `limits` are configured across all replicas.
+3. **Observability coverage**: cAdvisor and kube-state-metrics are present; confirm JVM/HikariCP or app HTTP metrics if diagnosing runtime bottlenecks.
+4. **Endpoint weights**: use `endpoint_shares` (when available) to seed your L1 weighted mix instead of guessing.
+
 Short-window collection (`--minutes 5..120`, `--step-seconds 10..300`) automatically enables backend diagnostics:
 - Historical container CPU/memory limits (`kube_pod_container_resource_limits`)
 - Container CFS CPU throttling (`container_cpu_cfs_throttled_periods_total`)
@@ -38,7 +62,7 @@ Short-window collection (`--minutes 5..120`, `--step-seconds 10..300`) automatic
 
 ## 3. L1 · Read-Only Planning, Runtime Auth & Weighted Mixes
 
-See [examples/l1.1-plan.example.json](../../examples/l1.1-plan.example.json).
+See the single-endpoint example [examples/l1.1-plan.example.json](../../examples/l1.1-plan.example.json) and the ready-to-copy multi-endpoint weighted template [examples/l1-weighted-mix.example.json](../../examples/l1-weighted-mix.example.json).
 
 ### Runtime Authentication Headers (`headers_from_env`)
 
@@ -83,6 +107,20 @@ Set `"selection": "weighted"` on a scenario and integer `"weight"` on each step 
 - By default `lc run` allows loopback origins (`localhost`, `127.0.0.1`, `[::1]`) only.
 - Authorized non-production targets require `--allow-remote-host <exact-host>` plus both `--max-error-rate` and `--max-stale-seconds` (production aliases like `prod`, `production`, `prd`, `live` are rejected).
 - Optional `--max-p95-latency-ms` aborts early once recent latency samples (minimum 20) breach the threshold.
+
+### Standard L1 Stepped Mix Playbook (T1 → T2 → T3)
+
+Use this repeatable stepped workflow for any HTTP service on Kubernetes:
+
+1. **Prepare tier specs**: copy [examples/l1-weighted-mix.example.json](../../examples/l1-weighted-mix.example.json) and create stepped tiers (for example `T1: 10 req/s × 60s, max_concurrency 20` → `T2: 25 req/s × 60s, max_concurrency 50` → `T3: 50 req/s × 60s, max_concurrency 100`). Keep `max_concurrency >= target_rps * slo_p95_seconds * 2` so the generator does not bottleneck first.
+2. **Execute one tier at a time**:
+   - `lc plan --spec "$out/t1-spec.json" --out "$out/t1/plan"` (require `status == ready`)
+   - `lc run ... --dry-run` (verify config with zero traffic)
+   - `lc run ... --allow-remote-host "$HOST" --max-error-rate 0.05 --max-stale-seconds 10 --max-p95-latency-ms 1500`
+   - Immediately run aligned `lc collect --minutes 5 --step-seconds 10 --out "$out/t1/l0"`
+   - Optionally run `lc traces --execution "$out/t1/run/execution.json" ... --out "$out/t1/traces"`
+   - Run `lc diagnose --execution ... --service ... --criteria ... [--traces ...] --out "$out/t1/diag"` and `lc report ... --out "$out/t1/report"`
+3. **Stop rule**: only advance to the next tier when `lc run` exits `0` and `lc diagnose` exits `0` (`verified_lower_bound`). Stop immediately on exit code `5` (guard stop) or `threshold_breached` / `invalid_measurement`; the highest passed tier defines your verified capacity lower bound, and per-endpoint Span cards in `report.html` isolate the exact bottleneck to optimize before retesting with `lc compare`.
 
 ---
 

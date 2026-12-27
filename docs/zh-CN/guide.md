@@ -26,6 +26,30 @@
 
 ## 2. L0 · 只读资源基线与接口流量占比采集
 
+### L0 标准压测前置检查（发压前必做）
+
+在发起任何 L1 压测前，先运行一次短窗口只读采集，核验副本稳定性、容器限额、监控覆盖与只读接口流量占比：
+
+```sh
+out=$(mktemp -d)
+lc collect \
+  --kubeconfig /path/to/nonprod.kubeconfig \
+  --environment staging \
+  --namespace app-ns \
+  --deployment catalog \
+  --container api \
+  --prom-namespace monitoring \
+  --minutes 30 \
+  --step-seconds 15 \
+  --out "$out/l0-30m"
+```
+
+在 `$out/l0-30m/summary.json` 中确认 4 项前置条件：
+1. **副本与版本稳定**：`desired == ready == available`，期间无滚动发布。
+2. **容器限额一致**：所有副本均已配置一致的 CPU / 内存 `limits`。
+3. **监控能力齐全**：确认 cAdvisor 与 kube-state-metrics 已采集；如需诊断应用内部瓶颈，确认 JVM / HikariCP 或应用 HTTP 指标已接入。
+4. **接口流量权重**：若输出了 `endpoint_shares`，优先直接用真实读接口比例配置 L1 混合权重。
+
 使用短窗口历史采集（`--minutes 5..120`，`--step-seconds 10..300`）时，自动启用后端诊断增强：
 - 历史容器 CPU / 内存限额（`kube_pod_container_resource_limits`）
 - 容器 CFS CPU 限流比例（`container_cpu_cfs_throttled_periods_total`）
@@ -38,7 +62,7 @@
 
 ## 3. L1 · 只读计划、运行时认证头与加权混合
 
-完整示例见 [examples/l1.1-plan.example.json](../../examples/l1.1-plan.example.json)。
+单接口示例见 [examples/l1.1-plan.example.json](../../examples/l1.1-plan.example.json)，可直接复制套用的**多接口加权混合标准模板**见 [examples/l1-weighted-mix.example.json](../../examples/l1-weighted-mix.example.json)。
 
 ### 运行时认证头（`headers_from_env`，零凭据落盘）
 
@@ -83,6 +107,20 @@
 - 默认仅允许本机回环地址（`localhost`、`127.0.0.1`、`[::1]`）。
 - 面向授权非生产测试目标时，必须显式提供精确匹配的 `--allow-remote-host <host>` 并同时开启 `--max-error-rate` 与 `--max-stale-seconds`（自动拒绝 `prod` / `production` / `prd` / `live` 环境别名）。
 - 可选 `--max-p95-latency-ms` 在最近窗口（≥20 样本）P95 超限时实时自动熔断。
+
+### L1 多接口阶梯压测标准流程（T1 → T2 → T3）
+
+任何 Kubernetes + HTTP 服务均可直接套用以下标准阶梯流程（完整可执行命令模板见 [L0/L1 标准化操作手册](../../skills/load-compass/references/l1-playbook.md)）：
+
+1. **按档位准备规格**：复制 [examples/l1-weighted-mix.example.json](../../examples/l1-weighted-mix.example.json) 生成阶梯档位（如 `T1: 10 req/s × 60s, max_concurrency 20` → `T2: 25 req/s × 60s, max_concurrency 50` → `T3: 50 req/s × 60s, max_concurrency 100`）。建议满足 `max_concurrency >= 目标速率 × SLO_P95(秒) × 2`，避免发压机并发提前触顶失真。
+2. **逐档执行六步闭环**：
+   - `lc plan --spec "$out/t1-spec.json" --out "$out/t1/plan"`（确认 `status == ready`）
+   - `lc run ... --dry-run`（零流量校验）
+   - `lc run ... --allow-remote-host "$HOST" --max-error-rate 0.05 --max-stale-seconds 10 --max-p95-latency-ms 1500`
+   - 发压结束后立刻执行对齐主窗的 `lc collect --minutes 5 --step-seconds 10 --out "$out/t1/l0"`
+   - 可选执行 `lc traces --execution "$out/t1/run/execution.json" ... --out "$out/t1/traces"`
+   - 执行 `lc diagnose --execution ... --service ... --criteria ... [--traces ...] --out "$out/t1/diag"` 与 `lc report ... --out "$out/t1/report"`
+3. **晋级与停测规则**：仅当 `lc run` 返回 `0` 且 `lc diagnose` 返回 `0`（`verified_lower_bound`）时才进入下一档；一旦触发熔断（退出码 `5`）或越线/失真，立即停止继续加压，以最后一个通过档确立可验证容量下界，结合报告中的分接口 Span 拆解定位优化点，优化后用 `lc compare` 同条件复测验证。
 
 ---
 

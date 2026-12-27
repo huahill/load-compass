@@ -11,6 +11,7 @@ description: 用 LoadCompass 分析 Kubernetes 服务 CPU、内存、请求速�
 
 - 在源码仓库中优先使用已构建的 `./target/release/lc`（或 `cargo run --quiet --bin lc --`）。在其他目录使用已安装的 `lc` 或 `loadcompass`，先用 `--help` 确认是 LoadCompass。路径以调用时的工作目录为准，产物保存在源码仓库之外。
 - 演示时运行 `lc demo --out <新目录>`，标明数据为合成样例。
+- 执行 L0 基线观测与 L1 多接口加权阶梯压测（T1→T2→T3）时，按 [L0/L1 标准化操作手册](./references/l1-playbook.md) 与模板 `examples/l1-weighted-mix.example.json` 执行：先 L0 确认副本/限额/接口权重，再按阶梯逐档执行 `plan → dry-run → run → collect → (可选 traces) → diagnose → report`，任一档熔断或越线立即停止加压。
 - 需要审查候选场景（L1 只读、L2 隔离写入或 L3 多服务全链路）时，先准备脱敏的本地 JSON（运行时鉴权仅允许通过 `headers_from_env` 引用 `LC_*` 环境变量），再运行 `lc plan --spec <计划 JSON> --out <新目录>`。阅读 plan.json 和 review.md，blocked 计划不得执行。
 - 需要执行已审查计划时，只对 status 为 ready 的 plan.json 使用 `lc run --plan <plan.json> --scenario <名称> --base-url <origin> --out <新目录>`（内置原生 Rust 异步发压引擎，无需外部 k6）。先加 `--dry-run` 校验执行配置。默认仅允许 localhost、127.0.0.1 或 [::1] 本机回环合成服务，禁止通过端口转发接入业务环境。面向获授权的非生产测试域名执行时，必须显式传入与 `--base-url` 主机名完全一致的 `--allow-remote-host <host>`，且同时开启 `--max-error-rate` 与 `--max-stale-seconds`（拒绝生产环境别名并施加更严格的速率/并发/总量上限）。L2/L3 运行前自动校验防误路由与晚到回调探针，并在收尾自动执行清理与残留归零核验。
 - 守护运行建议同时指定 `--max-error-rate`（累计 HTTP 失败比例）和 `--max-stale-seconds`（有效指标无更新秒数），按需指定 `--max-p95-latency-ms`（最近窗口 ≥20 样本 P95 延迟超限停测）、`--max-terminal-failure-rate`（L2/L3 终态失败率超限停测）、`--stop-file` 和 `--poll-interval`。停止文件已存在会阻止启动，运行时可创建该文件或按 Ctrl+C。检查 execution.json 的 status、reason、exit_code 与同目录脱敏 metrics.json。主动停测返回 5，超时或执行失败返回 4。

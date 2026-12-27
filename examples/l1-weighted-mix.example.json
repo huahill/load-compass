@@ -1,0 +1,106 @@
+{
+  "schema": 1,
+  "target": {
+    "service": "catalog",
+    "environment": "staging",
+    "revision": "rev-1"
+  },
+  "load": {
+    "iterations_per_second": 10,
+    "duration_seconds": 60,
+    "max_total_requests": 1200,
+    "max_concurrency": 20,
+    "retries": 0,
+    "redirects": 0
+  },
+  "scenarios": [
+    {
+      "name": "readonly-weighted-mix",
+      "selection": "weighted",
+      "headers_from_env": {
+        "Authorization": "LC_AUTH_TOKEN"
+      },
+      "steps": [
+        {
+          "name": "list-items",
+          "method": "GET",
+          "path": "/api/v1/items",
+          "query": {
+            "page": 1,
+            "pageSize": 20
+          },
+          "effect": "read",
+          "weight": 50,
+          "assertions": [
+            {
+              "kind": "status",
+              "equals": 200
+            },
+            {
+              "kind": "json_type",
+              "path": "$.items",
+              "equals": "array"
+            }
+          ]
+        },
+        {
+          "name": "get-item-detail",
+          "method": "GET",
+          "path": "/api/v1/items/item-001",
+          "effect": "read",
+          "weight": 25,
+          "assertions": [
+            {
+              "kind": "status",
+              "equals": 200
+            },
+            {
+              "kind": "json_value",
+              "path": "$.id",
+              "equals": "item-001"
+            }
+          ]
+        },
+        {
+          "name": "list-item-events",
+          "method": "GET",
+          "path": "/api/v1/items/item-001/events",
+          "query": {
+            "limit": 20
+          },
+          "effect": "read",
+          "weight": 15,
+          "assertions": [
+            {
+              "kind": "status",
+              "equals": 200
+            },
+            {
+              "kind": "json_type",
+              "path": "$.events",
+              "equals": "array"
+            }
+          ]
+        },
+        {
+          "name": "get-summary",
+          "method": "GET",
+          "path": "/api/v1/summary",
+          "effect": "read",
+          "weight": 10,
+          "assertions": [
+            {
+              "kind": "status",
+              "equals": 200
+            },
+            {
+              "kind": "json_type",
+              "path": "$.total",
+              "equals": "number"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
