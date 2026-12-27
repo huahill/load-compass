@@ -6,6 +6,8 @@
 
 ## 一、三端点通用隔离契约（跨项目复用，业务代码零侵入或极低侵入）
 
+仓库自带开箱即用的 K8s L2 隔离沙箱清单套件：[examples/k8s-l2-sandbox/README.zh-CN.md](../../../examples/k8s-l2-sandbox/README.zh-CN.md)（含共享 WireMock、零代码 Nginx 防误路由 Sidecar、配置化清理 Sidecar 与目标 Deployment/ServiceMonitor 模板）。
+
 LoadCompass 的 L2 / L3 只依赖标准 HTTP 契约，背后可由 **K8s 压测网关/Sidecar**、**共享公共 Starter** 或 **服务内 `@Profile("loadtest")` 薄适配层** 任意一种方式实现：
 
 | 契约能力 | 协议约定 | 预期行为 |

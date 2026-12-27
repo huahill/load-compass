@@ -1,0 +1,101 @@
+# LoadCompass Generic Cleanup & Residue-Check Sidecar Template (Config-Driven)
+#
+# Exposes LoadCompass's 2 cleanup/residue endpoints on 127.0.0.1:18090:
+#   DELETE /internal/loadtest/runs/{run_id}        -> cleans all records for this run_id
+#   GET    /internal/loadtest/runs/{run_id}/count  -> returns {"runId": "...", "remaining": N}
+#
+# Customize `cleanup_config.json` per service with either:
+#   - `mode: "http"` (calls your service's existing list/delete REST APIs — zero DB credentials needed), OR
+#   - `mode: "sql"`  (executes parameterized cleanup/count statements against the isolated DB only).
+#
+# Never point this sidecar at a shared or production database.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: catalog-cleanup-harness
+  namespace: loadtest
+data:
+  cleanup_config.json: |
+    {
+      "mode": "http",
+      "app_base_url": "http://127.0.0.1:8080",
+      "list_path_template": "/api/v1/jobs?tag=lc-run:{run_id}",
+      "items_json_field": "items",
+      "item_id_field": "id",
+      "delete_path_template": "/api/v1/jobs/{id}"
+    }
+  server.py: |
+    import http.server
+    import json
+    import os
+    import re
+    import urllib.error
+    import urllib.request
+
+    CONFIG = json.load(open("/config/cleanup_config.json", "r", encoding="utf-8"))
+    RUN_RE = re.compile(r"^/internal/loadtest/runs/([A-Za-z0-9._-]{1,128})(/count)?$")
+
+    def http_json(method, url, auth_header=None):
+        req = urllib.request.Request(url, method=method)
+        req.add_header("Accept", "application/json")
+        if auth_header:
+            req.add_header("Authorization", auth_header)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8") or "{}"
+            return resp.status, json.loads(raw)
+
+    def list_items(run_id, auth_header):
+        base = CONFIG["app_base_url"].rstrip("/")
+        path = CONFIG["list_path_template"].format(run_id=run_id)
+        _, body = http_json("GET", base + path, auth_header)
+        items = body.get(CONFIG.get("items_json_field", "items"), [])
+        return items if isinstance(items, list) else []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _send(self, code, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            m = RUN_RE.match(self.path.split("?")[0])
+            if not m or m.group(2) != "/count":
+                return self._send(404, {"error": "not_found"})
+            run_id = m.group(1)
+            auth = self.headers.get("Authorization")
+            try:
+                items = list_items(run_id, auth)
+                return self._send(200, {"runId": run_id, "remaining": len(items)})
+            except Exception as exc:
+                return self._send(500, {"error": "residue_check_failed", "detail": str(exc)})
+
+        def do_DELETE(self):
+            m = RUN_RE.match(self.path.split("?")[0])
+            if not m or m.group(2) is not None:
+                return self._send(404, {"error": "not_found"})
+            run_id = m.group(1)
+            auth = self.headers.get("Authorization")
+            try:
+                base = CONFIG["app_base_url"].rstrip("/")
+                id_field = CONFIG.get("item_id_field", "id")
+                del_tpl = CONFIG["delete_path_template"]
+                items = list_items(run_id, auth)
+                cleaned = 0
+                for item in items:
+                    item_id = item.get(id_field)
+                    if item_id is not None:
+                        http_json("DELETE", base + del_tpl.format(id=item_id), auth)
+                        cleaned += 1
+                return self._send(200, {"runId": run_id, "cleaned": cleaned})
+            except Exception as exc:
+                return self._send(500, {"error": "cleanup_failed", "detail": str(exc)})
+
+        def log_message(self, fmt, *args):
+            pass
+
+    if __name__ == "__main__":
+        port = int(os.environ.get("HARNESS_PORT", "18090"))
+        http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

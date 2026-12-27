@@ -156,7 +156,7 @@ lc compare \
 
 ### 5. L2 Isolated Writes & L3 Multi-Service Full-Chain
 
-Review the bundled synthetic L2 and L3 specifications offline:
+Review the bundled synthetic L2 and L3 specifications offline, or deploy the reusable Kubernetes sandbox kit ([examples/k8s-l2-sandbox/README.md](examples/k8s-l2-sandbox/README.md)) with shared WireMock, zero-code Nginx misrouting guard, and cleanup sidecar:
 
 ```sh
 out=$(mktemp -d)

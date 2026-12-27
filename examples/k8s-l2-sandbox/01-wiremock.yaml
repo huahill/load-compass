@@ -1,0 +1,135 @@
+# LoadCompass Shared WireMock External Dependency Stub
+# Deploy once in the isolated `loadtest` namespace and reuse across microservices.
+# Add per-service stub JSON mappings under `data` (never use 0ms instant replies;
+# realistic latency exposes real DB pools, thread pools, and async worker queues).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wiremock-mappings
+  namespace: loadtest
+data:
+  01-sync-external-create.json: |
+    {
+      "request": {
+        "method": "POST",
+        "urlPathPattern": "/external/v1/resources.*"
+      },
+      "response": {
+        "status": 200,
+        "fixedDelayMilliseconds": 60,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "id": "mock-res-001",
+          "status": "CREATED"
+        }
+      }
+    }
+  02-async-job-poll-running.json: |
+    {
+      "scenarioName": "AsyncExternalProvision",
+      "requiredScenarioState": "Started",
+      "newScenarioState": "Completed",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/external/v1/jobs/.*"
+      },
+      "response": {
+        "status": 200,
+        "fixedDelayMilliseconds": 40,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "status": "RUNNING",
+          "message": "Simulated async provisioning in progress"
+        }
+      }
+    }
+  03-async-job-poll-succeeded.json: |
+    {
+      "scenarioName": "AsyncExternalProvision",
+      "requiredScenarioState": "Completed",
+      "request": {
+        "method": "GET",
+        "urlPathPattern": "/external/v1/jobs/.*"
+      },
+      "response": {
+        "status": 200,
+        "fixedDelayMilliseconds": 40,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "status": "SUCCEEDED",
+          "message": "Simulated async provisioning completed"
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wiremock
+  namespace: loadtest
+  labels:
+    app: wiremock
+    loadcompass.io/role: external-mock
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wiremock
+  template:
+    metadata:
+      labels:
+        app: wiremock
+        loadcompass.io/role: external-mock
+    spec:
+      containers:
+        - name: wiremock
+          image: wiremock/wiremock:3.9.2-alpine
+          args:
+            - "--port=8080"
+            - "--global-response-templating"
+            - "--no-request-journal"
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: mappings
+              mountPath: /home/wiremock/mappings
+              readOnly: true
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /__admin/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: mappings
+          configMap:
+            name: wiremock-mappings
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: wiremock
+  namespace: loadtest
+  labels:
+    app: wiremock
+spec:
+  selector:
+    app: wiremock
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

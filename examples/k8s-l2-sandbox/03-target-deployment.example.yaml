@@ -1,0 +1,157 @@
+# LoadCompass Isolated L2 Target Deployment Template
+#
+# Reuse your application's real release image (zero test code inside the app image!)
+# while attaching:
+#   - Isolated database credentials (via non-prod K8s Secret)
+#   - Shared WireMock endpoint (`http://wiremock.loadtest.svc.cluster.local:8080`)
+#   - Background schedulers disabled (`scheduler: "blocked"`)
+#   - Full OTLP tracing + Prometheus ServiceMonitor for 6-layer + Span diagnosis
+#   - Zero-code Nginx Misrouting Guard sidecar (:8088) + Cleanup Harness sidecar (:18090)
+#
+# Scale down to 0 replicas after load testing:
+#   kubectl -n loadtest scale deployment/catalog-loadtest --replicas=0
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog-loadtest
+  namespace: loadtest
+  labels:
+    app: catalog-loadtest
+    loadcompass.io/isolation: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: catalog-loadtest
+  template:
+    metadata:
+      labels:
+        app: catalog-loadtest
+        loadcompass.io/isolation: "true"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/actuator/prometheus"
+        prometheus.io/port: "8080"
+    spec:
+      containers:
+        # 1) Your real application container (match production CPU/memory limits)
+        - name: app
+          image: registry.example.test/team/catalog:v1.0.0
+          ports:
+            - name: app-http
+              containerPort: 8080
+          env:
+            - name: SPRING_DATASOURCE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: catalog-loadtest-db
+                  key: url
+            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: catalog-loadtest-db
+                  key: username
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: catalog-loadtest-db
+                  key: password
+            # Point external heavyweight dependencies at the shared WireMock service
+            - name: EXTERNAL_API_BASE_URL
+              value: "http://wiremock.loadtest.svc.cluster.local:8080"
+            # Disable background cleanup/retention schedulers (`scheduler: "blocked"`)
+            - name: APP_SCHEDULER_ENABLED
+              value: "false"
+            # Optional: 100% OTLP trace sampling during load window for `lc traces`
+            - name: MANAGEMENT_TRACING_SAMPLING_PROBABILITY
+              value: "1.0"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: 2000m
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: app-http
+            initialDelaySeconds: 15
+            periodSeconds: 5
+
+        # 2) Zero-code Nginx Misrouting Guard sidecar (public entry on port 8088)
+        - name: misrouting-guard
+          image: nginx:1.27-alpine
+          ports:
+            - name: http
+              containerPort: 8088
+          volumeMounts:
+            - name: guard-nginx
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+
+        # 3) Config-driven Cleanup & Residue-Check sidecar (loopback :18090)
+        - name: cleanup-harness
+          image: python:3.12-alpine
+          command: ["python3", "/config/server.py"]
+          volumeMounts:
+            - name: cleanup-config
+              mountPath: /config
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+
+      volumes:
+        - name: guard-nginx
+          configMap:
+            name: loadcompass-guard-nginx
+        - name: cleanup-config
+          configMap:
+            name: catalog-cleanup-harness
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-loadtest
+  namespace: loadtest
+  labels:
+    app: catalog-loadtest
+spec:
+  selector:
+    app: catalog-loadtest
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+    - name: metrics
+      port: 8080
+      targetPort: app-http
+---
+# Optional: Prometheus Operator ServiceMonitor (adjust `release` label to match your cluster)
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: catalog-loadtest
+  namespace: loadtest
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app: catalog-loadtest
+  endpoints:
+    - port: metrics
+      path: /actuator/prometheus
+      interval: 15s

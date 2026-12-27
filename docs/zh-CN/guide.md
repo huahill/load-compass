@@ -126,7 +126,7 @@ lc collect \
 
 ## 4. L2 · 隔离写入与异步任务验证
 
-完整示例见 [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.json)，跨项目通用接入与三端点隔离契约见 [L2/L3 隔离写入与全链路标准化手册](../../skills/load-compass/references/l2-l3-playbook.md)。
+完整示例见 [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.json)，跨项目通用接入与三端点隔离契约见 [L2/L3 隔离写入与全链路标准化手册](../../skills/load-compass/references/l2-l3-playbook.md)，开箱即用的 K8s 沙箱套件（共享 WireMock + 零代码防误路由 Nginx + 配置化清理 Sidecar + 目标 Deployment 模板）见 [examples/k8s-l2-sandbox/README.zh-CN.md](../../examples/k8s-l2-sandbox/README.zh-CN.md)。
 
 顶层声明 `"level": "L2"` 与 `"isolation"` 契约：
 1. **六域隔离声明**：`credentials`、`database`、`cache`、`queue`、`scheduler`、`external_calls` 全部必须为 `isolated`、`mock` 或 `blocked`（出现 `shared` 或 `unknown` 立即阻断）。

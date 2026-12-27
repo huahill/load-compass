@@ -126,7 +126,7 @@ Use this repeatable stepped workflow for any HTTP service on Kubernetes:
 
 ## 4. L2 · Isolated Write & Async Task Verification
 
-See [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.json).
+See [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.json) and the drop-in Kubernetes sandbox kit [examples/k8s-l2-sandbox/README.md](../../examples/k8s-l2-sandbox/README.md) (shared WireMock, zero-code Nginx misrouting guard, config-driven cleanup sidecar, and target Deployment/ServiceMonitor template).
 
 Declare `"level": "L2"` and an `"isolation"` contract:
 1. **6 Isolation Domains**: `credentials`, `database`, `cache`, `queue`, `scheduler`, `external_calls` — each must be `"isolated"`, `"mock"`, or `"blocked"` (`"shared"` or `"unknown"` is blocked).

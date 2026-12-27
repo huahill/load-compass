@@ -1,0 +1,9 @@
+# LoadCompass L2 Isolated Sandbox Namespace
+# Deploy once per non-production Kubernetes cluster and share across teams/services.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: loadtest
+  labels:
+    loadcompass.io/isolation: "true"
+    loadcompass.io/environment: "nonprod-isolated"

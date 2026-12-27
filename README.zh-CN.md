@@ -156,7 +156,7 @@ lc compare \
 
 ### 5. L2 隔离写入与 L3 多服务全链路
 
-离线审查仓库自带的 L2 与 L3 合成计划：
+离线审查仓库自带的 L2 与 L3 合成计划，或直接套用可跨项目复用的 K8s L2 隔离沙箱套件（[examples/k8s-l2-sandbox/README.zh-CN.md](examples/k8s-l2-sandbox/README.zh-CN.md)，含共享 WireMock、零代码 Nginx 防误路由与清理 Sidecar）：
 
 ```sh
 out=$(mktemp -d)

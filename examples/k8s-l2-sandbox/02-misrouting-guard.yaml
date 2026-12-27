@@ -1,0 +1,73 @@
+# LoadCompass Zero-Code Universal Misrouting Guard Proxy (Nginx Sidecar)
+#
+# Enforces LoadCompass L2/L3 pre-flight safety without modifying application code:
+#   1. Any mutating request (POST/PUT/PATCH/DELETE) missing `X-LoadCompass-Run`
+#      is rejected immediately with HTTP 403 (`misrouting_probe` passes).
+#   2. `/internal/loadtest/*` routes to the local cleanup/residue harness sidecar (127.0.0.1:18090).
+#   3. All other requests proxy transparently to the application container (127.0.0.1:8080)
+#      with HTTP/1.1 Keep-Alive and W3C `traceparent` passthrough.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loadcompass-guard-nginx
+  namespace: loadtest
+data:
+  default.conf: |
+    upstream app_backend {
+        server 127.0.0.1:8080;
+        keepalive 64;
+    }
+
+    upstream cleanup_harness {
+        server 127.0.0.1:18090;
+        keepalive 8;
+    }
+
+    map $request_method $is_write_method {
+        default 0;
+        POST    1;
+        PUT     1;
+        PATCH   1;
+        DELETE  1;
+    }
+
+    map $http_x_loadcompass_run $has_lc_marker {
+        default 1;
+        ""      0;
+    }
+
+    server {
+        listen 8088;
+        server_name _;
+        keepalive_timeout 65;
+
+        # Cleanup & zero-residue verification endpoints (handled by cleanup harness sidecar)
+        location /internal/loadtest/ {
+            if ($has_lc_marker = 0) {
+                add_header Content-Type application/json always;
+                return 403 '{"error":"MISROUTING_BLOCKED","message":"Missing X-LoadCompass-Run marker header"}';
+            }
+            proxy_pass http://cleanup_harness;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-LoadCompass-Run $http_x_loadcompass_run;
+        }
+
+        # Application traffic with write-method misrouting guard
+        location / {
+            set $block_write "${is_write_method}:${has_lc_marker}";
+            if ($block_write = "1:0") {
+                add_header Content-Type application/json always;
+                return 403 '{"error":"MISROUTING_BLOCKED","message":"Mutating requests in loadtest sandbox require X-LoadCompass-Run"}';
+            }
+
+            proxy_pass http://app_backend;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_read_timeout 60s;
+        }
+    }
