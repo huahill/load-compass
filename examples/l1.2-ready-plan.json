@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "status": "ready",
+  "target": {
+    "environment": "lab",
+    "revision": "v1",
+    "service": "catalog"
+  },
+  "load": {
+    "duration_seconds": 60,
+    "iterations_per_second": 5,
+    "max_concurrency": 10,
+    "max_total_requests": 1000,
+    "redirects": 0,
+    "retries": 0,
+    "iterations": 300
+  },
+  "scenarios": [
+    {
+      "name": "browse",
+      "status": "ready",
+      "iterations": 300,
+      "requests_per_iteration": 1,
+      "request_count": 300,
+      "blocking_findings": [],
+      "findings": [],
+      "steps": [
+        {
+          "name": "list-products",
+          "method": "GET",
+          "path": "/products",
+          "query": {
+            "page": 1,
+            "page_size": 20
+          },
+          "effect": "read",
+          "assertions": [
+            {
+              "kind": "status",
+              "equals": 200
+            },
+            {
+              "kind": "json_type",
+              "path": "$.items",
+              "equals": "array"
+            }
+          ],
+          "evidence": "verified"
+        }
+      ]
+    }
+  ],
+  "findings": []
+}

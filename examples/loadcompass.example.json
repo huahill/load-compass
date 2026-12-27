@@ -1,0 +1,15 @@
+{
+  "service": "catalog",
+  "environment": "lab",
+  "revision": "v1",
+  "namespace": "example",
+  "container": "api",
+  "pods": ["catalog-a", "catalog-b"],
+  "cpu_limit_cores": 1,
+  "memory_limit_mib": 512,
+  "range": {
+    "start": 1735689600,
+    "end": 1735693140,
+    "step_seconds": 60
+  }
+}

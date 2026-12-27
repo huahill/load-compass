@@ -1,0 +1,2282 @@
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use loadcompass::cli::run_from_args;
+use loadcompass::cluster::{collect_with, CollectArgs};
+use loadcompass::diagnosis::diagnose_run;
+use loadcompass::observations::{analyze_l0, quantity};
+use loadcompass::planning::{review_plan, validate_spec_doc};
+use loadcompass::regression::compare_diagnoses;
+use loadcompass::report::{render_comparison, render_diagnosis, render_l0};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("lc-test-{prefix}-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read_json_file(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn write_json_file(path: &Path, val: &Value) {
+    fs::write(path, serde_json::to_string_pretty(val).unwrap()).unwrap();
+}
+
+fn assert_safe_html(html: &str) {
+    assert!(html.contains("default-src 'none'; style-src 'unsafe-inline'"));
+    assert!(!html.to_lowercase().contains("<script"));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+}
+
+#[test]
+fn l0_demo_and_quantity_and_existing_out_refused() {
+    assert!((quantity("500m", false).unwrap() - 0.5).abs() < 1e-9);
+    assert!((quantity("250000000n", false).unwrap() - 0.25).abs() < 1e-9);
+    assert!((quantity("256Mi", true).unwrap() - 256.0).abs() < 1e-9);
+    assert!((quantity("1Gi", true).unwrap() - 1024.0).abs() < 1e-9);
+    assert!(quantity("-5m", false).is_err());
+
+    let tmp = TempDir::new("demo");
+    let out = tmp.path().join("demo-out");
+    let code = run_from_args(["lc", "demo", "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    let summary = read_json_file(&out.join("summary.json"));
+    assert_eq!(summary["schema"], 1);
+    assert_eq!(summary["level"], "L0");
+    assert_eq!(summary["source"], "synthetic");
+    let html = fs::read_to_string(out.join("report.html")).unwrap();
+    assert_safe_html(&html);
+    assert!(html.contains("LoadCompass"));
+
+    // Existing --out directory must be refused (exit 2)
+    let code2 = run_from_args(["lc", "demo", "--out", out.to_str().unwrap()]);
+    assert_eq!(code2, 2);
+}
+
+#[test]
+fn l0_collect_with_mock_k8s_and_prometheus_multi_standard_adapters() {
+    let tmp = TempDir::new("collect");
+    let kube = tmp.path().join("kube.yml");
+    fs::write(&kube, "apiVersion: v1\nkind: Config\n").unwrap();
+
+    let args = CollectArgs {
+        kubeconfig: kube,
+        context: None,
+        environment: "staging".into(),
+        namespace: "payments".into(),
+        deployment: Some("checkout-api".into()),
+        container: Some("api".into()),
+        days: None,
+        minutes: Some(15),
+        step_seconds: Some(30),
+        diagnostics: true,
+        prom_namespace: Some("monitoring".into()),
+        prom_service: Some("prometheus".into()),
+        cluster: None,
+        service: None,
+        qps_counter: None,
+        backlog_gauge: None,
+    };
+
+    let mock_get = |_a: &CollectArgs,
+                    path: &str,
+                    _label: &str|
+     -> loadcompass::observations::Result<Value> {
+        if path.contains("/apis/apps/v1/namespaces/payments/deployments/checkout-api") {
+            return Ok(json!({
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "checkout-api",
+                    "namespace": "payments",
+                    "uid": "dep-1",
+                    "annotations": {"deployment.kubernetes.io/revision": "7"}
+                },
+                "spec": {
+                    "replicas": 2,
+                    "selector": {"matchLabels": {"app": "checkout-api"}},
+                    "template": {
+                        "spec": {
+                            "containers": [{
+                                "name": "api",
+                                "resources": {
+                                    "requests": {"cpu": "250m", "memory": "256Mi"},
+                                    "limits": {"cpu": "1", "memory": "512Mi"}
+                                }
+                            }]
+                        }
+                    }
+                },
+                "status": {"readyReplicas": 2, "availableReplicas": 2}
+            }));
+        }
+        if path == "/api/v1/namespaces/monitoring/services/prometheus" {
+            return Ok(json!({
+                "metadata": {"name": "prometheus", "namespace": "monitoring"},
+                "spec": {
+                    "selector": {"app": "prometheus"},
+                    "ports": [{"name": "http", "port": 9090, "protocol": "TCP"}]
+                }
+            }));
+        }
+        if path.contains("/label/__name__/values") {
+            return Ok(json!({
+                "status": "success",
+                "data": ["http_server_request_duration_seconds_count"]
+            }));
+        }
+        if path.contains("/api/v1/query?") {
+            if path.contains("http_server_request_duration_seconds_count") {
+                // OTel semantic convention adapter!
+                return Ok(json!({
+                    "status": "success",
+                    "data": {
+                        "resultType": "vector",
+                        "result": [
+                            {"metric": {"http_request_method": "GET", "http_route": "/api/orders"}, "value": [1700000000, "600"]},
+                            {"metric": {"http_request_method": "GET", "http_route": "/api/catalog"}, "value": [1700000000, "400"]},
+                            {"metric": {"http_request_method": "GET", "http_route": "/healthz"}, "value": [1700000000, "9999"]},
+                            {"metric": {"http_request_method": "POST", "http_route": "/api/orders"}, "value": [1700000000, "500"]}
+                        ]
+                    }
+                }));
+            }
+            return Ok(
+                json!({"status": "success", "data": {"resultType": "vector", "result": []}}),
+            );
+        }
+        if path.contains("/api/v1/query_range?") {
+            let qs = path.split('?').nth(1).unwrap_or("");
+            let mut start = 0_i64;
+            let mut end = 0_i64;
+            let mut step = 30_i64;
+            for pair in qs.split('&') {
+                let mut kv = pair.splitn(2, '=');
+                match (kv.next(), kv.next()) {
+                    (Some("start"), Some(v)) => start = v.parse().unwrap_or(0),
+                    (Some("end"), Some(v)) => end = v.parse().unwrap_or(0),
+                    (Some("step"), Some(v)) => step = v.parse().unwrap_or(30),
+                    _ => {}
+                }
+            }
+            let count = ((end - start) / step + 1) as usize;
+            if path.contains("container_cpu_usage_seconds_total")
+                || path.contains("container_memory_working_set_bytes")
+            {
+                let m_vals: Vec<Value> = (0..count)
+                    .map(|i| {
+                        let v = if path.contains("memory") {
+                            "134217728"
+                        } else {
+                            "0.18"
+                        };
+                        json!([start + i as i64 * step, v])
+                    })
+                    .collect();
+                return Ok(
+                    json!({"status": "success", "data": {"resultType": "matrix", "result": [{"metric": {"namespace": "payments", "pod": "checkout-api-abc", "container": "api"}, "values": m_vals}]}}),
+                );
+            }
+            if path.contains("kube_deployment_spec_replicas") {
+                let exp_vals: Vec<Value> = (0..count)
+                    .map(|i| json!([start + i as i64 * step, "1"]))
+                    .collect();
+                return Ok(
+                    json!({"status": "success", "data": {"resultType": "matrix", "result": [{"metric": {"namespace": "payments"}, "values": exp_vals}]}}),
+                );
+            }
+            if path.contains("kube_pod_owner") {
+                let one_vals: Vec<Value> = (0..count)
+                    .map(|i| json!([start + i as i64 * step, "1"]))
+                    .collect();
+                return Ok(
+                    json!({"status": "success", "data": {"resultType": "matrix", "result": [{"metric": {"namespace": "payments", "pod": "checkout-api-abc"}, "values": one_vals}]}}),
+                );
+            }
+            return Ok(
+                json!({"status": "success", "data": {"resultType": "matrix", "result": []}}),
+            );
+        }
+        Ok(json!({"status": "success", "data": {"resultType": "matrix", "result": []}}))
+    };
+
+    let (cfg, raw) = collect_with(&args, mock_get).unwrap();
+    let summary = analyze_l0(&cfg, &raw);
+    assert_eq!(summary["source"], "prometheus-live");
+    let shares = summary["diagnostics"]["read_endpoint_shares"]
+        .as_array()
+        .unwrap();
+    assert_eq!(shares.len(), 2);
+    assert_eq!(shares[0]["uri"], "/api/orders");
+    assert_eq!(shares[0]["suggested_weight"], 60);
+    assert_eq!(shares[1]["uri"], "/api/catalog");
+    assert_eq!(shares[1]["suggested_weight"], 40);
+    let html = render_l0(&summary);
+    assert_safe_html(&html);
+    assert!(html.contains("/api/orders"));
+}
+
+#[test]
+fn l1_l2_l3_examples_plan_review_and_safety_gates() {
+    let tmp = TempDir::new("plans");
+
+    // L1 example contains 3 scenarios: browse (ready), detail (review), sync-status (blocked) -> overall blocked (exit 3)
+    let l1_out = tmp.path().join("l1");
+    let code_l1 = run_from_args([
+        "lc",
+        "plan",
+        "--spec",
+        repo_root()
+            .join("examples/l1.1-plan.example.json")
+            .to_str()
+            .unwrap(),
+        "--out",
+        l1_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code_l1, 3);
+    let l1_plan = read_json_file(&l1_out.join("plan.json"));
+    assert_eq!(l1_plan["status"], "blocked");
+    assert_eq!(l1_plan["scenarios"][0]["status"], "ready");
+    assert_eq!(l1_plan["scenarios"][1]["status"], "review");
+    assert_eq!(l1_plan["scenarios"][2]["status"], "blocked");
+
+    for (name, rel, expected_level) in [
+        ("l2", "examples/l2-write-plan.example.json", "L2"),
+        ("l3", "examples/l3-chain-plan.example.json", "L3"),
+    ] {
+        let out = tmp.path().join(name);
+        let spec_path = repo_root().join(rel);
+        let code = run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 0, "plan failed for {rel}");
+        let plan = read_json_file(&out.join("plan.json"));
+        assert_eq!(plan["status"], "ready");
+        assert_eq!(plan["level"], expected_level);
+    }
+
+    // Security gates: raw credential header rejected; non-LC_ env rejected; L2 shared db rejected; L3 <2 real_isolated rejected
+    let mut bad_l1 = read_json_file(&repo_root().join("examples/l1.1-plan.example.json"));
+    bad_l1["scenarios"][0]["headers"] = json!({"Authorization": "Bearer secret"});
+    assert!(validate_spec_doc(&bad_l1).is_err());
+
+    let mut bad_env = read_json_file(&repo_root().join("examples/l1.1-plan.example.json"));
+    bad_env["scenarios"][0]["headers_from_env"] = json!({"Authorization": "AWS_SECRET_KEY"});
+    assert!(validate_spec_doc(&bad_env).is_err());
+
+    let mut good_env = read_json_file(&repo_root().join("examples/l1.1-plan.example.json"));
+    good_env["scenarios"] = json!([good_env["scenarios"][0].clone()]);
+    good_env["scenarios"][0]["headers_from_env"] = json!({"Authorization": "LC_API_TOKEN"});
+    let rev = review_plan(&validate_spec_doc(&good_env).unwrap()).unwrap();
+    assert_eq!(rev["status"], "ready");
+
+    let mut bad_l2 = read_json_file(&repo_root().join("examples/l2-write-plan.example.json"));
+    bad_l2["isolation"]["dependencies"]["database"] = json!("shared");
+    let rev_l2 = review_plan(&validate_spec_doc(&bad_l2).unwrap()).unwrap();
+    assert_eq!(rev_l2["status"], "blocked");
+
+    let mut bad_l3 = read_json_file(&repo_root().join("examples/l3-chain-plan.example.json"));
+    bad_l3["chain"]["services"][1]["mode"] = json!("mock");
+    let rev_l3 = review_plan(&validate_spec_doc(&bad_l3).unwrap()).unwrap();
+    assert_eq!(rev_l3["status"], "blocked");
+}
+
+async fn spawn_server<F, Fut>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+where
+    F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req| {
+                    let h = Arc::clone(&h);
+                    async move { Ok::<_, std::convert::Infallible>(h(req).await) }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+fn json_resp(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap()
+}
+
+#[test]
+fn l1_native_engine_weighted_mix_and_runtime_auth_headers_e2e() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let saw_auth = Arc::new(AtomicUsize::new(0));
+    let saw_auth_c = Arc::clone(&saw_auth);
+    let (addr, server_handle) = rt.block_on(spawn_server(move |req| {
+        let saw = Arc::clone(&saw_auth_c);
+        async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            if auth == "Bearer secret-ephemeral-token-999" {
+                saw.fetch_add(1, Ordering::SeqCst);
+            }
+            if path == "/api/slow" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                return json_resp(StatusCode::OK, json!({"ok": true, "kind": "slow"}));
+            }
+            if path == "/api/mid" {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                return json_resp(StatusCode::OK, json!({"ok": true, "kind": "mid"}));
+            }
+            json_resp(StatusCode::OK, json!({"ok": true, "kind": "fast"}))
+        }
+    }));
+
+    let tmp = TempDir::new("l1-weighted");
+    let spec_path = tmp.path().join("spec.json");
+    write_json_file(
+        &spec_path,
+        &json!({
+            "schema": 1,
+            "target": {"service": "catalog", "environment": "local-test", "revision": "r1"},
+            "load": {
+                "iterations_per_second": 10,
+                "duration_seconds": 2,
+                "max_total_requests": 100,
+                "max_concurrency": 10,
+                "retries": 0,
+                "redirects": 0
+            },
+            "scenarios": [{
+                "name": "weighted-read",
+                "selection": "weighted",
+                "headers_from_env": {"Authorization": "LC_TEST_AUTH_HEADER"},
+                "steps": [
+                    {
+                        "name": "fast", "method": "GET", "path": "/api/fast", "effect": "read", "weight": 60,
+                        "assertions": [{"kind": "status", "equals": 200}, {"kind": "json_value", "path": "$.ok", "equals": true}]
+                    },
+                    {
+                        "name": "mid", "method": "GET", "path": "/api/mid", "effect": "read", "weight": 30,
+                        "assertions": [{"kind": "status", "equals": 200}, {"kind": "json_value", "path": "$.ok", "equals": true}]
+                    },
+                    {
+                        "name": "slow", "method": "GET", "path": "/api/slow", "effect": "read", "weight": 10,
+                        "assertions": [{"kind": "status", "equals": 200}, {"kind": "json_value", "path": "$.ok", "equals": true}]
+                    }
+                ]
+            }]
+        }),
+    );
+
+    let plan_dir = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap()
+        ]),
+        0
+    );
+
+    // Missing env var must fail cleanly with exit 2
+    std::env::remove_var("LC_TEST_AUTH_HEADER");
+    let run_fail_dir = tmp.path().join("run-missing-env");
+    let base_url = format!("http://{addr}");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "weighted-read",
+            "--base-url",
+            &base_url,
+            "--out",
+            run_fail_dir.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    // Set secret env var and run
+    std::env::set_var("LC_TEST_AUTH_HEADER", "Bearer secret-ephemeral-token-999");
+    let run_dir = tmp.path().join("run-ok");
+    let code = run_from_args([
+        "lc",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "weighted-read",
+        "--base-url",
+        &base_url,
+        "--out",
+        run_dir.to_str().unwrap(),
+    ]);
+    std::env::remove_var("LC_TEST_AUTH_HEADER");
+    server_handle.abort();
+
+    assert_eq!(code, 0);
+    assert_eq!(saw_auth.load(Ordering::SeqCst), 20);
+
+    // Secret MUST NEVER appear on disk!
+    let exec_text = fs::read_to_string(run_dir.join("execution.json")).unwrap();
+    let metrics_text = fs::read_to_string(run_dir.join("metrics.json")).unwrap();
+    assert!(!exec_text.contains("secret-ephemeral-token-999"));
+    assert!(!metrics_text.contains("secret-ephemeral-token-999"));
+
+    let exec: Value = serde_json::from_str(&exec_text).unwrap();
+    assert_eq!(exec["status"], "passed");
+    assert_eq!(exec["engine"], "loadcompass-native-rust");
+    assert_eq!(exec["summary"]["actual_requests"], 20);
+    assert_eq!(exec["summary"]["business_ok_requests"], 20);
+    assert!(exec["summary"]["timing_breakdown_ms"]["waiting"]["p95"]
+        .as_f64()
+        .is_some());
+
+    // Exact 60/30/10 smooth-weighted counts over 20 iterations -> 12 / 6 / 2!
+    let by_step = exec["summary"]["by_step"].as_array().unwrap();
+    let counts: HashMap<&str, i64> = by_step
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["requests"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(counts["fast"], 12);
+    assert_eq!(counts["mid"], 6);
+    assert_eq!(counts["slow"], 2);
+
+    // Diagnose & render HTML report
+    let diag = diagnose_run(&run_dir.join("execution.json"), None, None, None).unwrap();
+    let html = render_diagnosis(&diag, Some(&serde_json::from_str(&metrics_text).unwrap()));
+    assert_safe_html(&html);
+    assert!(html.contains(r#"<html lang="en">"#));
+    assert!(html.contains("Per-Endpoint Traffic &amp; Latency Breakdown"));
+    assert!(html.contains("slow"));
+}
+
+#[test]
+fn l1_native_engine_guard_stops_on_error_rate_and_stop_file() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(spawn_server(|_req| async move {
+        json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"ok": false}))
+    }));
+
+    let tmp = TempDir::new("l1-guards");
+    let spec_path = tmp.path().join("spec.json");
+    write_json_file(
+        &spec_path,
+        &json!({
+            "schema": 1,
+            "target": {"service": "broken-api", "environment": "local-test", "revision": "r1"},
+            "load": {
+                "iterations_per_second": 20,
+                "duration_seconds": 10,
+                "max_total_requests": 300,
+                "max_concurrency": 10,
+                "retries": 0,
+                "redirects": 0
+            },
+            "scenarios": [{
+                "name": "err-check",
+                "steps": [{
+                    "name": "hit",
+                    "method": "GET",
+                    "path": "/fail",
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "json_value", "path": "$.ok", "equals": true}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let plan_dir = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap()
+        ]),
+        0
+    );
+
+    let run_dir = tmp.path().join("run-err");
+    let base_url = format!("http://{addr}");
+    let code = run_from_args([
+        "lc",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "err-check",
+        "--base-url",
+        &base_url,
+        "--max-error-rate",
+        "0.2",
+        "--poll-interval",
+        "0.1",
+        "--out",
+        run_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 5);
+    let exec = read_json_file(&run_dir.join("execution.json"));
+    assert_eq!(exec["status"], "stopped");
+    assert_eq!(exec["reason"], "error_rate");
+
+    // Test stop-file immediate stop
+    let stop_file = tmp.path().join("STOP");
+    fs::write(&stop_file, "stop").unwrap();
+    let run_stop_dir = tmp.path().join("run-stop");
+    let code2 = run_from_args([
+        "lc",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "err-check",
+        "--base-url",
+        &base_url,
+        "--stop-file",
+        stop_file.to_str().unwrap(),
+        "--poll-interval",
+        "0.05",
+        "--out",
+        run_stop_dir.to_str().unwrap(),
+    ]);
+    server_handle.abort();
+    assert_eq!(code2, 5);
+    let exec2 = read_json_file(&run_stop_dir.join("execution.json"));
+    assert_eq!(exec2["reason"], "stop_file");
+}
+
+#[test]
+fn l2_async_lifecycle_normal_and_misrouting_abort_and_fake_202() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let jobs: Arc<Mutex<HashMap<String, (String, u32)>>> = Arc::new(Mutex::new(HashMap::new()));
+    let reject_unmarked = Arc::new(AtomicBool::new(true));
+    let fail_terminal = Arc::new(AtomicBool::new(false));
+    let submit_count = Arc::new(AtomicUsize::new(0));
+
+    let j_c = Arc::clone(&jobs);
+    let r_c = Arc::clone(&reject_unmarked);
+    let f_c = Arc::clone(&fail_terminal);
+    let s_c = Arc::clone(&submit_count);
+
+    let (addr, server_handle) = rt.block_on(spawn_server(move |req| {
+        let j = Arc::clone(&j_c);
+        let r = Arc::clone(&r_c);
+        let f = Arc::clone(&f_c);
+        let s = Arc::clone(&s_c);
+        async move {
+            let method = req.method().as_str().to_string();
+            let path = req.uri().path().to_string();
+            let marker = req
+                .headers()
+                .get("x-loadcompass-run")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+
+            if method == "POST" && path == "/jobs" {
+                if marker.is_none() {
+                    if r.load(Ordering::SeqCst) {
+                        return json_resp(
+                            StatusCode::FORBIDDEN,
+                            json!({"error": "missing isolation header"}),
+                        );
+                    }
+                    return json_resp(StatusCode::ACCEPTED, json!({"id": "leaked"}));
+                }
+                let id = format!("job-{}", s.fetch_add(1, Ordering::SeqCst) + 1);
+                j.lock().unwrap().insert(id.clone(), (marker.unwrap(), 0));
+                return json_resp(StatusCode::ACCEPTED, json!({"id": id, "status": "queued"}));
+            }
+            if method == "GET" && path.starts_with("/jobs/runs/") && path.ends_with("/count") {
+                let run_id = path
+                    .trim_start_matches("/jobs/runs/")
+                    .trim_end_matches("/count");
+                let rem = j
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|(rid, _)| rid == run_id)
+                    .count();
+                return json_resp(StatusCode::OK, json!({"remaining": rem}));
+            }
+            if method == "DELETE" && path.starts_with("/jobs/runs/") {
+                let run_id = path.trim_start_matches("/jobs/runs/");
+                j.lock().unwrap().retain(|_, (rid, _)| rid != run_id);
+                return json_resp(StatusCode::OK, json!({"cleaned": true}));
+            }
+            if method == "GET" && path.starts_with("/jobs/") {
+                let id = path.trim_start_matches("/jobs/").to_string();
+                let mut map = j.lock().unwrap();
+                if let Some(entry) = map.get_mut(&id) {
+                    entry.1 += 1;
+                    if f.load(Ordering::SeqCst) {
+                        return json_resp(StatusCode::OK, json!({"id": id, "status": "failed"}));
+                    }
+                    return json_resp(StatusCode::OK, json!({"id": id, "status": "completed"}));
+                }
+                return json_resp(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+            }
+            json_resp(StatusCode::NOT_FOUND, json!({}))
+        }
+    }));
+
+    let tmp = TempDir::new("l2-e2e");
+    let spec_path = tmp.path().join("l2.json");
+    let mut spec = read_json_file(&repo_root().join("examples/l2-write-plan.example.json"));
+    spec["load"]["iterations_per_second"] = json!(5);
+    spec["load"]["duration_seconds"] = json!(2);
+    spec["load"]["max_concurrency"] = json!(5);
+    spec["load"]["drain_timeout_seconds"] = json!(10);
+    spec["scenarios"][0]["steps"][0]["poll"]["interval_ms"] = json!(50);
+    write_json_file(&spec_path, &spec);
+
+    let plan_dir = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap()
+        ]),
+        0
+    );
+    let base_url = format!("http://{addr}");
+
+    // 1. Normal L2 run
+    let run_ok = tmp.path().join("run-ok");
+    let code = run_from_args([
+        "lc",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "async-job-lifecycle",
+        "--base-url",
+        &base_url,
+        "--out",
+        run_ok.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    let exec_ok = read_json_file(&run_ok.join("execution.json"));
+    assert_eq!(exec_ok["status"], "passed");
+    assert_eq!(exec_ok["l2_lifecycle"]["misrouting_probe"]["passed"], true);
+    assert_eq!(exec_ok["l2_lifecycle"]["drain"]["drained_cleanly"], true);
+    assert_eq!(exec_ok["l2_lifecycle"]["cleanup"]["passed"], true);
+    assert_eq!(exec_ok["l2_lifecycle"]["residue_check"]["passed"], true);
+    assert_eq!(exec_ok["l2_lifecycle"]["residue_check"]["remaining"], 0);
+    assert_eq!(exec_ok["summary"]["l2_metrics"]["terminal_ok"], 10);
+
+    // 2. Misrouting probe fails -> ZERO traffic sent!
+    let before = submit_count.load(Ordering::SeqCst);
+    reject_unmarked.store(false, Ordering::SeqCst);
+    let run_mis = tmp.path().join("run-mis");
+    let code_mis = run_from_args([
+        "lc",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "async-job-lifecycle",
+        "--base-url",
+        &base_url,
+        "--out",
+        run_mis.to_str().unwrap(),
+    ]);
+    assert_eq!(code_mis, 4);
+    assert_eq!(submit_count.load(Ordering::SeqCst), before);
+    let diag_mis = diagnose_run(&run_mis.join("execution.json"), None, None, None).unwrap();
+    assert_eq!(diag_mis["verdict"], "invalid_measurement");
+    assert!(diag_mis["counterexamples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["code"] == "MISROUTING_PROBE_FAILED"));
+
+    // 3. Fake-202 terminal failure -> triggers --max-terminal-failure-rate & runs cleanup!
+    reject_unmarked.store(true, Ordering::SeqCst);
+    fail_terminal.store(true, Ordering::SeqCst);
+    let run_f202 = tmp.path().join("run-f202");
+    let code_f202 = run_from_args([
+        "lc",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "async-job-lifecycle",
+        "--base-url",
+        &base_url,
+        "--max-terminal-failure-rate",
+        "0.1",
+        "--poll-interval",
+        "0.05",
+        "--out",
+        run_f202.to_str().unwrap(),
+    ]);
+    server_handle.abort();
+    assert_eq!(code_f202, 5);
+    let exec_f202 = read_json_file(&run_f202.join("execution.json"));
+    assert_eq!(exec_f202["reason"], "terminal_failure_rate");
+    assert_eq!(exec_f202["l2_lifecycle"]["cleanup"]["passed"], true);
+    assert_eq!(exec_f202["l2_lifecycle"]["residue_check"]["passed"], true);
+    let diag_f202 = diagnose_run(&run_f202.join("execution.json"), None, None, None).unwrap();
+    assert_eq!(diag_f202["verdict"], "threshold_breached");
+    assert!(diag_f202["counterexamples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["code"] == "SUBMIT_OK_TERMINAL_FAILED"));
+    let html_f202 = render_diagnosis(&diag_f202, None);
+    assert_safe_html(&html_f202);
+    assert!(html_f202.contains("L2 Isolated Write &amp; Async Lifecycle Verification"));
+}
+
+#[test]
+fn l3_full_chain_e2e_pinpoints_bottleneck_hop_and_late_callback_guard() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let traces_by_run: Arc<Mutex<HashMap<String, Vec<Value>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let reject_late_cb = Arc::new(AtomicBool::new(true));
+
+    let t_c = Arc::clone(&traces_by_run);
+    let cb_c = Arc::clone(&reject_late_cb);
+    let (addr, server_handle) = rt.block_on(spawn_server(move |req| {
+        let traces = Arc::clone(&t_c);
+        let r_cb = Arc::clone(&cb_c);
+        async move {
+            let method = req.method().as_str().to_string();
+            let path = req.uri().path().to_string();
+            let marker = req.headers().get("x-loadcompass-run").and_then(|v| v.to_str().ok()).map(String::from);
+            let trace_id = req.headers().get("x-loadcompass-trace").and_then(|v| v.to_str().ok()).map(String::from);
+            let _body = req.into_body().collect().await.ok();
+
+            if method == "POST" && path == "/orders" {
+                let Some(run_id) = marker else {
+                    return json_resp(StatusCode::FORBIDDEN, json!({"error": "missing marker"}));
+                };
+                let tid = trace_id.unwrap_or_else(|| "missing".into());
+                let order_id = format!("ord-{tid}");
+                traces.lock().unwrap().entry(run_id).or_default().push(json!({
+                    "trace_id": tid,
+                    "status": "completed",
+                    "total_ms": 215.0,
+                    "retries": 0,
+                    "duplicate_deliveries": 0,
+                    "late_callbacks_rejected": 1,
+                    "marker_missing_rejected": 0,
+                    "consumer_restarts": 0,
+                    "hops": [
+                        {"service": "order-gateway", "kind": "http", "duration_ms": 15.0, "status": "ok"},
+                        {"service": "fulfillment-worker", "kind": "queue", "duration_ms": 185.0, "status": "ok"},
+                        {"service": "payment-notifier", "kind": "callback", "duration_ms": 15.0, "status": "ok"}
+                    ]
+                }));
+                return json_resp(StatusCode::ACCEPTED, json!({"id": order_id, "status": "accepted"}));
+            }
+            if method == "POST" && path == "/callbacks/unknown-trace" {
+                if r_cb.load(Ordering::SeqCst) {
+                    return json_resp(StatusCode::NOT_FOUND, json!({"rejected": true}));
+                }
+                return json_resp(StatusCode::OK, json!({"accepted": true}));
+            }
+            if method == "GET" && path.starts_with("/orders/runs/") && path.ends_with("/count") {
+                let run_id = path.trim_start_matches("/orders/runs/").trim_end_matches("/count");
+                let rem = traces.lock().unwrap().get(run_id).map(|v| v.len()).unwrap_or(0);
+                return json_resp(StatusCode::OK, json!({"remaining": rem}));
+            }
+            if method == "DELETE" && path.starts_with("/orders/runs/") {
+                let run_id = path.trim_start_matches("/orders/runs/");
+                traces.lock().unwrap().remove(run_id);
+                return json_resp(StatusCode::OK, json!({"cleaned": true}));
+            }
+            if method == "GET" && path.starts_with("/orders/") {
+                return json_resp(StatusCode::OK, json!({"status": "completed"}));
+            }
+            if method == "GET" && path.starts_with("/traces/runs/") {
+                let run_id = path.trim_start_matches("/traces/runs/");
+                let list = traces.lock().unwrap().get(run_id).cloned().unwrap_or_default();
+                return json_resp(StatusCode::OK, json!({"traces": list}));
+            }
+            json_resp(StatusCode::NOT_FOUND, json!({}))
+        }
+    }));
+
+    let tmp = TempDir::new("l3-e2e");
+    let spec_path = tmp.path().join("l3.json");
+    let mut spec = read_json_file(&repo_root().join("examples/l3-chain-plan.example.json"));
+    spec["load"]["iterations_per_second"] = json!(5);
+    spec["load"]["duration_seconds"] = json!(2);
+    spec["load"]["max_concurrency"] = json!(5);
+    spec["load"]["drain_timeout_seconds"] = json!(10);
+    spec["chain"]["environment_diffs"] = json!(["<script>alert(1)</script> vs prod 3AZ"]);
+    write_json_file(&spec_path, &spec);
+
+    let plan_dir = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap()
+        ]),
+        0
+    );
+    let base_url = format!("http://{addr}");
+
+    let run_dir = tmp.path().join("run-l3");
+    let code = run_from_args([
+        "lc",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "order-to-fulfillment-chain",
+        "--base-url",
+        &base_url,
+        "--out",
+        run_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+
+    let diag = diagnose_run(&run_dir.join("execution.json"), None, None, None).unwrap();
+    let ca = &diag["facts"]["chain_analysis"];
+    assert_eq!(ca["total_traces"], 10);
+    assert_eq!(ca["bottleneck_hop"]["service"], "fulfillment-worker");
+    assert!(diag["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["code"] == "CHAIN_HOP_BOTTLENECK"));
+
+    let html = render_diagnosis(&diag, None);
+    assert_safe_html(&html);
+    assert!(html.contains("L3 Multi-Service Chain Attribution"));
+    assert!(html.contains("fulfillment-worker"));
+    // XSS payload in environment_diffs MUST be escaped!
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    // Late-callback probe failure aborts before traffic!
+    reject_late_cb.store(false, Ordering::SeqCst);
+    let run_late_fail = tmp.path().join("run-late-fail");
+    let code2 = run_from_args([
+        "lc",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "order-to-fulfillment-chain",
+        "--base-url",
+        &base_url,
+        "--out",
+        run_late_fail.to_str().unwrap(),
+    ]);
+    server_handle.abort();
+    assert_eq!(code2, 4);
+    let diag2 = diagnose_run(&run_late_fail.join("execution.json"), None, None, None).unwrap();
+    assert!(diag2["counterexamples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["code"] == "LATE_CALLBACK_PROBE_FAILED"));
+}
+
+#[test]
+fn l1_4_and_l1_5_synthetic_examples_end_to_end() {
+    let tmp = TempDir::new("l14-l15");
+    let l14 = repo_root().join("examples/l1.4-synthetic");
+    let diag_out = tmp.path().join("diag");
+    let code = run_from_args([
+        "lc",
+        "diagnose",
+        "--execution",
+        l14.join("execution.json").to_str().unwrap(),
+        "--service",
+        l14.join("service-summary.json").to_str().unwrap(),
+        "--dependencies",
+        l14.join("dependencies.json").to_str().unwrap(),
+        "--criteria",
+        l14.join("criteria.json").to_str().unwrap(),
+        "--out",
+        diag_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    let diag = read_json_file(&diag_out.join("diagnosis.json"));
+    assert_eq!(diag["verdict"], "verified_lower_bound");
+    assert!(
+        diag["capacity_lower_bound"]["requests_per_second"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    let rep_out = tmp.path().join("rep");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "report",
+            "--diagnosis",
+            diag_out.join("diagnosis.json").to_str().unwrap(),
+            "--metrics",
+            l14.join("metrics.json").to_str().unwrap(),
+            "--out",
+            rep_out.to_str().unwrap(),
+        ]),
+        0
+    );
+    let rep_html = fs::read_to_string(rep_out.join("report.html")).unwrap();
+    assert_safe_html(&rep_html);
+
+    // L1.5 compare: bundled baseline vs candidate (check comparability + regression)
+    let l15 = repo_root().join("examples/l1.5-synthetic");
+    let cmp_bundled = tmp.path().join("cmp-bundled");
+    let c_b = run_from_args([
+        "lc",
+        "compare",
+        "--baseline",
+        l15.join("baseline-diagnosis.json").to_str().unwrap(),
+        "--candidate",
+        l15.join("candidate-diagnosis.json").to_str().unwrap(),
+        "--baseline-meta",
+        l15.join("baseline-meta.json").to_str().unwrap(),
+        "--candidate-meta",
+        l15.join("candidate-meta.json").to_str().unwrap(),
+        "--criteria",
+        l15.join("regression-criteria.json").to_str().unwrap(),
+        "--out",
+        cmp_bundled.to_str().unwrap(),
+    ]);
+    let bundled_json = read_json_file(&cmp_bundled.join("comparison.json"));
+    assert_eq!(bundled_json["comparability"]["comparable"], true);
+    assert!(matches!(c_b, 0 | 3));
+    assert_safe_html(&fs::read_to_string(cmp_bundled.join("report.html")).unwrap());
+
+    // Self-compare with meta -> no_regression (exit 0)
+    let cmp_ok = tmp.path().join("cmp-ok");
+    let c1 = run_from_args([
+        "lc",
+        "compare",
+        "--baseline",
+        l15.join("baseline-diagnosis.json").to_str().unwrap(),
+        "--candidate",
+        l15.join("baseline-diagnosis.json").to_str().unwrap(),
+        "--baseline-meta",
+        l15.join("baseline-meta.json").to_str().unwrap(),
+        "--candidate-meta",
+        l15.join("baseline-meta.json").to_str().unwrap(),
+        "--out",
+        cmp_ok.to_str().unwrap(),
+    ]);
+    assert_eq!(c1, 0);
+
+    // Without meta -> not_comparable (exit 3)
+    let cmp_nc = tmp.path().join("cmp-nc");
+    let c2 = run_from_args([
+        "lc",
+        "compare",
+        "--baseline",
+        l15.join("baseline-diagnosis.json").to_str().unwrap(),
+        "--candidate",
+        l15.join("baseline-diagnosis.json").to_str().unwrap(),
+        "--out",
+        cmp_nc.to_str().unwrap(),
+    ]);
+    assert_eq!(c2, 3);
+    assert_eq!(
+        read_json_file(&cmp_nc.join("comparison.json"))["verdict"],
+        "not_comparable"
+    );
+
+    // Without meta + --allow-unverified-scale -> no_regression (exit 0)
+    let cmp_allow = compare_diagnoses(
+        &l15.join("baseline-diagnosis.json"),
+        &l15.join("baseline-diagnosis.json"),
+        None,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(cmp_allow["verdict"], "no_regression");
+    assert_safe_html(&render_comparison(&cmp_allow));
+
+    // Regressed candidate (elevated P95 latency) -> exit 3, verdict = regressed
+    let mut reg_cand = read_json_file(&l15.join("baseline-diagnosis.json"));
+    reg_cand["target"]["revision"] = json!("v2-slow");
+    reg_cand["facts"]["latency_ms"]["p95"] = json!(500.0);
+    let reg_cand_path = tmp.path().join("reg-cand.json");
+    write_json_file(&reg_cand_path, &reg_cand);
+    let cmp_reg = tmp.path().join("cmp-reg");
+    let c3 = run_from_args([
+        "lc",
+        "compare",
+        "--baseline",
+        l15.join("baseline-diagnosis.json").to_str().unwrap(),
+        "--candidate",
+        reg_cand_path.to_str().unwrap(),
+        "--baseline-meta",
+        l15.join("baseline-meta.json").to_str().unwrap(),
+        "--candidate-meta",
+        l15.join("baseline-meta.json").to_str().unwrap(),
+        "--out",
+        cmp_reg.to_str().unwrap(),
+    ]);
+    assert_eq!(c3, 3);
+    assert_eq!(
+        read_json_file(&cmp_reg.join("comparison.json"))["verdict"],
+        "regressed"
+    );
+}
+
+#[test]
+fn l1_p95_latency_guard_and_remote_nonprod_gate() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr, server_handle) = rt.block_on(spawn_server(|_req| async move {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }));
+
+    let tmp = TempDir::new("l1-p95-remote");
+    let spec_path = tmp.path().join("spec.json");
+    write_json_file(
+        &spec_path,
+        &json!({
+            "schema": 1,
+            "target": {"service": "slow-api", "environment": "staging", "revision": "r2"},
+            "load": {
+                "iterations_per_second": 40,
+                "duration_seconds": 10,
+                "max_total_requests": 500,
+                "max_concurrency": 20,
+                "retries": 0,
+                "redirects": 0
+            },
+            "scenarios": [{
+                "name": "slow-read",
+                "steps": [{
+                    "name": "query",
+                    "method": "GET",
+                    "path": "/slow",
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "json_value", "path": "$.ok", "equals": true}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let plan_dir = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap()
+        ]),
+        0
+    );
+
+    // 1. P95 latency guard stops early once >=20 samples exceed 15ms
+    let run_p95 = tmp.path().join("run-p95");
+    let base_url = format!("http://{addr}");
+    let code = run_from_args([
+        "lc",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "slow-read",
+        "--base-url",
+        &base_url,
+        "--max-p95-latency-ms",
+        "15",
+        "--poll-interval",
+        "0.1",
+        "--out",
+        run_p95.to_str().unwrap(),
+    ]);
+    server_handle.abort();
+    assert_eq!(code, 5);
+    let exec = read_json_file(&run_p95.join("execution.json"));
+    assert_eq!(exec["status"], "stopped");
+    assert_eq!(exec["reason"], "latency_p95");
+
+    // 2. Remote host without --allow-remote-host -> rejected (exit 2)
+    let r1 = tmp.path().join("r1");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "slow-read",
+            "--base-url",
+            "https://staging.example.test",
+            "--out",
+            r1.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    // 3. Remote host with --allow-remote-host but missing stop guards (non-dry-run) -> rejected (exit 2)
+    let r2 = tmp.path().join("r2");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "slow-read",
+            "--base-url",
+            "https://staging.example.test",
+            "--allow-remote-host",
+            "staging.example.test",
+            "--out",
+            r2.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    // 4. Remote dry-run with matching --allow-remote-host -> allowed (exit 0, zero network)
+    let r3 = tmp.path().join("r3");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "slow-read",
+            "--base-url",
+            "https://staging.example.test",
+            "--allow-remote-host",
+            "staging.example.test",
+            "--dry-run",
+            "--out",
+            r3.to_str().unwrap(),
+        ]),
+        0
+    );
+    assert_eq!(
+        read_json_file(&r3.join("execution.json"))["status"],
+        "dry-run"
+    );
+}
+
+#[test]
+fn l0_observe_offline_snapshot_and_range_exports() {
+    let tmp = TempDir::new("observe");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let cfg_path = tmp.path().join("cfg.json");
+    write_json_file(
+        &cfg_path,
+        &json!({
+            "service": "billing",
+            "environment": "staging",
+            "revision": "v3",
+            "namespace": "payments",
+            "container": "app",
+            "pods": ["billing-0", "billing-1"],
+            "cpu_limit_cores": 1.0,
+            "memory_limit_mib": 512.0
+        }),
+    );
+    write_json_file(
+        &data_dir.join("metrics.json"),
+        &json!({
+            "apiVersion": "metrics.k8s.io/v1beta1",
+            "kind": "PodMetricsList",
+            "items": [
+                {
+                    "metadata": {"name": "billing-0", "namespace": "payments"},
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "window": "30s",
+                    "containers": [{"name": "app", "usage": {"cpu": "250m", "memory": "128Mi"}}]
+                },
+                {
+                    "metadata": {"name": "billing-1", "namespace": "payments"},
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "window": "30s",
+                    "containers": [{"name": "app", "usage": {"cpu": "300m", "memory": "256Mi"}}]
+                }
+            ]
+        }),
+    );
+    let out = tmp.path().join("obs-out");
+    let code = run_from_args([
+        "lc",
+        "observe",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--data",
+        data_dir.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    let summary = read_json_file(&out.join("summary.json"));
+    assert_eq!(summary["source"], "kubernetes-snapshot");
+    assert_eq!(summary["replicas"].as_array().unwrap().len(), 2);
+    assert_safe_html(&fs::read_to_string(out.join("report.html")).unwrap());
+}
+
+#[test]
+fn i18n_en_default_zh_flag_and_zero_chinese_outside_i18n_rs() {
+    // 1. Guarantee zero Chinese characters in src/*.rs except src/i18n.rs
+    let src_dir = repo_root().join("src");
+    fn check_dir(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                check_dir(&p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                && p.file_name().and_then(|n| n.to_str()) != Some("i18n.rs")
+            {
+                let text = fs::read_to_string(&p).unwrap();
+                assert!(
+                    !text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                    "unexpected Chinese character found in {}",
+                    p.display()
+                );
+            }
+        }
+    }
+    check_dir(&src_dir);
+
+    // 2. Explicit --lang en / --lang zh overrides environment and OS locale
+    let tmp = TempDir::new("i18n");
+    let demo_en = tmp.path().join("demo-en");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "demo",
+            "--out",
+            demo_en.to_str().unwrap()
+        ]),
+        0
+    );
+    let en_html = fs::read_to_string(demo_en.join("report.html")).unwrap();
+    assert_safe_html(&en_html);
+    assert!(en_html.contains(r#"<html lang="en">"#));
+    assert!(en_html.contains("Performance Baseline"));
+
+    let demo_zh = tmp.path().join("demo-zh");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "zh",
+            "demo",
+            "--out",
+            demo_zh.to_str().unwrap()
+        ]),
+        0
+    );
+    let zh_html = fs::read_to_string(demo_zh.join("report.html")).unwrap();
+    assert_safe_html(&zh_html);
+    assert!(zh_html.contains(r#"<html lang="zh-CN">"#));
+    assert!(zh_html.contains("性能基线"));
+
+    // 3. Pure locale precedence matrix (--lang > LC_LANG > LC_ALL > LC_MESSAGES > LANGUAGE > LANG > OS locale > en)
+    use loadcompass::i18n::{resolve_lang_from, Lang};
+    assert_eq!(
+        resolve_lang_from(
+            Some(Lang::En),
+            Some("zh"),
+            Some("zh_CN.UTF-8"),
+            None,
+            None,
+            Some("zh_CN.UTF-8"),
+            Some("zh-Hans-CN")
+        ),
+        Lang::En
+    );
+    assert_eq!(
+        resolve_lang_from(
+            Some(Lang::Zh),
+            Some("en"),
+            Some("C"),
+            None,
+            None,
+            Some("en_US.UTF-8"),
+            Some("en-US")
+        ),
+        Lang::Zh
+    );
+    assert_eq!(
+        resolve_lang_from(
+            None,
+            Some("zh"),
+            Some("C"),
+            None,
+            None,
+            Some("en_US.UTF-8"),
+            Some("en-US")
+        ),
+        Lang::Zh
+    );
+    assert_eq!(
+        resolve_lang_from(
+            None,
+            Some("en"),
+            Some("zh_CN.UTF-8"),
+            None,
+            None,
+            None,
+            Some("zh-Hans-CN")
+        ),
+        Lang::En
+    );
+    assert_eq!(
+        resolve_lang_from(
+            None,
+            None,
+            Some("C"),
+            Some("zh_CN.UTF-8"),
+            Some("zh_CN"),
+            Some("zh_CN.UTF-8"),
+            Some("zh-Hans-CN")
+        ),
+        Lang::En
+    );
+    assert_eq!(
+        resolve_lang_from(
+            None,
+            None,
+            None,
+            Some("zh_CN.UTF-8"),
+            None,
+            Some("en_US.UTF-8"),
+            Some("en-US")
+        ),
+        Lang::Zh
+    );
+    assert_eq!(
+        resolve_lang_from(
+            None,
+            None,
+            None,
+            None,
+            Some("zh_CN:en_US"),
+            Some("en_US.UTF-8"),
+            Some("en-US")
+        ),
+        Lang::Zh
+    );
+    assert_eq!(
+        resolve_lang_from(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("zh_CN.UTF-8"),
+            Some("en-US")
+        ),
+        Lang::Zh
+    );
+    assert_eq!(
+        resolve_lang_from(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("en_US.UTF-8"),
+            Some("zh-Hans-CN")
+        ),
+        Lang::En
+    );
+    // Neutral LANG=UTF-8 or LANG=C.UTF-8 falls through to OS locale (important on macOS)
+    assert_eq!(
+        resolve_lang_from(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("UTF-8"),
+            Some("zh-Hans-CN")
+        ),
+        Lang::Zh
+    );
+    assert_eq!(
+        resolve_lang_from(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("C.UTF-8"),
+            Some("zh-Hans-CN")
+        ),
+        Lang::Zh
+    );
+    assert_eq!(
+        resolve_lang_from(None, None, None, None, None, Some("C.UTF-8"), Some("en-US")),
+        Lang::En
+    );
+    assert_eq!(
+        resolve_lang_from(None, None, None, None, None, Some("C.UTF-8"), None),
+        Lang::En
+    );
+    assert_eq!(
+        resolve_lang_from(None, None, None, None, None, None, None),
+        Lang::En
+    );
+
+    // 4. Real subprocess verification with isolated locale environment variables
+    let lc_bin = env!("CARGO_BIN_EXE_lc");
+    let sub_zh = tmp.path().join("sub-zh");
+    let st_zh = std::process::Command::new(lc_bin)
+        .env_remove("LC_LANG")
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANGUAGE")
+        .env("LANG", "zh_CN.UTF-8")
+        .args(["demo", "--out", sub_zh.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st_zh.success());
+    assert!(fs::read_to_string(sub_zh.join("report.html"))
+        .unwrap()
+        .contains(r#"<html lang="zh-CN">"#));
+
+    let sub_en = tmp.path().join("sub-en");
+    let st_en = std::process::Command::new(lc_bin)
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANGUAGE")
+        .env("LANG", "zh_CN.UTF-8")
+        .env("LC_LANG", "en")
+        .args(["demo", "--out", sub_en.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st_en.success());
+    assert!(fs::read_to_string(sub_en.join("report.html"))
+        .unwrap()
+        .contains(r#"<html lang="en">"#));
+
+    let sub_flag = tmp.path().join("sub-flag");
+    let st_flag = std::process::Command::new(lc_bin)
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANGUAGE")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_LANG", "en")
+        .args(["--lang", "zh", "demo", "--out", sub_flag.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st_flag.success());
+    assert!(fs::read_to_string(sub_flag.join("report.html"))
+        .unwrap()
+        .contains(r#"<html lang="zh-CN">"#));
+
+    let l14 = repo_root().join("examples/l1.4-synthetic");
+    let diag_zh = tmp.path().join("diag-zh");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "diagnose",
+            "--lang",
+            "zh",
+            "--execution",
+            l14.join("execution.json").to_str().unwrap(),
+            "--service",
+            l14.join("service-summary.json").to_str().unwrap(),
+            "--dependencies",
+            l14.join("dependencies.json").to_str().unwrap(),
+            "--criteria",
+            l14.join("criteria.json").to_str().unwrap(),
+            "--out",
+            diag_zh.to_str().unwrap(),
+        ]),
+        0
+    );
+    let diag_md = fs::read_to_string(diag_zh.join("diagnosis.md")).unwrap();
+    assert!(diag_md.contains("性能诊断"));
+
+    let rep_zh = tmp.path().join("rep-zh");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "report",
+            "--lang",
+            "zh",
+            "--diagnosis",
+            diag_zh.join("diagnosis.json").to_str().unwrap(),
+            "--out",
+            rep_zh.to_str().unwrap(),
+        ]),
+        0
+    );
+    let rep_zh_html = fs::read_to_string(rep_zh.join("report.html")).unwrap();
+    assert_safe_html(&rep_zh_html);
+    assert!(rep_zh_html.contains(r#"<html lang="zh-CN">"#));
+    assert!(rep_zh_html.contains("已验证容量下界"));
+    assert!(rep_zh_html.contains("L1 性能诊断"));
+    assert!(!rep_zh_html.contains("L1.4"));
+    assert!(!rep_zh_html.contains("L1.5"));
+}
+
+#[test]
+fn l1_keepalive_connection_pool_reuses_connections_and_no_keepalive_flag_disables_it() {
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let reqs = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let reqs_srv = Arc::clone(&reqs);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let addr: SocketAddr = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let rc = Arc::clone(&reqs_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        addr
+    });
+
+    let tmp = TempDir::new("keepalive");
+    let spec_path = tmp.path().join("spec.json");
+    write_json_file(
+        &spec_path,
+        &json!({
+            "schema": 1,
+            "target": {"service": "svc", "environment": "local-test", "revision": "r1"},
+            "load": {
+                "iterations_per_second": 20,
+                "duration_seconds": 1,
+                "max_total_requests": 100,
+                "max_concurrency": 2,
+                "retries": 0,
+                "redirects": 0
+            },
+            "scenarios": [{
+                "name": "ping",
+                "steps": [{
+                    "name": "health",
+                    "method": "GET",
+                    "path": "/api/ping",
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "json_value", "path": "$.ok", "equals": true}
+                    ]
+                }]
+            }]
+        }),
+    );
+
+    let plan_out = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_out.to_str().unwrap(),
+        ]),
+        0
+    );
+
+    let base_url = format!("http://{addr}");
+
+    // 1. Default run (Keep-Alive enabled): 20 requests over max_concurrency=2 must reuse connections
+    let run_ka = tmp.path().join("run-ka");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "run",
+            "--plan",
+            plan_out.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "ping",
+            "--base-url",
+            &base_url,
+            "--out",
+            run_ka.to_str().unwrap(),
+        ]),
+        0
+    );
+    let exec_ka = read_json_file(&run_ka.join("execution.json"));
+    assert_eq!(exec_ka["keep_alive"], true);
+    let ka_reqs = reqs.load(Ordering::SeqCst);
+    let ka_accepts = accepts.load(Ordering::SeqCst);
+    assert_eq!(ka_reqs, 20);
+    assert!(
+        ka_accepts <= 4 && ka_accepts < ka_reqs,
+        "expected Keep-Alive connection reuse, got {ka_accepts} accepts for {ka_reqs} requests"
+    );
+
+    // 2. --no-keepalive run: every request opens a fresh TCP connection
+    accepts.store(0, Ordering::SeqCst);
+    reqs.store(0, Ordering::SeqCst);
+    let run_noka = tmp.path().join("run-noka");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "run",
+            "--plan",
+            plan_out.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "ping",
+            "--base-url",
+            &base_url,
+            "--no-keepalive",
+            "--out",
+            run_noka.to_str().unwrap(),
+        ]),
+        0
+    );
+    let exec_noka = read_json_file(&run_noka.join("execution.json"));
+    assert_eq!(exec_noka["keep_alive"], false);
+    let noka_reqs = reqs.load(Ordering::SeqCst);
+    let noka_accepts = accepts.load(Ordering::SeqCst);
+    assert_eq!(noka_reqs, 20);
+    assert_eq!(
+        noka_accepts, noka_reqs,
+        "expected 1 TCP accept per request with --no-keepalive, got {noka_accepts} vs {noka_reqs}"
+    );
+}
+
+#[test]
+fn diagnosis_ingress_queueing_uses_ttfb_p50_and_avoids_mixed_endpoint_false_positive_and_report_contradiction(
+) {
+    let tmp = TempDir::new("ingress-diag");
+    let l14 = repo_root().join("examples/l1.4-synthetic");
+    let base_exec = read_json_file(&l14.join("execution.json"));
+    let base_metrics = read_json_file(&l14.join("metrics.json"));
+    let base_svc = read_json_file(&l14.join("service-summary.json"));
+
+    let make_case = |dir: &Path,
+                     ttfb_p50: f64,
+                     ttfb_p95: f64,
+                     srv_avg: f64,
+                     by_step: Value,
+                     max_p95_slo: f64| {
+        fs::create_dir_all(dir).unwrap();
+        let mut ex = base_exec.clone();
+        ex["summary"]["latency_ms"]["p50"] = json!(ttfb_p50 + 2.0);
+        ex["summary"]["latency_ms"]["p95"] = json!(ttfb_p95 + 5.0);
+        ex["summary"]["latency_ms"]["p99"] = json!(ttfb_p95 + 10.0);
+        ex["summary"]["latency_ms"]["max"] = json!(ttfb_p95 + 15.0);
+        ex["summary"]["timing_breakdown_ms"] = json!({
+            "blocked": {"observed": 50, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0},
+            "connecting": {"observed": 50, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0},
+            "tls_handshaking": {"observed": 50, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0},
+            "sending": {"observed": 50, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0},
+            "waiting": {"observed": 50, "p50": ttfb_p50, "p95": ttfb_p95, "p99": ttfb_p95 + 5.0, "max": ttfb_p95 + 10.0},
+            "receiving": {"observed": 50, "p50": 0.2, "p95": 0.4, "p99": 0.5, "max": 0.6},
+        });
+        ex["summary"]["by_step"] = by_step;
+
+        let mut svc = base_svc.clone();
+        let n_pts = svc["service"]["cpu"]["values"].as_array().unwrap().len();
+        svc["diagnostics"] = json!({
+            "cpu_throttling_ratio": vec![0.0; n_pts],
+            "network_drops_per_second": vec![0.0; n_pts],
+            "restarts_total": vec![0.0; n_pts],
+            "host_node_cpu_ratio": vec![0.25; n_pts],
+            "host_node_count": 2,
+            "limits_source": "prometheus-historical",
+            "capability_coverage": {
+                "ingress": false,
+                "jvm_runtime": true,
+                "http_app_metrics": true,
+                "database_exporter": true,
+                "cache_exporter": false
+            },
+            "app_runtime": {
+                "hikaricp_pending": vec![0.0; n_pts],
+                "hikaricp_active_ratio": vec![0.05; n_pts],
+                "jvm_gc_pause_ratio": vec![0.0001; n_pts],
+                "jvm_threads_blocked": vec![0.0; n_pts],
+                "jvm_threads_waiting": vec![95.0; n_pts],
+                "server_http_avg_ms": vec![srv_avg; n_pts]
+            }
+        });
+
+        write_json_file(&dir.join("execution.json"), &ex);
+        write_json_file(&dir.join("metrics.json"), &base_metrics);
+        write_json_file(&dir.join("service-summary.json"), &svc);
+        write_json_file(
+            &dir.join("criteria.json"),
+            &json!({"schema": 1, "max_p95_latency_ms": max_p95_slo}),
+        );
+    };
+
+    // Case 1: Mixed endpoints (fast 32ms + slow 222ms/706ms), overall TTFB P50=185ms / P95=446ms, server avg=82ms
+    // Must NOT falsely claim INGRESS_OR_GATEWAY_QUEUEING.
+    let c1 = tmp.path().join("case-mixed");
+    make_case(
+        &c1,
+        185.0,
+        446.0,
+        82.0,
+        json!([
+            {
+                "name": "fast-op", "requests": 15, "request_share": 0.3,
+                "http_failed": 0, "http_error_rate": 0.0,
+                "business_ok_requests": 15, "business_failed_requests": 0, "business_request_success_rate": 1.0,
+                "latency_ms": {"observed": 15, "p50": 32.0, "p95": 90.0, "p99": 100.0, "max": 110.0},
+                "ttfb_ms": {"observed": 15, "p50": 31.2, "p95": 89.0, "p99": 99.0, "max": 109.0}
+            },
+            {
+                "name": "slow-env", "requests": 35, "request_share": 0.7,
+                "http_failed": 0, "http_error_rate": 0.0,
+                "business_ok_requests": 35, "business_failed_requests": 0, "business_request_success_rate": 1.0,
+                "latency_ms": {"observed": 35, "p50": 222.0, "p95": 706.0, "p99": 1000.0, "max": 1200.0},
+                "ttfb_ms": {"observed": 35, "p50": 221.0, "p95": 705.0, "p99": 995.0, "max": 1195.0}
+            }
+        ]),
+        1000.0,
+    );
+    let diag1 = diagnose_run(
+        &c1.join("execution.json"),
+        Some(&c1.join("service-summary.json")),
+        None,
+        Some(&c1.join("criteria.json")),
+    )
+    .unwrap();
+    assert_eq!(diag1["facts"]["timing_shares"]["ingress_queued"], false);
+    assert!(
+        !diag1["hypotheses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["code"] == "INGRESS_OR_GATEWAY_QUEUEING"),
+        "mixed-endpoint run should not falsely trigger INGRESS_OR_GATEWAY_QUEUEING"
+    );
+    let html1 = render_diagnosis(&diag1, None);
+    assert_safe_html(&html1);
+    assert!(!html1.contains("Focus external downstream I/O"));
+
+    // Case 2: True global Ingress queueing (TTFB P50=600ms, server avg=30ms, single endpoint)
+    // Must raise INGRESS_OR_GATEWAY_QUEUEING (medium conf since ingress metrics missing)
+    // and Layer 6 subchecks must stay consistent (no contradicting red external downstream I/O alert).
+    let c2 = tmp.path().join("case-ingress");
+    make_case(&c2, 600.0, 820.0, 30.0, json!([]), 500.0);
+    let diag2 = diagnose_run(
+        &c2.join("execution.json"),
+        Some(&c2.join("service-summary.json")),
+        None,
+        Some(&c2.join("criteria.json")),
+    )
+    .unwrap();
+    assert_eq!(diag2["facts"]["timing_shares"]["ingress_queued"], true);
+    let ing = diag2["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["code"] == "INGRESS_OR_GATEWAY_QUEUEING")
+        .expect("true global queueing should raise INGRESS_OR_GATEWAY_QUEUEING");
+    assert_eq!(ing["confidence"], "medium");
+    let html2 = render_diagnosis(&diag2, None);
+    assert_safe_html(&html2);
+    assert!(html2.contains("Ingress / gateway queueing"));
+    assert!(!html2.contains("Focus external downstream I/O"));
+}
+
+#[test]
+fn w3c_traceparent_injection_tempo_jaeger_zipkin_parsing_and_diagnose_report_e2e() {
+    use loadcompass::tracing::parse_trace_payload;
+
+    // 1. Unit-verify Jaeger and Zipkin v2 payload parsing & URL query-string sanitization
+    let jaeger_payload = json!({
+        "data": [{
+            "traceID": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "processes": {"p1": {"serviceName": "orders-api"}},
+            "spans": [
+                {
+                    "spanID": "1111111111111111",
+                    "operationName": "GET /api/orders",
+                    "duration": 220000,
+                    "processID": "p1",
+                    "tags": [{"key": "span.kind", "value": "server"}]
+                },
+                {
+                    "spanID": "2222222222222222",
+                    "operationName": "OrderMapper.findItems",
+                    "duration": 90000,
+                    "processID": "p1",
+                    "references": [{"refType": "CHILD_OF", "spanID": "1111111111111111"}],
+                    "tags": [
+                        {"key": "db.system", "value": "mysql"},
+                        {"key": "db.statement.id", "value": "OrderMapper.findItems"}
+                    ]
+                }
+            ]
+        }]
+    });
+    let (jb, jspans) =
+        parse_trace_payload(&jaeger_payload, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    assert_eq!(jb, "jaeger");
+    assert_eq!(jspans.len(), 2);
+    assert_eq!(jspans[1].kind, "db");
+    assert_eq!(jspans[1].operation, "OrderMapper.findItems");
+    assert!((jspans[1].duration_ms - 90.0).abs() < 0.01);
+
+    let zipkin_payload = json!([
+        {
+            "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "id": "1111",
+            "name": "http get",
+            "kind": "SERVER",
+            "duration": 150000,
+            "localEndpoint": {"serviceName": "gateway"}
+        },
+        {
+            "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "id": "2222",
+            "parentId": "1111",
+            "name": "http get",
+            "kind": "CLIENT",
+            "duration": 120000,
+            "localEndpoint": {"serviceName": "gateway"},
+            "tags": {
+                "http.method": "GET",
+                "http.url": "https://downstream.internal/api/v1/users?token=secret123",
+                "peer.service": "user-svc"
+            }
+        }
+    ]);
+    let (zb, zspans) =
+        parse_trace_payload(&zipkin_payload, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    assert_eq!(zb, "zipkin");
+    assert_eq!(zspans.len(), 2);
+    assert_eq!(zspans[1].kind, "http_client");
+    assert!(!zspans[1].operation.contains("secret123"));
+    assert!(zspans[1].operation.contains("/api/v1/users"));
+
+    // 2. Real loopback target service + mock Grafana Tempo OTLP JSON server
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let seen_traceparents: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tp_clone = Arc::clone(&seen_traceparents);
+
+    let (target_addr, target_handle) = rt.block_on(spawn_server(move |req| {
+        let seen = Arc::clone(&tp_clone);
+        async move {
+            if let Some(tp) = req
+                .headers()
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+            {
+                seen.lock().unwrap().push(tp.to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            json_resp(StatusCode::OK, json!({"ok": true}))
+        }
+    }));
+
+    let (tempo_addr, tempo_handle) = rt.block_on(spawn_server(move |req| async move {
+        let path = req.uri().path().to_string();
+        if let Some(tid) = path.strip_prefix("/api/traces/") {
+            // Return Tempo OTLP JSON with 1 root server span, 1 slow downstream RPC (180ms),
+            // and 4 N+1 MyBatis DB calls (20ms each = 80ms total)
+            let base_ns: u64 = 1_700_000_000_000_000_000;
+            let mut spans = vec![
+                json!({
+                    "traceId": tid,
+                    "spanId": "aaaa000000000001",
+                    "name": "GET /api/envs",
+                    "kind": "SPAN_KIND_SERVER",
+                    "startTimeUnixNano": base_ns.to_string(),
+                    "endTimeUnixNano": (base_ns + 280_000_000).to_string(),
+                    "attributes": [
+                        {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                        {"key": "http.url", "value": {"stringValue": "https://example.test/api/envs"}}
+                    ]
+                }),
+                json!({
+                    "traceId": tid,
+                    "spanId": "aaaa000000000099",
+                    "parentSpanId": "aaaa000000000001",
+                    "name": "secured request",
+                    "kind": "SPAN_KIND_INTERNAL",
+                    "startTimeUnixNano": (base_ns + 2_000_000).to_string(),
+                    "endTimeUnixNano": (base_ns + 275_000_000).to_string(),
+                    "attributes": []
+                }),
+                json!({
+                    "traceId": tid,
+                    "spanId": "aaaa000000000002",
+                    "parentSpanId": "aaaa000000000099",
+                    "name": "GET /downstream/quota",
+                    "kind": "SPAN_KIND_CLIENT",
+                    "startTimeUnixNano": (base_ns + 5_000_000).to_string(),
+                    "endTimeUnixNano": (base_ns + 185_000_000).to_string(),
+                    "attributes": [
+                        {"key": "http.request.method", "value": {"stringValue": "GET"}},
+                        {"key": "url.full", "value": {"stringValue": "http://quota-svc/api/check?token=should-strip"}},
+                        {"key": "peer.service", "value": {"stringValue": "quota-svc"}}
+                    ]
+                }),
+            ];
+            for i in 0..4_u64 {
+                spans.push(json!({
+                    "traceId": tid,
+                    "spanId": format!("bbbb00000000000{}", i + 1),
+                    "parentSpanId": "aaaa000000000001",
+                    "name": "EnvMapper.selectById",
+                    "kind": "SPAN_KIND_CLIENT",
+                    "startTimeUnixNano": (base_ns + 190_000_000 + i * 20_000_000).to_string(),
+                    "endTimeUnixNano": (base_ns + 210_000_000 + i * 20_000_000).to_string(),
+                    "attributes": [
+                        {"key": "db.system", "value": {"stringValue": "mysql"}},
+                        {"key": "db.statement.id", "value": {"stringValue": "EnvMapper.selectById"}}
+                    ]
+                }));
+            }
+            return json_resp(
+                StatusCode::OK,
+                json!({
+                    "batches": [{
+                        "resource": {
+                            "attributes": [{"key": "service.name", "value": {"stringValue": "demo-svc"}}]
+                        },
+                        "scopeSpans": [{ "spans": spans }]
+                    }]
+                }),
+            );
+        }
+        json_resp(StatusCode::NOT_FOUND, json!({"error": "not found"}))
+    }));
+
+    let tmp = TempDir::new("trace-e2e");
+    let spec_path = tmp.path().join("spec.json");
+    write_json_file(
+        &spec_path,
+        &json!({
+            "schema": 1,
+            "target": {"service": "demo-svc", "environment": "test", "revision": "r1"},
+            "load": {
+                "iterations_per_second": 5,
+                "duration_seconds": 2,
+                "max_total_requests": 20,
+                "max_concurrency": 5,
+                "retries": 0,
+                "redirects": 0
+            },
+            "scenarios": [{
+                "name": "env-list",
+                "steps": [{
+                    "name": "list-envs",
+                    "method": "GET",
+                    "path": "/api/envs",
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "json_value", "path": "$.ok", "equals": true}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let plan_dir = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+
+    // 2a. Default `lc run` injects W3C traceparent and records slow_traces
+    let run_dir = tmp.path().join("run-traced");
+    let base_url = format!("http://{target_addr}");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "env-list",
+            "--base-url",
+            &base_url,
+            "--out",
+            run_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let exec_doc = read_json_file(&run_dir.join("execution.json"));
+    assert_eq!(exec_doc["trace_w3c"], true);
+    let slow_traces = exec_doc["summary"]["slow_traces"].as_array().unwrap();
+    assert!(!slow_traces.is_empty());
+    {
+        let tps = seen_traceparents.lock().unwrap();
+        assert_eq!(tps.len(), 10);
+        for tp in tps.iter() {
+            let parts: Vec<&str> = tp.split('-').collect();
+            assert_eq!(parts.len(), 4);
+            assert_eq!(parts[0], "00");
+            assert_eq!(parts[1].len(), 32);
+            assert_eq!(parts[2].len(), 16);
+            assert_eq!(parts[3], "01");
+        }
+    }
+
+    // 2b. `--no-trace-w3c` disables traceparent injection
+    seen_traceparents.lock().unwrap().clear();
+    let run_notrace = tmp.path().join("run-notrace");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "env-list",
+            "--base-url",
+            &base_url,
+            "--no-trace-w3c",
+            "--out",
+            run_notrace.to_str().unwrap(),
+        ]),
+        0
+    );
+    let exec_nt = read_json_file(&run_notrace.join("execution.json"));
+    assert_eq!(exec_nt["trace_w3c"], false);
+    assert!(seen_traceparents.lock().unwrap().is_empty());
+
+    // 3. `lc traces --backend-url` queries mock Tempo & aggregates spans + N+1 detection
+    let traces_dir = tmp.path().join("traces");
+    let tempo_url = format!("http://{tempo_addr}");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "traces",
+            "--execution",
+            run_dir.join("execution.json").to_str().unwrap(),
+            "--backend-url",
+            &tempo_url,
+            "--limit",
+            "5",
+            "--out",
+            traces_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    target_handle.abort();
+    tempo_handle.abort();
+
+    let traces_doc = read_json_file(&traces_dir.join("traces.json"));
+    assert_eq!(traces_doc["backend"], "tempo");
+    assert_eq!(traces_doc["found_traces"], 5);
+    assert_eq!(traces_doc["queried_traces"], 5);
+    let top_spans = traces_doc["top_spans"].as_array().unwrap();
+    assert!(top_spans.len() >= 2);
+    assert_eq!(top_spans[0]["kind"], "http_client");
+    assert_eq!(top_spans[0]["operation"], "GET /api/check");
+    assert_eq!(top_spans[0]["peer"], "quota-svc");
+    assert!(!top_spans[0]["operation"]
+        .as_str()
+        .unwrap()
+        .contains("should-strip"));
+    let n1 = traces_doc["n_plus_one_suspects"].as_array().unwrap();
+    assert_eq!(n1.len(), 1);
+    assert_eq!(n1[0]["operation"], "EnvMapper.selectById");
+    assert_eq!(n1[0]["avg_calls_per_trace"], 4.0);
+
+    // 4. `lc diagnose --traces` raises TRACE_SPAN_BOTTLENECK & `lc report` renders EN + ZH HTML
+    let diag_dir = tmp.path().join("diag-traced");
+    let diag_code = run_from_args([
+        "lc",
+        "diagnose",
+        "--execution",
+        run_dir.join("execution.json").to_str().unwrap(),
+        "--traces",
+        traces_dir.join("traces.json").to_str().unwrap(),
+        "--out",
+        diag_dir.to_str().unwrap(),
+    ]);
+    assert!(matches!(diag_code, 0 | 3));
+    let diag_doc = read_json_file(&diag_dir.join("diagnosis.json"));
+    assert_eq!(diag_doc["facts"]["trace_breakdown"]["available"], true);
+    assert!(diag_doc["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["code"] == "TRACE_SPAN_BOTTLENECK"));
+
+    let rep_en = tmp.path().join("rep-en");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "report",
+            "--diagnosis",
+            diag_dir.join("diagnosis.json").to_str().unwrap(),
+            "--out",
+            rep_en.to_str().unwrap(),
+        ]),
+        0
+    );
+    let html_en = fs::read_to_string(rep_en.join("report.html")).unwrap();
+    assert_safe_html(&html_en);
+    assert!(html_en.contains("max-width:1440px"));
+    assert!(html_en.contains("Distributed Trace Internal Span Breakdown"));
+    assert!(html_en.contains("<code>GET /api/check</code>"));
+    assert!(html_en.contains("quota-svc"));
+    assert!(!html_en.contains("`GET /api/check`"));
+    assert!(html_en.contains("EnvMapper.selectById"));
+    assert!(html_en.contains("N+1 Suspect"));
+
+    let rep_zh = tmp.path().join("rep-zh");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "zh",
+            "report",
+            "--diagnosis",
+            diag_dir.join("diagnosis.json").to_str().unwrap(),
+            "--out",
+            rep_zh.to_str().unwrap(),
+        ]),
+        0
+    );
+    let html_zh = fs::read_to_string(rep_zh.join("report.html")).unwrap();
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("分布式链路内部 Span 拆解"));
+    assert!(html_zh.contains("疑似 N+1"));
+
+    // 5. `lc diagnose` without `--traces` still exposes captured slow_traces + hint in HTML
+    let diag_no_tr = tmp.path().join("diag-no-traces");
+    let _ = run_from_args([
+        "lc",
+        "diagnose",
+        "--execution",
+        run_dir.join("execution.json").to_str().unwrap(),
+        "--out",
+        diag_no_tr.to_str().unwrap(),
+    ]);
+    let diag_nt_doc = read_json_file(&diag_no_tr.join("diagnosis.json"));
+    assert_eq!(diag_nt_doc["facts"]["trace_breakdown"]["available"], false);
+    assert!(!diag_nt_doc["facts"]["trace_breakdown"]["slow_traces"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let html_nt = render_diagnosis(&diag_nt_doc, None);
+    assert_safe_html(&html_nt);
+    assert!(html_nt.contains("lc traces --execution execution.json"));
+}

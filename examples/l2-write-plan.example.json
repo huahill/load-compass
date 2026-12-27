@@ -1,0 +1,85 @@
+{
+  "schema": 1,
+  "level": "L2",
+  "target": {
+    "service": "build-runner",
+    "environment": "isolated-lab",
+    "revision": "v1"
+  },
+  "load": {
+    "iterations_per_second": 5,
+    "duration_seconds": 30,
+    "max_total_requests": 500,
+    "max_concurrency": 10,
+    "drain_timeout_seconds": 15,
+    "retries": 0,
+    "redirects": 0
+  },
+  "isolation": {
+    "marker_header": "X-LoadCompass-Run",
+    "dependencies": {
+      "credentials": "isolated",
+      "database": "isolated",
+      "cache": "isolated",
+      "queue": "isolated",
+      "scheduler": "blocked",
+      "external_calls": "mock"
+    },
+    "misrouting_probe": {
+      "method": "POST",
+      "path": "/jobs",
+      "body": {
+        "kind": "probe"
+      },
+      "expect_status": [400, 403]
+    },
+    "cleanup": {
+      "method": "DELETE",
+      "path": "/jobs/runs/{{run_id}}",
+      "expect_status": [200, 204]
+    },
+    "residue_check": {
+      "method": "GET",
+      "path": "/jobs/runs/{{run_id}}/count",
+      "expect_status": 200,
+      "expect_zero_path": "$.remaining"
+    }
+  },
+  "scenarios": [
+    {
+      "name": "async-job-lifecycle",
+      "steps": [
+        {
+          "name": "submit-job",
+          "method": "POST",
+          "path": "/jobs",
+          "effect": "async",
+          "body": {
+            "run": "{{run_id}}",
+            "seq": "{{iter}}"
+          },
+          "extract": {
+            "job_id": "$.id"
+          },
+          "assertions": [
+            { "kind": "status", "equals": 202 },
+            { "kind": "json_type", "path": "$.id", "equals": "string" }
+          ],
+          "poll": {
+            "method": "GET",
+            "path": "/jobs/{{extracted.job_id}}",
+            "interval_ms": 100,
+            "timeout_ms": 3000,
+            "status_path": "$.status",
+            "done_values": ["completed"],
+            "failed_values": ["failed", "cancelled"],
+            "cancel": {
+              "method": "POST",
+              "path": "/jobs/{{extracted.job_id}}/cancel"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "target": {
+    "service": "catalog",
+    "environment": "lab",
+    "revision": "v1"
+  },
+  "load": {
+    "iterations_per_second": 5,
+    "duration_seconds": 60,
+    "max_total_requests": 1000,
+    "max_concurrency": 10,
+    "retries": 0,
+    "redirects": 0
+  },
+  "scenarios": [
+    {
+      "name": "browse",
+      "steps": [
+        {
+          "name": "list-products",
+          "method": "GET",
+          "path": "/products",
+          "query": {
+            "page": 1,
+            "page_size": 20
+          },
+          "effect": "read",
+          "assertions": [
+            {
+              "kind": "status",
+              "equals": 200
+            },
+            {
+              "kind": "json_type",
+              "path": "$.items",
+              "equals": "array"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "detail",
+      "steps": [
+        {
+          "name": "get-product",
+          "method": "GET",
+          "path": "/products/example",
+          "effect": "read",
+          "evidence": "unverified",
+          "assertions": [
+            {
+              "kind": "status",
+              "equals": 200
+            },
+            {
+              "kind": "json_value",
+              "path": "$.id",
+              "equals": "example"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "sync-status",
+      "steps": [
+        {
+          "name": "read-sync-status",
+          "method": "GET",
+          "path": "/products/sync-status",
+          "effect": "async",
+          "assertions": [
+            {
+              "kind": "status",
+              "equals": 200
+            },
+            {
+              "kind": "json_type",
+              "path": "$.status",
+              "equals": "string"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

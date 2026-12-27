@@ -1,0 +1,2507 @@
+//! Native Rust async load engine (tokio + hyper + native-tls) with microsecond HTTP phase timing,
+//! real-time stop guards, L1-L3 execution, misrouting/late-callback probes, drain, cleanup & traces.
+
+use crate::planning::{extract_json_path, review_plan};
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use http::{HeaderName, HeaderValue, Method, Request, Uri};
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpStream;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
+use tokio_native_tls::TlsConnector;
+use url::{form_urlencoded, Url};
+use uuid::Uuid;
+
+const MAX_RATE: i64 = 1000;
+const MAX_DURATION: i64 = 3600;
+const MAX_CONCURRENCY: i64 = 1000;
+const MAX_TOTAL_REQUESTS: i64 = 1_000_000;
+const MAX_REQUESTS_PER_ITERATION: i64 = 100;
+const REMOTE_MAX_RATE: i64 = 50;
+const REMOTE_MAX_DURATION: i64 = 600;
+const REMOTE_MAX_CONCURRENCY: i64 = 50;
+const REMOTE_MAX_TOTAL_REQUESTS: i64 = 10_000;
+const L2_REMOTE_MAX_RATE: i64 = 20;
+const L2_REMOTE_MAX_DURATION: i64 = 300;
+const L2_REMOTE_MAX_CONCURRENCY: i64 = 20;
+const L2_REMOTE_MAX_TOTAL_REQUESTS: i64 = 2_000;
+const BLOCKED_PROD_TOKENS: [&str; 4] = ["prod", "production", "prd", "live"];
+
+#[derive(Debug, Clone)]
+pub struct ExecutionInputError(pub String);
+
+impl fmt::Display for ExecutionInputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ExecutionInputError {}
+
+pub type Result<T> = std::result::Result<T, ExecutionInputError>;
+
+fn fail<T>(msg: impl Into<String>) -> Result<T> {
+    Err(ExecutionInputError(msg.into()))
+}
+
+fn validated_base_url(value: &str, allow_remote_host: Option<&str>) -> Result<(String, String)> {
+    if value.is_empty() {
+        return fail("base URL is required");
+    }
+    let parsed = Url::parse(value).map_err(|_| {
+        ExecutionInputError("base URL must be a plain origin without credentials or path".into())
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return fail("base URL must be a plain origin without credentials or path");
+    }
+    let host_raw = parsed.host_str().ok_or_else(|| {
+        ExecutionInputError("base URL must be a plain origin without credentials or path".into())
+    })?;
+    let host = host_raw
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_lowercase();
+    let origin = match parsed.port() {
+        Some(p) => format!("{}://{}:{}", parsed.scheme(), host_raw, p),
+        None => format!("{}://{}", parsed.scheme(), host_raw),
+    };
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return Ok((origin, "loopback".into()));
+    }
+    let Some(allowed_raw) = allow_remote_host else {
+        return fail("base URL must be a plain loopback origin");
+    };
+    static HOST_RE: OnceLock<Regex> = OnceLock::new();
+    let host_re =
+        HOST_RE.get_or_init(|| Regex::new(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$").unwrap());
+    let allowed = allowed_raw.trim().to_lowercase();
+    if !host_re.is_match(&allowed) || allowed.contains("..") || allowed != host {
+        return fail("remote base URL host does not match --allow-remote-host");
+    }
+    Ok((origin, "remote_authorized".into()))
+}
+
+fn ensure_non_prod_env(environment: &str) -> Result<()> {
+    let low = environment.to_lowercase();
+    for tok in low.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if BLOCKED_PROD_TOKENS.contains(&tok) {
+            return fail("remote execution refuses production environment aliases");
+        }
+    }
+    Ok(())
+}
+
+pub fn load_execution_plan(
+    path: &Path,
+    scenario_name: &str,
+    base_url: &str,
+    allow_remote_host: Option<&str>,
+) -> Result<Value> {
+    let text = fs::read_to_string(path)
+        .map_err(|_| ExecutionInputError("unable to read local execution plan".into()))?;
+    let document: Value = serde_json::from_str(&text)
+        .map_err(|_| ExecutionInputError("unable to read local execution plan".into()))?;
+    let doc = document
+        .as_object()
+        .ok_or_else(|| ExecutionInputError("execution plan must be an object".into()))?;
+    if doc.get("schema").and_then(|v| v.as_i64()) != Some(1)
+        || doc.get("status").and_then(|v| v.as_str()) != Some("ready")
+    {
+        return fail("only a ready plan can be executed");
+    }
+    if scenario_name.is_empty() {
+        return fail("scenario name is required");
+    }
+    let scenarios = doc
+        .get("scenarios")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ExecutionInputError("execution plan scenarios are invalid".into()))?;
+    let mut seen_names = HashSet::new();
+    let mut selected: Option<&Value> = None;
+    let mut canon_scenarios = Vec::new();
+    for sc in scenarios {
+        let smap = sc
+            .as_object()
+            .ok_or_else(|| ExecutionInputError("execution plan scenarios are invalid".into()))?;
+        let name = smap
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ExecutionInputError("execution plan scenarios are invalid".into()))?;
+        if !seen_names.insert(name.to_string()) {
+            return fail("execution plan contains duplicate scenarios");
+        }
+        if name == scenario_name {
+            selected = Some(sc);
+        }
+        let mut c =
+            json!({"name": name, "steps": smap.get("steps").cloned().unwrap_or(Value::Null)});
+        if let Some(sel) = smap.get("selection") {
+            c["selection"] = sel.clone();
+        }
+        if let Some(hdr) = smap.get("headers_from_env") {
+            c["headers_from_env"] = hdr.clone();
+        }
+        canon_scenarios.push(c);
+    }
+    let selected = selected.ok_or_else(|| {
+        ExecutionInputError("scenario name must identify exactly one scenario".into())
+    })?;
+    if selected.get("status").and_then(|v| v.as_str()) != Some("ready") {
+        return fail("selected scenario is not ready");
+    }
+
+    let mut load_copy = doc
+        .get("load")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .ok_or_else(|| ExecutionInputError("execution plan is missing load".into()))?;
+    load_copy.remove("iterations");
+    let mut canonical = json!({
+        "schema": 1,
+        "target": doc.get("target").cloned().unwrap_or(Value::Null),
+        "load": Value::Object(load_copy),
+        "scenarios": canon_scenarios,
+    });
+    if let Some(lv) = doc.get("level") {
+        canonical["level"] = lv.clone();
+    }
+    if let Some(iso) = doc.get("isolation") {
+        canonical["isolation"] = iso.clone();
+    }
+    if let Some(ch) = doc.get("chain") {
+        canonical["chain"] = ch.clone();
+    }
+
+    let reviewed = review_plan(&canonical)
+        .map_err(|_| ExecutionInputError("execution plan failed safety validation".into()))?;
+    if reviewed["status"].as_str() != Some("ready") {
+        return fail("execution plan failed safety validation");
+    }
+    let rev_sc = reviewed["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"].as_str() == Some(scenario_name))
+        .unwrap();
+    for k in ["iterations", "request_count", "requests_per_iteration"] {
+        if selected.get(k) != rev_sc.get(k) {
+            return fail("execution plan calculations do not match its steps");
+        }
+    }
+    if selected
+        .get("selection")
+        .and_then(|v| v.as_str())
+        .unwrap_or("sequence")
+        != rev_sc
+            .get("selection")
+            .and_then(|v| v.as_str())
+            .unwrap_or("sequence")
+    {
+        return fail("execution plan selection mode does not match reviewed scenario");
+    }
+    if selected.get("headers_from_env") != rev_sc.get("headers_from_env") {
+        return fail("execution plan runtime headers do not match reviewed scenario");
+    }
+
+    let level = reviewed
+        .get("level")
+        .and_then(|v| v.as_str())
+        .unwrap_or("L1");
+    let is_write_lvl = matches!(level, "L2" | "L3");
+    let load = &reviewed["load"];
+    let ips = load["iterations_per_second"].as_i64().unwrap_or(0);
+    let dur = load["duration_seconds"].as_i64().unwrap_or(0);
+    let conc = load["max_concurrency"].as_i64().unwrap_or(0);
+    let max_tot = load["max_total_requests"].as_i64().unwrap_or(0);
+    let rpi = rev_sc["requests_per_iteration"].as_i64().unwrap_or(0);
+    let req_cnt = rev_sc["request_count"].as_i64().unwrap_or(0);
+    if ips > MAX_RATE
+        || dur > MAX_DURATION
+        || conc > MAX_CONCURRENCY
+        || max_tot > MAX_TOTAL_REQUESTS
+        || rpi > MAX_REQUESTS_PER_ITERATION
+        || req_cnt > MAX_TOTAL_REQUESTS
+        || req_cnt > max_tot
+    {
+        return fail("execution plan exceeds a local hard limit");
+    }
+    let (base, scope) = validated_base_url(base_url, allow_remote_host)?;
+    if scope == "remote_authorized" {
+        ensure_non_prod_env(reviewed["target"]["environment"].as_str().unwrap_or(""))?;
+        let (r_rate, r_dur, r_conc, r_tot) = if is_write_lvl {
+            (
+                L2_REMOTE_MAX_RATE,
+                L2_REMOTE_MAX_DURATION,
+                L2_REMOTE_MAX_CONCURRENCY,
+                L2_REMOTE_MAX_TOTAL_REQUESTS,
+            )
+        } else {
+            (
+                REMOTE_MAX_RATE,
+                REMOTE_MAX_DURATION,
+                REMOTE_MAX_CONCURRENCY,
+                REMOTE_MAX_TOTAL_REQUESTS,
+            )
+        };
+        if ips > r_rate || dur > r_dur || conc > r_conc || max_tot > r_tot || req_cnt > r_tot {
+            return fail("execution plan exceeds remote authorized hard limit");
+        }
+    }
+
+    let mut load_out = json!({
+        "iterations_per_second": ips,
+        "duration_seconds": dur,
+        "iterations": rev_sc["iterations"],
+        "max_total_requests": max_tot,
+        "max_concurrency": conc,
+        "request_count": req_cnt,
+        "requests_per_iteration": rpi,
+        "retries": load["retries"],
+        "redirects": load["redirects"],
+    });
+    if is_write_lvl {
+        load_out["drain_timeout_seconds"] = load["drain_timeout_seconds"].clone();
+    }
+    let mut out = json!({
+        "schema": 1,
+        "scenario": scenario_name,
+        "target": reviewed["target"],
+        "target_scope": scope,
+        "base_url": base,
+        "load": load_out,
+        "steps": rev_sc["steps"],
+    });
+    if is_write_lvl {
+        out["level"] = json!(level);
+        out["isolation"] = reviewed["isolation"].clone();
+    }
+    if level == "L3" {
+        out["chain"] = reviewed["chain"].clone();
+    }
+    if rev_sc.get("selection").and_then(|v| v.as_str()) == Some("weighted") {
+        out["selection"] = json!("weighted");
+    }
+    if let Some(h) = rev_sc.get("headers_from_env") {
+        out["headers_from_env"] = h.clone();
+    }
+    Ok(out)
+}
+
+pub fn required_env_headers(execution: &Value) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    if let Some(h) = execution
+        .get("headers_from_env")
+        .and_then(|v| v.as_object())
+    {
+        for v in h.values().filter_map(|x| x.as_str()) {
+            names.insert(v.to_string());
+        }
+    }
+    for st in execution["steps"].as_array().into_iter().flatten() {
+        if let Some(h) = st.get("headers_from_env").and_then(|v| v.as_object()) {
+            for v in h.values().filter_map(|x| x.as_str()) {
+                names.insert(v.to_string());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
+pub fn smooth_weighted_schedule(weights: &[u64], max_cycle: usize) -> Option<Vec<usize>> {
+    if weights.is_empty() {
+        return None;
+    }
+    let div = weights.iter().copied().fold(0_u64, gcd_u64).max(1);
+    let reduced: Vec<i64> = weights.iter().map(|w| (*w / div) as i64).collect();
+    let total: i64 = reduced.iter().sum();
+    if total <= 0 || total as usize > max_cycle {
+        return None;
+    }
+    let mut current = vec![0_i64; reduced.len()];
+    let mut schedule = Vec::with_capacity(total as usize);
+    for _ in 0..total {
+        for (c, w) in current.iter_mut().zip(&reduced) {
+            *c += *w;
+        }
+        let mut best = 0;
+        for i in 1..current.len() {
+            if current[i] > current[best] {
+                best = i;
+            }
+        }
+        current[best] -= total;
+        schedule.push(best);
+    }
+    Some(schedule)
+}
+
+fn pick_weighted_step(
+    iter: u64,
+    schedule: &Option<Vec<usize>>,
+    cumulative: &[u64],
+    total: u64,
+) -> usize {
+    if let Some(sched) = schedule {
+        return sched[(iter as usize) % sched.len()];
+    }
+    let slot = ((iter.wrapping_mul(2_654_435_761)) & 0xffff_ffff) % total.max(1);
+    for (i, &c) in cumulative.iter().enumerate() {
+        if slot < c {
+            return i;
+        }
+    }
+    cumulative.len().saturating_sub(1)
+}
+
+#[derive(Debug, Clone)]
+pub struct RunPolicy {
+    pub max_error_rate: Option<f64>,
+    pub max_stale_seconds: Option<f64>,
+    pub max_p95_latency_ms: Option<f64>,
+    pub max_terminal_failure_rate: Option<f64>,
+    pub stop_file: Option<PathBuf>,
+    pub poll_interval: f64,
+    pub min_latency_samples: usize,
+    pub keep_alive: bool,
+    pub trace_w3c: bool,
+}
+
+impl Default for RunPolicy {
+    fn default() -> Self {
+        Self {
+            max_error_rate: None,
+            max_stale_seconds: None,
+            max_p95_latency_ms: None,
+            max_terminal_failure_rate: None,
+            stop_file: None,
+            poll_interval: 1.0,
+            min_latency_samples: 20,
+            keep_alive: true,
+            trace_w3c: true,
+        }
+    }
+}
+
+fn new_w3c_traceparent() -> (String, String) {
+    let trace_id = Uuid::new_v4().simple().to_string();
+    let span_hex = Uuid::new_v4().simple().to_string();
+    let span_id = &span_hex[..16];
+    let header = format!("00-{trace_id}-{span_id}-01");
+    (trace_id, header)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    is_https: bool,
+    host: String,
+    port: u16,
+}
+
+struct PooledConn {
+    sender: http1::SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
+/// Thread-safe HTTP/1.1 Keep-Alive connection pool keyed by origin (`scheme + host + port`).
+#[derive(Clone)]
+pub struct HttpConnPool {
+    inner: Arc<Mutex<HashMap<PoolKey, Vec<PooledConn>>>>,
+    max_idle_per_origin: usize,
+    idle_ttl: Duration,
+}
+
+impl HttpConnPool {
+    pub fn new(max_idle_per_origin: usize, idle_ttl: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            max_idle_per_origin: max_idle_per_origin.max(1),
+            idle_ttl,
+        }
+    }
+
+    fn take(&self, key: &PoolKey) -> Option<http1::SendRequest<Full<Bytes>>> {
+        let mut map = self.inner.lock().unwrap();
+        let list = map.get_mut(key)?;
+        while let Some(conn) = list.pop() {
+            if conn.last_used.elapsed() <= self.idle_ttl && !conn.sender.is_closed() {
+                return Some(conn.sender);
+            }
+        }
+        None
+    }
+
+    fn put(&self, key: PoolKey, sender: http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut map = self.inner.lock().unwrap();
+        let list = map.entry(key).or_default();
+        list.retain(|c| c.last_used.elapsed() <= self.idle_ttl && !c.sender.is_closed());
+        if list.len() < self.max_idle_per_origin {
+            list.push(PooledConn {
+                sender,
+                last_used: Instant::now(),
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: Option<u16>,
+    pub body: Vec<u8>,
+    pub blocked_ms: f64,
+    pub connecting_ms: f64,
+    pub tls_ms: f64,
+    pub sending_ms: f64,
+    pub waiting_ms: f64,
+    pub receiving_ms: f64,
+    pub duration_ms: f64,
+    pub error: Option<String>,
+}
+
+fn tls_connector() -> TlsConnector {
+    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let inner = native_tls::TlsConnector::new().expect("valid native TLS connector");
+            TlsConnector::from(inner)
+        })
+        .clone()
+}
+
+/// Low-level HTTP/1.1 request with exact microsecond phase timing & zero redirects (short connection).
+pub async fn send_timed_http(
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+) -> HttpResponse {
+    send_timed_http_with_pool(method_str, full_url, headers, body_bytes, timeout, None).await
+}
+
+/// Low-level HTTP/1.1 request with exact microsecond phase timing, zero redirects,
+/// and optional Keep-Alive connection reuse via `HttpConnPool`.
+pub async fn send_timed_http_with_pool(
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    pool: Option<&HttpConnPool>,
+) -> HttpResponse {
+    let t_start = Instant::now();
+    let res = tokio::time::timeout(
+        timeout,
+        send_timed_http_inner(method_str, full_url, headers, body_bytes, t_start, pool),
+    )
+    .await;
+    match res {
+        Ok(resp) => resp,
+        Err(_) => HttpResponse {
+            status: None,
+            body: Vec::new(),
+            blocked_ms: 0.0,
+            connecting_ms: 0.0,
+            tls_ms: 0.0,
+            sending_ms: 0.0,
+            waiting_ms: 0.0,
+            receiving_ms: 0.0,
+            duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            error: Some("timeout".into()),
+        },
+    }
+}
+
+fn build_http1_request(
+    method: &Method,
+    uri: &Uri,
+    host_header: &str,
+    headers: &[(String, String)],
+    payload: Bytes,
+    keep_alive: bool,
+) -> Option<Request<Full<Bytes>>> {
+    let mut req_builder = Request::builder()
+        .method(method.clone())
+        .uri(uri.clone())
+        .header(http::header::HOST, host_header)
+        .header(
+            http::header::USER_AGENT,
+            concat!("LoadCompass/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(
+            http::header::CONNECTION,
+            if keep_alive { "keep-alive" } else { "close" },
+        );
+    for (k, v) in headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            req_builder = req_builder.header(hn, hv);
+        }
+    }
+    req_builder.body(Full::new(payload)).ok()
+}
+
+fn response_wants_close(resp: &hyper::Response<hyper::body::Incoming>) -> bool {
+    let mut has_keep_alive = false;
+    for val in resp.headers().get_all(http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if t == "close" {
+                    return true;
+                }
+                if t == "keep-alive" {
+                    has_keep_alive = true;
+                }
+            }
+        }
+    }
+    resp.version() < http::Version::HTTP_11 && !has_keep_alive
+}
+
+fn is_idempotent_read(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+async fn send_timed_http_inner(
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    t_start: Instant,
+    pool: Option<&HttpConnPool>,
+) -> HttpResponse {
+    let err_resp = |msg: String, conn: f64, tls: f64| HttpResponse {
+        status: None,
+        body: Vec::new(),
+        blocked_ms: 0.0,
+        connecting_ms: conn,
+        tls_ms: tls,
+        sending_ms: 0.0,
+        waiting_ms: 0.0,
+        receiving_ms: 0.0,
+        duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+        error: Some(msg),
+    };
+
+    let Ok(parsed) = Url::parse(full_url) else {
+        return err_resp("invalid_url".into(), 0.0, 0.0);
+    };
+    let is_https = parsed.scheme() == "https";
+    let Some(host_raw) = parsed.host_str() else {
+        return err_resp("missing_host".into(), 0.0, 0.0);
+    };
+    let host_clean = host_raw.trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if is_https { 443 } else { 80 });
+    let host_header = match parsed.port() {
+        Some(p) => format!("{host_raw}:{p}"),
+        None => host_raw.to_string(),
+    };
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{}", parsed.path(), q),
+        None => parsed.path().to_string(),
+    };
+    let Ok(uri) = path_and_query.parse::<Uri>() else {
+        return err_resp("invalid_uri".into(), 0.0, 0.0);
+    };
+    let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
+        return err_resp("invalid_method".into(), 0.0, 0.0);
+    };
+
+    let payload = body_bytes.map(Bytes::from).unwrap_or_default();
+    let keep_alive = pool.is_some();
+    let pool_key = PoolKey {
+        is_https,
+        host: host_clean.clone(),
+        port,
+    };
+
+    // 0. Try reusing an idle pooled HTTP/1.1 Keep-Alive connection first
+    if let Some(p) = pool {
+        while let Some(mut sender) = p.take(&pool_key) {
+            if sender.ready().await.is_err() {
+                continue;
+            }
+            let Some(request) =
+                build_http1_request(&method, &uri, &host_header, headers, payload.clone(), true)
+            else {
+                return err_resp("request_build_failed".into(), 0.0, 0.0);
+            };
+            let (resp, reusable, stale_closed) =
+                execute_http1(&mut sender, request, t_start, 0.0, 0.0, true).await;
+            if stale_closed && is_idempotent_read(&method) {
+                // Server closed an idle Keep-Alive connection right as we wrote; redial once.
+                break;
+            }
+            if reusable && !sender.is_closed() {
+                p.put(pool_key, sender);
+            }
+            return resp;
+        }
+    }
+
+    // 1. Dial fresh TCP connection
+    let t_conn0 = Instant::now();
+    let tcp = match TcpStream::connect((host_clean.as_str(), port)).await {
+        Ok(s) => s,
+        Err(e) => {
+            return err_resp(
+                format!("connect:{e}"),
+                t_conn0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+            )
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    let connecting_ms = t_conn0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Optional TLS handshake + HTTP/1.1 handshake
+    let (mut sender, tls_ms) = if is_https {
+        let t_tls0 = Instant::now();
+        let tls_stream = match tls_connector().connect(&host_clean, tcp).await {
+            Ok(s) => s,
+            Err(e) => {
+                return err_resp(
+                    format!("tls:{e}"),
+                    connecting_ms,
+                    t_tls0.elapsed().as_secs_f64() * 1000.0,
+                )
+            }
+        };
+        let tls_ms = t_tls0.elapsed().as_secs_f64() * 1000.0;
+        let io = TokioIo::new(tls_stream);
+        let Ok((sender, conn)) = http1::handshake(io).await else {
+            return err_resp("http_handshake".into(), connecting_ms, tls_ms);
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (sender, tls_ms)
+    } else {
+        let io = TokioIo::new(tcp);
+        let Ok((sender, conn)) = http1::handshake(io).await else {
+            return err_resp("http_handshake".into(), connecting_ms, 0.0);
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (sender, 0.0)
+    };
+
+    if sender.ready().await.is_err() {
+        return err_resp("http_not_ready".into(), connecting_ms, tls_ms);
+    }
+    let Some(request) =
+        build_http1_request(&method, &uri, &host_header, headers, payload, keep_alive)
+    else {
+        return err_resp("request_build_failed".into(), connecting_ms, tls_ms);
+    };
+    let (resp, reusable, _) = execute_http1(
+        &mut sender,
+        request,
+        t_start,
+        connecting_ms,
+        tls_ms,
+        keep_alive,
+    )
+    .await;
+    if let Some(p) = pool {
+        if reusable && !sender.is_closed() {
+            p.put(pool_key, sender);
+        }
+    }
+    resp
+}
+
+async fn execute_http1(
+    sender: &mut http1::SendRequest<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+    t_start: Instant,
+    connecting_ms: f64,
+    tls_ms: f64,
+    keep_alive: bool,
+) -> (HttpResponse, bool, bool) {
+    let t_wait0 = Instant::now();
+    let resp = match sender.send_request(request).await {
+        Ok(r) => r,
+        Err(e) => {
+            let stale_closed = e.is_closed() || e.is_incomplete_message();
+            return (
+                HttpResponse {
+                    status: None,
+                    body: Vec::new(),
+                    blocked_ms: 0.0,
+                    connecting_ms,
+                    tls_ms,
+                    sending_ms: 0.0,
+                    waiting_ms: t_wait0.elapsed().as_secs_f64() * 1000.0,
+                    receiving_ms: 0.0,
+                    duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(format!("http:{e}")),
+                },
+                false,
+                stale_closed,
+            );
+        }
+    };
+    let waiting_ms = t_wait0.elapsed().as_secs_f64() * 1000.0;
+    let status = resp.status().as_u16();
+    let server_close = response_wants_close(&resp);
+    let t_recv0 = Instant::now();
+    let body = match resp.into_body().collect().await {
+        Ok(collected) => collected.to_bytes().to_vec(),
+        Err(e) => {
+            return (
+                HttpResponse {
+                    status: Some(status),
+                    body: Vec::new(),
+                    blocked_ms: 0.0,
+                    connecting_ms,
+                    tls_ms,
+                    sending_ms: 0.0,
+                    waiting_ms,
+                    receiving_ms: t_recv0.elapsed().as_secs_f64() * 1000.0,
+                    duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(format!("body:{e}")),
+                },
+                false,
+                false,
+            );
+        }
+    };
+    let receiving_ms = t_recv0.elapsed().as_secs_f64() * 1000.0;
+    let reusable = keep_alive && !server_close;
+    (
+        HttpResponse {
+            status: Some(status),
+            body,
+            blocked_ms: 0.0,
+            connecting_ms,
+            tls_ms,
+            sending_ms: 0.0,
+            waiting_ms,
+            receiving_ms,
+            duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            error: None,
+        },
+        reusable,
+        false,
+    )
+}
+
+fn fill_template(
+    val: &Value,
+    run_id: &str,
+    iter: u64,
+    vu: usize,
+    trace_id: &str,
+    extracted: &HashMap<String, String>,
+) -> Value {
+    match val {
+        Value::String(s) => {
+            Value::String(fill_template_str(s, run_id, iter, vu, trace_id, extracted))
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|x| fill_template(x, run_id, iter, vu, trace_id, extracted))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                out.insert(
+                    k.clone(),
+                    fill_template(v, run_id, iter, vu, trace_id, extracted),
+                );
+            }
+            Value::Object(out)
+        }
+        _ => val.clone(),
+    }
+}
+
+fn fill_template_str(
+    s: &str,
+    run_id: &str,
+    iter: u64,
+    vu: usize,
+    trace_id: &str,
+    extracted: &HashMap<String, String>,
+) -> String {
+    static PH_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PH_RE.get_or_init(|| Regex::new(r"\{\{([^{}]+)\}\}").unwrap());
+    re.replace_all(s, |caps: &regex::Captures| {
+        let tok = caps[1].trim();
+        match tok {
+            "run_id" => run_id.to_string(),
+            "iter" => iter.to_string(),
+            "vu" => vu.to_string(),
+            "trace_id" => trace_id.to_string(),
+            _ if tok.starts_with("extracted.") => {
+                let key = &tok["extracted.".len()..];
+                extracted.get(key).cloned().unwrap_or_default()
+            }
+            _ => String::new(),
+        }
+    })
+    .into_owned()
+}
+
+fn build_url_with_query(base: &str, path: &str, query: Option<&Map<String, Value>>) -> String {
+    let mut url = format!("{base}{path}");
+    if let Some(q) = query {
+        if !q.is_empty() {
+            let mut ser = form_urlencoded::Serializer::new(String::new());
+            for (k, v) in q {
+                let s = match v {
+                    Value::String(st) => st.clone(),
+                    Value::Null => "null".into(),
+                    other => other.to_string(),
+                };
+                ser.append_pair(k, &s);
+            }
+            url.push('?');
+            url.push_str(&ser.finish());
+        }
+    }
+    url
+}
+
+fn resolve_runtime_headers(execution: &Value, step: Option<&Value>) -> Vec<(String, String)> {
+    let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
+    if let Some(h) = execution
+        .get("headers_from_env")
+        .and_then(|v| v.as_object())
+    {
+        for (k, v) in h {
+            if let Some(env_key) = v.as_str() {
+                if let Ok(val) = std::env::var(env_key) {
+                    if !val.is_empty() {
+                        merged.insert(k.to_lowercase(), (k.clone(), val));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(st) = step {
+        if let Some(h) = st.get("headers_from_env").and_then(|v| v.as_object()) {
+            for (k, v) in h {
+                if let Some(env_key) = v.as_str() {
+                    if let Ok(val) = std::env::var(env_key) {
+                        if !val.is_empty() {
+                            merged.insert(k.to_lowercase(), (k.clone(), val));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    merged.into_values().collect()
+}
+
+fn check_assertions(resp: &HttpResponse, assertions: &[Value]) -> bool {
+    let Some(status) = resp.status else {
+        return false;
+    };
+    let parsed_json: Option<Value> = serde_json::from_slice(&resp.body).ok();
+    for a in assertions {
+        let kind = a["kind"].as_str().unwrap_or("");
+        if kind == "status" {
+            if a["equals"].as_i64() != Some(status as i64) {
+                return false;
+            }
+            continue;
+        }
+        let Some(ref doc) = parsed_json else {
+            return false;
+        };
+        let path = a["path"].as_str().unwrap_or("");
+        let Some(val) = extract_json_path(doc, path) else {
+            return false;
+        };
+        if kind == "json_type" {
+            let want = a["equals"].as_str().unwrap_or("");
+            let matched = match want {
+                "array" => val.is_array(),
+                "object" => val.is_object(),
+                "string" => val.is_string(),
+                "number" => val.is_number(),
+                "boolean" => val.is_boolean(),
+                "null" => val.is_null(),
+                _ => false,
+            };
+            if !matched {
+                return false;
+            }
+        } else if kind == "json_value" && val != &a["equals"] {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// L2 / L3 Pre-flight probes, trace collection, cleanup & residue check
+// ---------------------------------------------------------------------------
+
+pub async fn run_misrouting_probe(execution: &Value) -> Value {
+    let iso = &execution["isolation"];
+    let probe = &iso["misrouting_probe"];
+    let marker_low = iso["marker_header"]
+        .as_str()
+        .unwrap_or("X-LoadCompass-Run")
+        .to_lowercase();
+    let mut headers: Vec<(String, String)> = resolve_runtime_headers(execution, None)
+        .into_iter()
+        .filter(|(k, _)| k.to_lowercase() != marker_low)
+        .collect();
+    let body = probe.get("body").map(|b| {
+        headers.push(("Content-Type".into(), "application/json".into()));
+        serde_json::to_vec(b).unwrap_or_default()
+    });
+    let url = build_url_with_query(
+        execution["base_url"].as_str().unwrap_or(""),
+        probe["path"].as_str().unwrap_or(""),
+        probe.get("query").and_then(|v| v.as_object()),
+    );
+    let resp = send_timed_http(
+        probe["method"].as_str().unwrap_or("POST"),
+        &url,
+        &headers,
+        body,
+        Duration::from_secs(10),
+    )
+    .await;
+    let expected: Vec<i64> = probe["expect_status"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
+        .unwrap_or_default();
+    let passed = resp.error.is_none()
+        && resp
+            .status
+            .map(|s| expected.contains(&(s as i64)))
+            .unwrap_or(false);
+    json!({
+        "attempted": true,
+        "passed": passed,
+        "status": resp.status,
+        "expected_statuses": expected,
+        "checked_at": Utc::now().to_rfc3339(),
+        "error": resp.error,
+    })
+}
+
+pub async fn run_late_callback_probe(execution: &Value) -> Value {
+    let Some(probe) = execution
+        .get("chain")
+        .and_then(|c| c.get("late_callback_probe"))
+        .filter(|v| v.is_object())
+    else {
+        return json!({
+            "attempted": false,
+            "passed": Value::Null,
+            "status": Value::Null,
+            "expected_statuses": [],
+            "checked_at": Utc::now().to_rfc3339(),
+            "error": Value::Null,
+        });
+    };
+    let marker_low = execution["isolation"]["marker_header"]
+        .as_str()
+        .unwrap_or("X-LoadCompass-Run")
+        .to_lowercase();
+    let corr_low = execution["chain"]["correlation_header"]
+        .as_str()
+        .unwrap_or("X-LoadCompass-Trace")
+        .to_lowercase();
+    let mut headers: Vec<(String, String)> = resolve_runtime_headers(execution, None)
+        .into_iter()
+        .filter(|(k, _)| {
+            let l = k.to_lowercase();
+            l != marker_low && l != corr_low
+        })
+        .collect();
+    let body = probe.get("body").map(|b| {
+        headers.push(("Content-Type".into(), "application/json".into()));
+        serde_json::to_vec(b).unwrap_or_default()
+    });
+    let url = build_url_with_query(
+        execution["base_url"].as_str().unwrap_or(""),
+        probe["path"].as_str().unwrap_or(""),
+        probe.get("query").and_then(|v| v.as_object()),
+    );
+    let resp = send_timed_http(
+        probe["method"].as_str().unwrap_or("POST"),
+        &url,
+        &headers,
+        body,
+        Duration::from_secs(10),
+    )
+    .await;
+    let expected: Vec<i64> = probe["expect_status"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
+        .unwrap_or_default();
+    let passed = resp.error.is_none()
+        && resp
+            .status
+            .map(|s| expected.contains(&(s as i64)))
+            .unwrap_or(false);
+    json!({
+        "attempted": true,
+        "passed": passed,
+        "status": resp.status,
+        "expected_statuses": expected,
+        "checked_at": Utc::now().to_rfc3339(),
+        "error": resp.error,
+    })
+}
+
+pub async fn run_cleanup(execution: &Value, run_id: &str) -> Value {
+    let iso = &execution["isolation"];
+    let cln = &iso["cleanup"];
+    let empty_ext = HashMap::new();
+    let mut headers = resolve_runtime_headers(execution, None);
+    headers.push((
+        iso["marker_header"]
+            .as_str()
+            .unwrap_or("X-LoadCompass-Run")
+            .to_string(),
+        run_id.to_string(),
+    ));
+    let path = fill_template_str(
+        cln["path"].as_str().unwrap_or(""),
+        run_id,
+        0,
+        0,
+        "",
+        &empty_ext,
+    );
+    let body = cln.get("body").map(|b| {
+        headers.push(("Content-Type".into(), "application/json".into()));
+        let filled = fill_template(b, run_id, 0, 0, "", &empty_ext);
+        serde_json::to_vec(&filled).unwrap_or_default()
+    });
+    let url = build_url_with_query(
+        execution["base_url"].as_str().unwrap_or(""),
+        &path,
+        cln.get("query").and_then(|v| v.as_object()),
+    );
+    let t0 = Instant::now();
+    let resp = send_timed_http(
+        cln["method"].as_str().unwrap_or("DELETE"),
+        &url,
+        &headers,
+        body,
+        Duration::from_secs(15),
+    )
+    .await;
+    let duration = (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+    let expected: Vec<i64> = cln["expect_status"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
+        .unwrap_or_default();
+    let passed = resp.error.is_none()
+        && resp
+            .status
+            .map(|s| expected.contains(&(s as i64)))
+            .unwrap_or(false);
+    json!({
+        "attempted": true,
+        "passed": passed,
+        "status": resp.status,
+        "expected_statuses": expected,
+        "duration_seconds": duration,
+        "error": resp.error,
+    })
+}
+
+pub async fn run_residue_check(execution: &Value, run_id: &str) -> Value {
+    let iso = &execution["isolation"];
+    let chk = &iso["residue_check"];
+    let empty_ext = HashMap::new();
+    let mut headers = resolve_runtime_headers(execution, None);
+    headers.push((
+        iso["marker_header"]
+            .as_str()
+            .unwrap_or("X-LoadCompass-Run")
+            .to_string(),
+        run_id.to_string(),
+    ));
+    let path = fill_template_str(
+        chk["path"].as_str().unwrap_or(""),
+        run_id,
+        0,
+        0,
+        "",
+        &empty_ext,
+    );
+    let url = build_url_with_query(
+        execution["base_url"].as_str().unwrap_or(""),
+        &path,
+        chk.get("query").and_then(|v| v.as_object()),
+    );
+    let resp = send_timed_http(
+        chk["method"].as_str().unwrap_or("GET"),
+        &url,
+        &headers,
+        None,
+        Duration::from_secs(10),
+    )
+    .await;
+    let expected = chk["expect_status"].as_i64().unwrap_or(200);
+    let mut remaining: Option<f64> = None;
+    let mut parse_err = resp.error.clone();
+    if parse_err.is_none() && resp.status == Some(expected as u16) {
+        match serde_json::from_slice::<Value>(&resp.body) {
+            Ok(doc) => {
+                let zpath = chk["expect_zero_path"].as_str().unwrap_or("$.remaining");
+                match extract_json_path(&doc, zpath) {
+                    Some(v) if !v.is_boolean() => match v.as_f64() {
+                        Some(n) if n.is_finite() => remaining = Some(n),
+                        _ => parse_err = Some("invalid_residue_value".into()),
+                    },
+                    _ => parse_err = Some("invalid_residue_value".into()),
+                }
+            }
+            Err(_) => parse_err = Some("invalid_residue_json".into()),
+        }
+    }
+    let passed =
+        parse_err.is_none() && resp.status == Some(expected as u16) && remaining == Some(0.0);
+    json!({
+        "attempted": true,
+        "passed": passed,
+        "status": resp.status,
+        "expected_status": expected,
+        "remaining": remaining.map(|r| if r.fract() == 0.0 { json!(r as i64) } else { json!(r) }).unwrap_or(Value::Null),
+        "error": parse_err,
+    })
+}
+
+pub async fn collect_chain_traces(execution: &Value, run_id: &str) -> Value {
+    let iso = &execution["isolation"];
+    let tq = &execution["chain"]["trace_query"];
+    let empty_ext = HashMap::new();
+    let mut headers = resolve_runtime_headers(execution, None);
+    headers.push((
+        iso["marker_header"]
+            .as_str()
+            .unwrap_or("X-LoadCompass-Run")
+            .to_string(),
+        run_id.to_string(),
+    ));
+    let path = fill_template_str(
+        tq["path"].as_str().unwrap_or(""),
+        run_id,
+        0,
+        0,
+        "",
+        &empty_ext,
+    );
+    let url = build_url_with_query(
+        execution["base_url"].as_str().unwrap_or(""),
+        &path,
+        tq.get("query").and_then(|v| v.as_object()),
+    );
+    let resp = send_timed_http(
+        tq["method"].as_str().unwrap_or("GET"),
+        &url,
+        &headers,
+        None,
+        Duration::from_secs(15),
+    )
+    .await;
+    let expected = tq["expect_status"].as_i64().unwrap_or(200);
+    let mut sanitized = Vec::new();
+    let mut parse_err = resp.error.clone();
+    if parse_err.is_none() && resp.status == Some(expected as u16) {
+        match serde_json::from_slice::<Value>(&resp.body) {
+            Ok(doc) => {
+                let ip = tq["items_path"].as_str().unwrap_or("$.traces");
+                match extract_json_path(&doc, ip).and_then(|v| v.as_array()) {
+                    Some(items) => {
+                        for entry in items.iter().take(5000) {
+                            let Some(em) = entry.as_object() else {
+                                continue;
+                            };
+                            let st: String = em
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown")
+                                .chars()
+                                .take(32)
+                                .collect();
+                            let mut hops = Vec::new();
+                            if let Some(raw_hops) = em.get("hops").and_then(|v| v.as_array()) {
+                                for h in raw_hops.iter().take(64) {
+                                    let Some(hm) = h.as_object() else { continue };
+                                    let svc = hm
+                                        .get("service")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .trim();
+                                    if svc.is_empty() || svc.len() > 128 || svc.contains("://") {
+                                        continue;
+                                    }
+                                    let raw_kind = hm
+                                        .get("kind")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("http")
+                                        .to_lowercase();
+                                    let kind = match raw_kind.as_str() {
+                                        "http" | "message" | "retry" | "callback" | "storage"
+                                        | "worker" => raw_kind,
+                                        _ => "http".into(),
+                                    };
+                                    let dur = hm
+                                        .get("duration_ms")
+                                        .and_then(|v| v.as_f64())
+                                        .filter(|f| f.is_finite() && *f >= 0.0)
+                                        .map(|f| (f * 1000.0).round() / 1000.0);
+                                    let hst: String = hm
+                                        .get("status")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("ok")
+                                        .to_lowercase()
+                                        .chars()
+                                        .take(32)
+                                        .collect();
+                                    hops.push(json!({
+                                        "service": svc,
+                                        "kind": kind,
+                                        "duration_ms": dur,
+                                        "status": hst,
+                                    }));
+                                }
+                            }
+                            let total_ms = em
+                                .get("total_ms")
+                                .and_then(|v| v.as_f64())
+                                .filter(|f| f.is_finite() && *f >= 0.0)
+                                .map(|f| (f * 1000.0).round() / 1000.0);
+                            let nonneg = |k: &str| {
+                                em.get(k)
+                                    .and_then(|v| v.as_i64())
+                                    .filter(|n| *n >= 0)
+                                    .unwrap_or(0)
+                            };
+                            sanitized.push(json!({
+                                "status": st,
+                                "total_ms": total_ms,
+                                "retries": nonneg("retries"),
+                                "duplicate_deliveries": nonneg("duplicate_deliveries"),
+                                "late_callbacks_rejected": nonneg("late_callbacks_rejected"),
+                                "marker_missing_rejected": nonneg("marker_missing_rejected"),
+                                "consumer_restarts": nonneg("consumer_restarts"),
+                                "hops": hops,
+                            }));
+                        }
+                    }
+                    None => parse_err = Some("invalid_traces_array".into()),
+                }
+            }
+            Err(_) => parse_err = Some("invalid_traces_json".into()),
+        }
+    }
+    let passed =
+        parse_err.is_none() && resp.status == Some(expected as u16) && !sanitized.is_empty();
+    json!({
+        "attempted": true,
+        "passed": passed,
+        "status": resp.status,
+        "expected_status": expected,
+        "trace_count": sanitized.len(),
+        "traces": sanitized,
+        "error": parse_err,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Metrics aggregation & headroom sampling
+// ---------------------------------------------------------------------------
+
+fn latency_summary(samples: &[f64]) -> Value {
+    if samples.is_empty() {
+        return json!({"observed": 0, "p50": Value::Null, "p95": Value::Null, "p99": Value::Null, "max": Value::Null});
+    }
+    let mut ordered = samples.to_vec();
+    ordered.sort_by(|a, b| a.total_cmp(b));
+    let n = ordered.len();
+    let pct = |p: f64| -> f64 {
+        let idx = ((n as f64 * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1);
+        (ordered[idx] * 1000.0).round() / 1000.0
+    };
+    json!({
+        "observed": n,
+        "p50": pct(0.50),
+        "p95": pct(0.95),
+        "p99": pct(0.99),
+        "max": (ordered[n - 1] * 1000.0).round() / 1000.0,
+    })
+}
+
+#[derive(Default)]
+struct Bucket {
+    iterations: u64,
+    dropped_iterations: u64,
+    requests: u64,
+    http_failed: u64,
+    business_ok_requests: u64,
+    business_failed_requests: u64,
+    business_ok_iterations: u64,
+    business_failed_iterations: u64,
+    peak_vus: Option<usize>,
+    latencies: Vec<f64>,
+}
+
+#[derive(Default)]
+struct StepStats {
+    requests: u64,
+    http_failed: u64,
+    business_ok_requests: u64,
+    business_failed_requests: u64,
+    latencies: Vec<f64>,
+    ttfb_latencies: Vec<f64>,
+}
+
+#[derive(Clone)]
+struct SlowTraceSample {
+    trace_id: String,
+    step: String,
+    method: String,
+    status: Option<u16>,
+    business_ok: Option<bool>,
+    duration_ms: f64,
+    ttfb_ms: f64,
+    ts: i64,
+}
+
+struct AggState {
+    buckets: BTreeMap<i64, Bucket>,
+    steps_order: Vec<String>,
+    steps: HashMap<String, StepStats>,
+    latencies: Vec<f64>,
+    recent_latencies: VecDeque<f64>,
+    blocked: Vec<f64>,
+    connecting: Vec<f64>,
+    tls: Vec<f64>,
+    sending: Vec<f64>,
+    waiting: Vec<f64>,
+    receiving: Vec<f64>,
+    slow_traces: HashMap<String, Vec<SlowTraceSample>>,
+    dropped_iterations: u64,
+    actual_requests: u64,
+    http_failed_requests: u64,
+    biz_ok_reqs: u64,
+    biz_fail_reqs: u64,
+    biz_ok_iters: u64,
+    biz_fail_iters: u64,
+    submit_ok: u64,
+    submit_failed: u64,
+    terminal_ok: u64,
+    terminal_failed: u64,
+    submit_latencies: Vec<f64>,
+    completion_latencies: Vec<f64>,
+    peak_vus: Option<usize>,
+    last_http_event: Instant,
+    headroom_source: String,
+    headroom_samples: BTreeMap<i64, Value>,
+}
+
+impl AggState {
+    fn new(now: Instant) -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+            steps_order: Vec::new(),
+            steps: HashMap::new(),
+            latencies: Vec::new(),
+            recent_latencies: VecDeque::with_capacity(200),
+            blocked: Vec::new(),
+            connecting: Vec::new(),
+            tls: Vec::new(),
+            sending: Vec::new(),
+            waiting: Vec::new(),
+            receiving: Vec::new(),
+            slow_traces: HashMap::new(),
+            dropped_iterations: 0,
+            actual_requests: 0,
+            http_failed_requests: 0,
+            biz_ok_reqs: 0,
+            biz_fail_reqs: 0,
+            biz_ok_iters: 0,
+            biz_fail_iters: 0,
+            submit_ok: 0,
+            submit_failed: 0,
+            terminal_ok: 0,
+            terminal_failed: 0,
+            submit_latencies: Vec::new(),
+            completion_latencies: Vec::new(),
+            peak_vus: None,
+            last_http_event: now,
+            headroom_source: "unavailable".into(),
+            headroom_samples: BTreeMap::new(),
+        }
+    }
+
+    fn record_vu(&mut self, ts: i64, vus: usize) {
+        self.peak_vus = Some(self.peak_vus.map_or(vus, |p| p.max(vus)));
+        let b = self.buckets.entry(ts).or_default();
+        b.peak_vus = Some(b.peak_vus.map_or(vus, |p| p.max(vus)));
+    }
+
+    fn record_dropped(&mut self, ts: i64) {
+        self.dropped_iterations += 1;
+        self.buckets.entry(ts).or_default().dropped_iterations += 1;
+    }
+
+    fn record_http_request(
+        &mut self,
+        ts: i64,
+        step_name: &str,
+        method: &str,
+        resp: &HttpResponse,
+        biz_ok: Option<bool>,
+        trace_id: Option<&str>,
+    ) {
+        self.last_http_event = Instant::now();
+        let failed = resp.error.is_some() || resp.status.map(|s| s >= 400).unwrap_or(true);
+        self.actual_requests += 1;
+        if failed {
+            self.http_failed_requests += 1;
+        }
+        self.latencies.push(resp.duration_ms);
+        if self.recent_latencies.len() == 200 {
+            self.recent_latencies.pop_front();
+        }
+        self.recent_latencies.push_back(resp.duration_ms);
+        self.blocked.push(resp.blocked_ms);
+        self.connecting.push(resp.connecting_ms);
+        self.tls.push(resp.tls_ms);
+        self.sending.push(resp.sending_ms);
+        self.waiting.push(resp.waiting_ms);
+        self.receiving.push(resp.receiving_ms);
+
+        if let Some(tid) = trace_id {
+            let list = self.slow_traces.entry(step_name.to_string()).or_default();
+            let sample = SlowTraceSample {
+                trace_id: tid.to_string(),
+                step: step_name.to_string(),
+                method: method.to_string(),
+                status: resp.status,
+                business_ok: biz_ok,
+                duration_ms: (resp.duration_ms * 1000.0).round() / 1000.0,
+                ttfb_ms: (resp.waiting_ms * 1000.0).round() / 1000.0,
+                ts,
+            };
+            if list.len() < 12 {
+                list.push(sample);
+            } else if let Some((min_idx, min_item)) = list
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.duration_ms.total_cmp(&b.1.duration_ms))
+            {
+                if sample.duration_ms > min_item.duration_ms {
+                    list[min_idx] = sample;
+                }
+            }
+        }
+
+        let b = self.buckets.entry(ts).or_default();
+        b.requests += 1;
+        if failed {
+            b.http_failed += 1;
+        }
+        b.latencies.push(resp.duration_ms);
+        if let Some(ok) = biz_ok {
+            if ok {
+                self.biz_ok_reqs += 1;
+                b.business_ok_requests += 1;
+            } else {
+                self.biz_fail_reqs += 1;
+                b.business_failed_requests += 1;
+            }
+        }
+
+        if !self.steps.contains_key(step_name) {
+            self.steps_order.push(step_name.to_string());
+        }
+        let st = self.steps.entry(step_name.to_string()).or_default();
+        st.requests += 1;
+        if failed {
+            st.http_failed += 1;
+        }
+        st.latencies.push(resp.duration_ms);
+        st.ttfb_latencies.push(resp.waiting_ms);
+        if let Some(ok) = biz_ok {
+            if ok {
+                st.business_ok_requests += 1;
+            } else {
+                st.business_failed_requests += 1;
+            }
+        }
+    }
+
+    fn record_iteration(&mut self, ts: i64, ok: bool) {
+        let b = self.buckets.entry(ts).or_default();
+        b.iterations += 1;
+        if ok {
+            self.biz_ok_iters += 1;
+            b.business_ok_iterations += 1;
+        } else {
+            self.biz_fail_iters += 1;
+            b.business_failed_iterations += 1;
+        }
+    }
+
+    fn record_l2_submit(&mut self, ok: bool, duration_ms: f64) {
+        if ok {
+            self.submit_ok += 1;
+        } else {
+            self.submit_failed += 1;
+        }
+        self.submit_latencies.push(duration_ms);
+    }
+
+    fn record_l2_terminal(&mut self, ok: bool, completion_ms: f64) {
+        if ok {
+            self.terminal_ok += 1;
+        } else {
+            self.terminal_failed += 1;
+        }
+        self.completion_latencies.push(completion_ms);
+    }
+
+    fn check_guards(&self, policy: &RunPolicy) -> Option<&'static str> {
+        if let Some(max_err) = policy.max_error_rate {
+            if self.actual_requests > 0
+                && (self.http_failed_requests as f64 / self.actual_requests as f64) > max_err
+            {
+                return Some("error_rate");
+            }
+        }
+        if let Some(max_p95) = policy.max_p95_latency_ms {
+            if self.recent_latencies.len() >= policy.min_latency_samples {
+                let mut v: Vec<f64> = self.recent_latencies.iter().copied().collect();
+                v.sort_by(|a, b| a.total_cmp(b));
+                let idx = ((v.len() as f64 * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(v.len() - 1);
+                if v[idx] > max_p95 {
+                    return Some("latency_p95");
+                }
+            }
+        }
+        if let Some(max_term) = policy.max_terminal_failure_rate {
+            let tot = self.terminal_ok + self.terminal_failed;
+            if tot > 0 && (self.terminal_failed as f64 / tot as f64) > max_term {
+                return Some("terminal_failure_rate");
+            }
+        }
+        None
+    }
+
+    fn snapshot(&self) -> (Value, Value, Value) {
+        let completed_iters = self.biz_ok_iters + self.biz_fail_iters;
+        let mut summary = json!({
+            "completed_iterations": completed_iters,
+            "dropped_iterations": self.dropped_iterations,
+            "actual_requests": self.actual_requests,
+            "http_failed_requests": self.http_failed_requests,
+            "business_ok_requests": self.biz_ok_reqs,
+            "business_failed_requests": self.biz_fail_reqs,
+            "business_ok_iterations": self.biz_ok_iters,
+            "business_failed_iterations": self.biz_fail_iters,
+            "peak_vus": self.peak_vus,
+            "latency_ms": latency_summary(&self.latencies),
+            "timing_breakdown_ms": {
+                "blocked": latency_summary(&self.blocked),
+                "connecting": latency_summary(&self.connecting),
+                "tls_handshaking": latency_summary(&self.tls),
+                "sending": latency_summary(&self.sending),
+                "waiting": latency_summary(&self.waiting),
+                "receiving": latency_summary(&self.receiving),
+            },
+        });
+        if !self.steps_order.is_empty() {
+            let by_step: Vec<Value> = self
+                .steps_order
+                .iter()
+                .filter_map(|name| {
+                    let st = self.steps.get(name)?;
+                    let biz_tot = st.business_ok_requests + st.business_failed_requests;
+                    Some(json!({
+                        "name": name,
+                        "requests": st.requests,
+                        "request_share": if self.actual_requests > 0 { Some((st.requests as f64 / self.actual_requests as f64 * 10000.0).round() / 10000.0) } else { None },
+                        "http_failed": st.http_failed,
+                        "http_error_rate": if st.requests > 0 { Some((st.http_failed as f64 / st.requests as f64 * 10000.0).round() / 10000.0) } else { None },
+                        "business_ok_requests": st.business_ok_requests,
+                        "business_failed_requests": st.business_failed_requests,
+                        "business_request_success_rate": if biz_tot > 0 { Some((st.business_ok_requests as f64 / biz_tot as f64 * 10000.0).round() / 10000.0) } else { None },
+                        "latency_ms": latency_summary(&st.latencies),
+                        "ttfb_ms": latency_summary(&st.ttfb_latencies),
+                    }))
+                })
+                .collect();
+            summary["by_step"] = Value::Array(by_step);
+        }
+        if !self.slow_traces.is_empty() {
+            let mut all_slow: Vec<SlowTraceSample> = self
+                .slow_traces
+                .values()
+                .flat_map(|v| v.iter().cloned())
+                .collect();
+            all_slow.sort_by(|a, b| b.duration_ms.total_cmp(&a.duration_ms));
+            all_slow.truncate(20);
+            summary["slow_traces"] = Value::Array(
+                all_slow
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "trace_id": s.trace_id,
+                            "step": s.step,
+                            "method": s.method,
+                            "status": s.status,
+                            "business_ok": s.business_ok,
+                            "duration_ms": s.duration_ms,
+                            "ttfb_ms": s.ttfb_ms,
+                            "ts": s.ts,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        if self.submit_ok + self.submit_failed + self.terminal_ok + self.terminal_failed > 0 {
+            let sub_tot = self.submit_ok + self.submit_failed;
+            let term_tot = self.terminal_ok + self.terminal_failed;
+            summary["l2_metrics"] = json!({
+                "submit_ok": self.submit_ok,
+                "submit_failed": self.submit_failed,
+                "submit_success_rate": if sub_tot > 0 { Some((self.submit_ok as f64 / sub_tot as f64 * 10000.0).round() / 10000.0) } else { None },
+                "terminal_ok": self.terminal_ok,
+                "terminal_failed": self.terminal_failed,
+                "terminal_success_rate": if term_tot > 0 { Some((self.terminal_ok as f64 / term_tot as f64 * 10000.0).round() / 10000.0) } else { None },
+                "submit_latency_ms": latency_summary(&self.submit_latencies),
+                "completion_latency_ms": latency_summary(&self.completion_latencies),
+            });
+        }
+        let buckets: Vec<Value> = self
+            .buckets
+            .iter()
+            .map(|(ts, b)| {
+                let comp = b.business_ok_iterations + b.business_failed_iterations;
+                json!({
+                    "ts": ts,
+                    "iterations": if comp > 0 { comp } else { b.iterations },
+                    "dropped_iterations": b.dropped_iterations,
+                    "requests": b.requests,
+                    "http_failed": b.http_failed,
+                    "business_ok_requests": b.business_ok_requests,
+                    "business_failed_requests": b.business_failed_requests,
+                    "business_ok_iterations": b.business_ok_iterations,
+                    "business_failed_iterations": b.business_failed_iterations,
+                    "peak_vus": b.peak_vus,
+                    "latency_ms": latency_summary(&b.latencies),
+                })
+            })
+            .collect();
+        let headroom = json!({
+            "source": self.headroom_source,
+            "samples": self.headroom_samples.values().cloned().collect::<Vec<_>>(),
+        });
+        (summary, Value::Array(buckets), headroom)
+    }
+}
+
+struct HeadroomSampler {
+    prev_cpu: Option<(u64, u64)>,
+}
+
+impl HeadroomSampler {
+    fn new() -> Self {
+        Self { prev_cpu: None }
+    }
+
+    fn sample(&mut self, ts: i64) -> Option<(String, Value)> {
+        if let Some(s) = self.sample_procfs(ts) {
+            return Some(("procfs".into(), s));
+        }
+        #[cfg(unix)]
+        {
+            let mut loads = [0.0_f64; 3];
+            let rc = unsafe { libc::getloadavg(loads.as_mut_ptr(), 3) };
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get() as f64)
+                .unwrap_or(0.0);
+            if rc >= 1 && cpus > 0.0 && loads[0].is_finite() && loads[0] >= 0.0 {
+                let ratio = ((loads[0] / cpus).min(1.0) * 10000.0).round() / 10000.0;
+                return Some((
+                    "posix-loadavg".into(),
+                    json!({"ts": ts, "cpu_ratio": ratio, "memory_ratio": Value::Null}),
+                ));
+            }
+        }
+        None
+    }
+
+    fn sample_procfs(&mut self, ts: i64) -> Option<Value> {
+        let cpu_now = fs::read_to_string("/proc/stat").ok().and_then(|txt| {
+            let line = txt.lines().next()?;
+            let mut parts = line.split_whitespace();
+            if parts.next()? != "cpu" {
+                return None;
+            }
+            let vals: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
+            if vals.len() < 4 {
+                return None;
+            }
+            let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+            let total: u64 = vals.iter().sum();
+            Some((total, idle))
+        });
+        let mem_ratio = fs::read_to_string("/proc/meminfo").ok().and_then(|txt| {
+            let mut total: Option<u64> = None;
+            let mut avail: Option<u64> = None;
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    total = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    avail = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+                }
+            }
+            let (t, a) = (total?, avail?);
+            if t == 0 || a > t {
+                return None;
+            }
+            Some((((t - a) as f64 / t as f64) * 10000.0).round() / 10000.0)
+        });
+        let mut cpu_ratio = None;
+        if let Some(now) = cpu_now {
+            if let Some(prev) = self.prev_cpu {
+                let dt = now.0.saturating_sub(prev.0);
+                let di = now.1.saturating_sub(prev.1);
+                if dt > 0 {
+                    let busy = dt.saturating_sub(di) as f64 / dt as f64;
+                    cpu_ratio = Some((busy.min(1.0) * 10000.0).round() / 10000.0);
+                }
+            }
+            self.prev_cpu = Some(now);
+        }
+        if cpu_ratio.is_none() && mem_ratio.is_none() {
+            return None;
+        }
+        Some(json!({"ts": ts, "cpu_ratio": cpu_ratio, "memory_ratio": mem_ratio}))
+    }
+}
+
+fn unix_secs_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn unix_secs_i64() -> i64 {
+    unix_secs_f64().floor() as i64
+}
+
+pub struct RunOutcome {
+    pub descriptor: Value,
+    pub metrics_doc: Option<Value>,
+    pub exit_code: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_step(
+    execution: &Value,
+    step: &Value,
+    run_id: &str,
+    iter: u64,
+    vu_id: usize,
+    trace_id: &str,
+    extracted: &mut HashMap<String, String>,
+    agg: &Arc<Mutex<AggState>>,
+    is_write_lvl: bool,
+    marker_header: Option<&str>,
+    corr_header: Option<&str>,
+    pool: Option<&HttpConnPool>,
+    trace_w3c: bool,
+) -> bool {
+    let step_name = step["name"].as_str().unwrap_or("step");
+    let method_str = step["method"].as_str().unwrap_or("GET");
+    let base_url = execution["base_url"].as_str().unwrap_or("");
+    let raw_path = step["path"].as_str().unwrap_or("/");
+    let path = if is_write_lvl {
+        fill_template_str(raw_path, run_id, iter, vu_id, trace_id, extracted)
+    } else {
+        raw_path.to_string()
+    };
+    let url = build_url_with_query(
+        base_url,
+        &path,
+        step.get("query").and_then(|v| v.as_object()),
+    );
+    let mut headers = resolve_runtime_headers(execution, Some(step));
+    if let Some(mh) = marker_header {
+        headers.push((mh.to_string(), run_id.to_string()));
+    }
+    if let Some(ch) = corr_header {
+        headers.push((ch.to_string(), trace_id.to_string()));
+    }
+    let w3c_trace_id = if trace_w3c
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("traceparent"))
+    {
+        let (tid, tp) = new_w3c_traceparent();
+        headers.push(("traceparent".into(), tp));
+        Some(tid)
+    } else {
+        None
+    };
+    let body_bytes = if is_write_lvl {
+        step.get("body").filter(|v| !v.is_null()).map(|b| {
+            headers.push(("Content-Type".into(), "application/json".into()));
+            let filled = fill_template(b, run_id, iter, vu_id, trace_id, extracted);
+            serde_json::to_vec(&filled).unwrap_or_default()
+        })
+    } else {
+        None
+    };
+
+    let t_submit = Instant::now();
+    let resp = send_timed_http_with_pool(
+        method_str,
+        &url,
+        &headers,
+        body_bytes,
+        Duration::from_secs(30),
+        pool,
+    )
+    .await;
+    let assertions = step["assertions"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let ok = check_assertions(&resp, assertions);
+    let ts = unix_secs_i64();
+    {
+        let mut st = agg.lock().unwrap();
+        st.record_http_request(
+            ts,
+            step_name,
+            method_str,
+            &resp,
+            Some(ok),
+            w3c_trace_id.as_deref(),
+        );
+    }
+
+    if !is_write_lvl {
+        return ok;
+    }
+
+    if let Some(ext_map) = step.get("extract").and_then(|v| v.as_object()) {
+        if let Ok(doc) = serde_json::from_slice::<Value>(&resp.body) {
+            for (var, jp) in ext_map {
+                if let Some(val) = jp.as_str().and_then(|p| extract_json_path(&doc, p)) {
+                    let s = match val {
+                        Value::String(st) => st.clone(),
+                        other => other.to_string(),
+                    };
+                    extracted.insert(var.clone(), s);
+                }
+            }
+        }
+    }
+
+    let eff = step["effect"].as_str().unwrap_or("read");
+    if eff == "write" {
+        let mut st = agg.lock().unwrap();
+        st.record_l2_submit(ok, resp.duration_ms);
+        st.record_l2_terminal(ok, resp.duration_ms);
+        return ok;
+    }
+    if eff == "async" {
+        if let Some(poll) = step.get("poll").and_then(|v| v.as_object()) {
+            {
+                let mut st = agg.lock().unwrap();
+                st.record_l2_submit(ok, resp.duration_ms);
+            }
+            let mut term_ok = false;
+            if ok {
+                let interval_ms = poll["interval_ms"].as_u64().unwrap_or(200);
+                let timeout_ms = poll["timeout_ms"].as_u64().unwrap_or(10_000);
+                let status_path = poll["status_path"].as_str().unwrap_or("$.status");
+                let done_vals = poll["done_values"].as_array().cloned().unwrap_or_default();
+                let fail_vals = poll["failed_values"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let p_path = fill_template_str(
+                    poll["path"].as_str().unwrap_or("/"),
+                    run_id,
+                    iter,
+                    vu_id,
+                    trace_id,
+                    extracted,
+                );
+                let p_url = build_url_with_query(
+                    base_url,
+                    &p_path,
+                    poll.get("query").and_then(|v| v.as_object()),
+                );
+                let mut p_headers = resolve_runtime_headers(execution, Some(step));
+                if let Some(mh) = marker_header {
+                    p_headers.push((mh.to_string(), run_id.to_string()));
+                }
+                if let Some(ch) = corr_header {
+                    p_headers.push((ch.to_string(), trace_id.to_string()));
+                }
+
+                let mut settled = false;
+                while t_submit.elapsed().as_millis() < timeout_ms as u128 {
+                    let presp = send_timed_http_with_pool(
+                        "GET",
+                        &p_url,
+                        &p_headers,
+                        None,
+                        Duration::from_secs(10),
+                        pool,
+                    )
+                    .await;
+                    if let Ok(pdoc) = serde_json::from_slice::<Value>(&presp.body) {
+                        if let Some(sv) = extract_json_path(&pdoc, status_path) {
+                            if done_vals.contains(sv) {
+                                term_ok = true;
+                                settled = true;
+                                break;
+                            }
+                            if fail_vals.contains(sv) {
+                                term_ok = false;
+                                settled = true;
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                }
+                if !settled {
+                    if let Some(cancel) = poll.get("cancel").and_then(|v| v.as_object()) {
+                        let c_path = fill_template_str(
+                            cancel["path"].as_str().unwrap_or("/"),
+                            run_id,
+                            iter,
+                            vu_id,
+                            trace_id,
+                            extracted,
+                        );
+                        let c_url = build_url_with_query(base_url, &c_path, None);
+                        let mut c_hdrs = p_headers.clone();
+                        let c_body = cancel.get("body").map(|b| {
+                            c_hdrs.push(("Content-Type".into(), "application/json".into()));
+                            serde_json::to_vec(&fill_template(
+                                b, run_id, iter, vu_id, trace_id, extracted,
+                            ))
+                            .unwrap_or_default()
+                        });
+                        let _ = send_timed_http(
+                            cancel["method"].as_str().unwrap_or("POST"),
+                            &c_url,
+                            &c_hdrs,
+                            c_body,
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                    }
+                }
+            }
+            let comp_ms = t_submit.elapsed().as_secs_f64() * 1000.0;
+            let mut st = agg.lock().unwrap();
+            st.record_l2_terminal(term_ok, comp_ms);
+            return term_ok;
+        }
+    }
+    ok
+}
+
+pub async fn run_execution(
+    execution: &Value,
+    run_id: &str,
+    policy: &RunPolicy,
+    dry_run: bool,
+) -> RunOutcome {
+    let level = execution
+        .get("level")
+        .and_then(|v| v.as_str())
+        .unwrap_or("L1");
+    let is_l2 = matches!(level, "L2" | "L3");
+    let is_l3 = level == "L3";
+
+    let mut descriptor = execution.clone();
+    descriptor["run"] = json!(run_id);
+    descriptor["engine"] = json!("loadcompass-native-rust");
+    descriptor["keep_alive"] = json!(policy.keep_alive);
+    descriptor["trace_w3c"] = json!(policy.trace_w3c);
+    descriptor["monitoring"] = json!({
+        "max_error_rate": policy.max_error_rate,
+        "max_stale_seconds": policy.max_stale_seconds,
+        "max_p95_latency_ms": policy.max_p95_latency_ms,
+        "max_terminal_failure_rate": policy.max_terminal_failure_rate,
+        "stop_file": policy.stop_file.is_some(),
+        "poll_interval": policy.poll_interval,
+    });
+    descriptor["window"] = Value::Null;
+    descriptor["metrics_file"] = Value::Null;
+    descriptor["summary"] = Value::Null;
+
+    if dry_run {
+        descriptor["status"] = json!("dry-run");
+        return RunOutcome {
+            descriptor,
+            metrics_doc: None,
+            exit_code: 0,
+        };
+    }
+
+    if let Some(sf) = &policy.stop_file {
+        if sf.exists() {
+            descriptor["status"] = json!("stopped");
+            descriptor["reason"] = json!("stop_file");
+            return RunOutcome {
+                descriptor,
+                metrics_doc: None,
+                exit_code: 5,
+            };
+        }
+    }
+
+    // L2 / L3 pre-flight probes (zero load if any probe fails!)
+    let mut l2_lifecycle = Value::Null;
+    let mut l3_chain = Value::Null;
+    if is_l2 {
+        let probe = run_misrouting_probe(execution).await;
+        let drain_s = execution["load"]["drain_timeout_seconds"]
+            .as_u64()
+            .unwrap_or(30);
+        l2_lifecycle = json!({
+            "misrouting_probe": probe,
+            "isolation_dependencies": execution["isolation"]["dependencies"],
+            "drain": {"drain_timeout_seconds": drain_s, "drained_cleanly": Value::Null},
+            "cleanup": {"attempted": false, "passed": false, "status": Value::Null, "error": Value::Null},
+            "residue_check": {"attempted": false, "passed": false, "status": Value::Null, "remaining": Value::Null, "error": Value::Null},
+        });
+        descriptor["l2_lifecycle"] = l2_lifecycle.clone();
+        if probe["passed"].as_bool() != Some(true) {
+            descriptor["status"] = json!("failed");
+            descriptor["reason"] = json!("misrouting_probe_failed");
+            descriptor["error"] = json!("misrouting_probe_failed");
+            return RunOutcome {
+                descriptor,
+                metrics_doc: None,
+                exit_code: 4,
+            };
+        }
+    }
+    if is_l3 {
+        let late = run_late_callback_probe(execution).await;
+        l3_chain = json!({
+            "services": execution["chain"]["services"],
+            "environment_diffs": execution["chain"].get("environment_diffs").cloned().unwrap_or_else(|| json!([])),
+            "late_callback_probe": late,
+            "trace_collection": {"attempted": false, "passed": false, "status": Value::Null, "trace_count": 0, "error": Value::Null},
+            "traces": [],
+        });
+        descriptor["l3_chain"] = l3_chain.clone();
+        if late["attempted"].as_bool() == Some(true) && late["passed"].as_bool() != Some(true) {
+            descriptor["status"] = json!("failed");
+            descriptor["reason"] = json!("late_callback_probe_failed");
+            descriptor["error"] = json!("late_callback_probe_failed");
+            return RunOutcome {
+                descriptor,
+                metrics_doc: None,
+                exit_code: 4,
+            };
+        }
+    }
+
+    // Native async constant-arrival-rate execution
+    let load = &execution["load"];
+    let rate = load["iterations_per_second"].as_u64().unwrap_or(1).max(1);
+    let dur_secs = load["duration_seconds"].as_u64().unwrap_or(1).max(1);
+    let total_iters = load["iterations"].as_u64().unwrap_or(rate * dur_secs);
+    let max_conc = load["max_concurrency"].as_u64().unwrap_or(1).max(1) as usize;
+    let drain_secs = if is_l2 {
+        load["drain_timeout_seconds"].as_u64().unwrap_or(30)
+    } else {
+        15
+    };
+    let selection = execution
+        .get("selection")
+        .and_then(|v| v.as_str())
+        .unwrap_or("sequence");
+    let steps = execution["steps"].as_array().cloned().unwrap_or_default();
+    let weights: Vec<u64> = steps
+        .iter()
+        .map(|s| s.get("weight").and_then(|v| v.as_u64()).unwrap_or(1))
+        .collect();
+    let schedule = if selection == "weighted" {
+        smooth_weighted_schedule(&weights, 200)
+    } else {
+        None
+    };
+    let mut cumulative = Vec::with_capacity(weights.len());
+    let mut w_sum = 0_u64;
+    for w in &weights {
+        w_sum += *w;
+        cumulative.push(w_sum);
+    }
+
+    let marker_header = if is_l2 {
+        Some(
+            execution["isolation"]["marker_header"]
+                .as_str()
+                .unwrap_or("X-LoadCompass-Run")
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let corr_header = if is_l3 {
+        Some(
+            execution["chain"]["correlation_header"]
+                .as_str()
+                .unwrap_or("X-LoadCompass-Trace")
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let started_wall = unix_secs_f64();
+    let started_mono = Instant::now();
+    let agg = Arc::new(Mutex::new(AggState::new(started_mono)));
+    let sem = Arc::new(Semaphore::new(max_conc));
+    let active_vus = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, mut stop_rx) = watch::channel::<Option<&'static str>>(None);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // Spawn independent guard + headroom sampler task
+    let guard_agg = Arc::clone(&agg);
+    let guard_policy = policy.clone();
+    let guard_stop_tx = stop_tx.clone();
+    let guard_stop_flag = Arc::clone(&stop_flag);
+    let guard_handle = tokio::spawn(async move {
+        let mut sampler = HeadroomSampler::new();
+        let mut last_hr_ts: Option<i64> = None;
+        let poll_dur = Duration::from_secs_f64(guard_policy.poll_interval.clamp(0.05, 5.0));
+        let mut ticker = tokio::time::interval(poll_dur);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if guard_stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let ts = unix_secs_i64();
+                    if last_hr_ts != Some(ts) {
+                        last_hr_ts = Some(ts);
+                        if let Some((src, sample)) = sampler.sample(ts) {
+                            let mut st = guard_agg.lock().unwrap();
+                            st.headroom_source = src;
+                            st.headroom_samples.insert(ts, sample);
+                        }
+                    }
+                    if let Some(ref sf) = guard_policy.stop_file {
+                        if sf.exists() {
+                            let _ = guard_stop_tx.send(Some("stop_file"));
+                            break;
+                        }
+                    }
+                    let breach = {
+                        let st = guard_agg.lock().unwrap();
+                        if let Some(reason) = st.check_guards(&guard_policy) {
+                            Some(reason)
+                        } else if let Some(max_stale) = guard_policy.max_stale_seconds {
+                            if st.last_http_event.elapsed().as_secs_f64() >= max_stale {
+                                Some("metrics_stale")
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(reason) = breach {
+                        let _ = guard_stop_tx.send(Some(reason));
+                        break;
+                    }
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    let _ = guard_stop_tx.send(Some("user_cancelled"));
+                    break;
+                }
+            }
+        }
+    });
+
+    // Arrival-rate scheduler loop
+    let mut join_set: JoinSet<()> = JoinSet::new();
+    let exec_arc = Arc::new(execution.clone());
+    let run_id_arc = Arc::new(run_id.to_string());
+    let steps_arc = Arc::new(steps);
+    let schedule_arc = Arc::new(schedule);
+    let cum_arc = Arc::new(cumulative);
+    let marker_arc = Arc::new(marker_header);
+    let corr_arc = Arc::new(corr_header);
+    let pool_opt = if policy.keep_alive {
+        Some(HttpConnPool::new(
+            max_conc.clamp(8, 512),
+            Duration::from_secs(60),
+        ))
+    } else {
+        None
+    };
+    let weighted = selection == "weighted";
+
+    let tick_ns = 1_000_000_000_u64 / rate;
+    let mut interval = tokio::time::interval(Duration::from_nanos(tick_ns.max(1)));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+
+    let mut stop_reason: Option<&'static str> = None;
+    for iter in 0..total_iters {
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                stop_reason = *stop_rx.borrow();
+                break;
+            }
+            _ = interval.tick() => {
+                if let Some(r) = *stop_rx.borrow() {
+                    stop_reason = Some(r);
+                    break;
+                }
+                if started_mono.elapsed().as_secs() > dur_secs && iter >= total_iters {
+                    break;
+                }
+                match Arc::clone(&sem).try_acquire_owned() {
+                    Ok(permit) => {
+                        let vu_now = active_vus.fetch_add(1, Ordering::SeqCst) + 1;
+                        let ts = unix_secs_i64();
+                        {
+                            let mut st = agg.lock().unwrap();
+                            st.record_vu(ts, vu_now);
+                        }
+                        let ex = Arc::clone(&exec_arc);
+                        let rid = Arc::clone(&run_id_arc);
+                        let stps = Arc::clone(&steps_arc);
+                        let sch = Arc::clone(&schedule_arc);
+                        let cum = Arc::clone(&cum_arc);
+                        let mh = Arc::clone(&marker_arc);
+                        let ch = Arc::clone(&corr_arc);
+                        let ag = Arc::clone(&agg);
+                        let av = Arc::clone(&active_vus);
+                        let task_pool = pool_opt.clone();
+                        let trace_w3c = policy.trace_w3c;
+                        join_set.spawn(async move {
+                            let trace_id = format!("{}-{iter}", rid.as_str());
+                            let mut extracted = HashMap::new();
+                            let iter_ok = if weighted {
+                                let idx = pick_weighted_step(iter, &sch, &cum, w_sum);
+                                execute_step(
+                                    &ex, &stps[idx], &rid, iter, vu_now, &trace_id,
+                                    &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
+                                    task_pool.as_ref(), trace_w3c,
+                                ).await
+                            } else {
+                                let mut all_ok = true;
+                                for step in stps.iter() {
+                                    let ok = execute_step(
+                                        &ex, step, &rid, iter, vu_now, &trace_id,
+                                        &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
+                                        task_pool.as_ref(), trace_w3c,
+                                    ).await;
+                                    if !ok {
+                                        all_ok = false;
+                                    }
+                                }
+                                all_ok
+                            };
+                            let end_ts = unix_secs_i64();
+                            {
+                                let mut st = ag.lock().unwrap();
+                                st.record_iteration(end_ts, iter_ok);
+                            }
+                            av.fetch_sub(1, Ordering::SeqCst);
+                            drop(permit);
+                        });
+                    }
+                    Err(_) => {
+                        let ts = unix_secs_i64();
+                        let mut st = agg.lock().unwrap();
+                        st.record_vu(ts, max_conc);
+                        st.record_dropped(ts);
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain in-flight tasks (or abort immediately on hard guard stop for L1)
+    let drained_cleanly = if stop_reason.is_some() && !is_l2 {
+        join_set.abort_all();
+        while join_set.join_next().await.is_some() {}
+        true
+    } else {
+        let drain_res = tokio::time::timeout(Duration::from_secs(drain_secs), async {
+            while join_set.join_next().await.is_some() {}
+        })
+        .await;
+        if drain_res.is_err() {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            false
+        } else {
+            true
+        }
+    };
+
+    stop_flag.store(true, Ordering::Relaxed);
+    guard_handle.abort();
+    let _ = guard_handle.await;
+
+    let ended_wall = unix_secs_f64();
+    let actual_dur = (started_mono.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+    let started_unix = started_wall.floor() as i64;
+    let ended_unix = (ended_wall.ceil() as i64).max(started_unix);
+    let started_iso =
+        DateTime::<Utc>::from_timestamp(started_wall as i64, ((started_wall.fract()) * 1e9) as u32)
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_default();
+    let ended_iso =
+        DateTime::<Utc>::from_timestamp(ended_wall as i64, ((ended_wall.fract()) * 1e9) as u32)
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_default();
+
+    let (summary, buckets, headroom) = {
+        let st = agg.lock().unwrap();
+        st.snapshot()
+    };
+
+    // L3 trace collection (after drain, before cleanup!)
+    if is_l3 {
+        let collected = collect_chain_traces(execution, run_id).await;
+        let mut tc = collected.clone();
+        if let Some(m) = tc.as_object_mut() {
+            m.remove("traces");
+        }
+        l3_chain["trace_collection"] = tc;
+        l3_chain["traces"] = collected["traces"].clone();
+        descriptor["l3_chain"] = l3_chain;
+    }
+
+    // L2/L3 post-run cleanup & residue verification (always runs!)
+    if is_l2 {
+        let sub_ok = summary["l2_metrics"]["submit_ok"].as_u64().unwrap_or(0);
+        let term_tot = summary["l2_metrics"]["terminal_ok"].as_u64().unwrap_or(0)
+            + summary["l2_metrics"]["terminal_failed"]
+                .as_u64()
+                .unwrap_or(0);
+        l2_lifecycle["drain"] = json!({
+            "drain_timeout_seconds": drain_secs,
+            "drained_cleanly": drained_cleanly && term_tot >= sub_ok,
+        });
+        l2_lifecycle["cleanup"] = run_cleanup(execution, run_id).await;
+        l2_lifecycle["residue_check"] = run_residue_check(execution, run_id).await;
+        descriptor["l2_lifecycle"] = l2_lifecycle;
+    }
+
+    let biz_ok_all = summary["business_failed_requests"].as_u64().unwrap_or(0) == 0
+        && summary["business_failed_iterations"].as_u64().unwrap_or(0) == 0;
+    let term_ok_all = summary
+        .get("l2_metrics")
+        .and_then(|m| m.get("terminal_failed"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        == 0;
+    let (status, reason, exit_code) = if let Some(r) = stop_reason {
+        ("stopped", r, 5_u8)
+    } else if !drained_cleanly {
+        ("timeout", "timeout", 4_u8)
+    } else if biz_ok_all && term_ok_all {
+        ("passed", "process_exit", 0_u8)
+    } else {
+        ("failed", "process_exit", 4_u8)
+    };
+
+    descriptor["status"] = json!(status);
+    descriptor["reason"] = json!(reason);
+    descriptor["exit_code"] = json!(if exit_code == 0 { 0 } else { 99 });
+    descriptor["window"] = json!({
+        "started_at": started_iso,
+        "ended_at": ended_iso,
+        "started_unix": started_unix,
+        "ended_unix": ended_unix,
+        "actual_duration_seconds": actual_dur,
+    });
+    descriptor["metrics_file"] = json!("metrics.json");
+    let mut full_summary = summary;
+    full_summary["planned_iterations"] = load["iterations"].clone();
+    full_summary["planned_requests"] = load["request_count"].clone();
+    descriptor["summary"] = full_summary;
+
+    let metrics_doc = json!({
+        "schema": 1,
+        "run": run_id,
+        "bucket_seconds": 1,
+        "started_unix": started_unix,
+        "ended_unix": ended_unix,
+        "units": {
+            "latency_ms": "ms",
+            "cpu_ratio": "ratio_0_1",
+            "memory_ratio": "ratio_0_1",
+        },
+        "buckets": buckets,
+        "generator_headroom": headroom,
+    });
+
+    RunOutcome {
+        descriptor,
+        metrics_doc: Some(metrics_doc),
+        exit_code,
+    }
+}

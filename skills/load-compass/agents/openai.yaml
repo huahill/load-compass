@@ -1,0 +1,4 @@
+interface:
+  display_name: "LoadCompass · 负载罗盘"
+  short_description: "通过离线导入或授权只读采集，分析服务 CPU、内存、请求速率与后台任务积压"
+  default_prompt: "使用 $load-compass 分析本地导出的性能数据，区分快照和历史峰值，指出观测缺口。"

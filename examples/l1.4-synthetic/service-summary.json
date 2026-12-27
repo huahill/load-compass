@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "level": "L0",
+  "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "target": {
+    "service": "catalog",
+    "environment": "lab",
+    "revision": "v1"
+  },
+  "source": "synthetic",
+  "range": {
+    "start": 1735689598,
+    "end": 1735689614,
+    "step_seconds": 2
+  },
+  "units": {
+    "cpu": "cores",
+    "memory": "MiB",
+    "qps": "requests/s",
+    "backlog": "jobs"
+  },
+  "limits_per_replica": {
+    "cpu": 1.0,
+    "memory": 512.0
+  },
+  "replicas": [
+    {"id": "P01"},
+    {"id": "P02"}
+  ],
+  "service": {
+    "cpu": {
+      "values": [0.18, 0.52, 0.58, 0.61, 0.60, 0.59, 0.55, 0.22, 0.19]
+    },
+    "memory": {
+      "values": [320.0, 342.0, 348.0, 350.0, 351.0, 349.0, 346.0, 330.0, 322.0]
+    },
+    "qps": {
+      "values": [0.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 0.0, 0.0]
+    },
+    "backlog": {
+      "values": [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+  },
+  "gaps": []
+}

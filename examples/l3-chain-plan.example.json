@@ -1,0 +1,123 @@
+{
+  "schema": 1,
+  "level": "L3",
+  "target": {
+    "service": "order-gateway",
+    "environment": "isolated-chain-lab",
+    "revision": "v1"
+  },
+  "load": {
+    "iterations_per_second": 5,
+    "duration_seconds": 30,
+    "max_total_requests": 500,
+    "max_concurrency": 10,
+    "drain_timeout_seconds": 15,
+    "retries": 0,
+    "redirects": 0
+  },
+  "isolation": {
+    "marker_header": "X-LoadCompass-Run",
+    "dependencies": {
+      "credentials": "isolated",
+      "database": "isolated",
+      "cache": "isolated",
+      "queue": "isolated",
+      "scheduler": "blocked",
+      "external_calls": "mock"
+    },
+    "misrouting_probe": {
+      "method": "POST",
+      "path": "/orders",
+      "body": { "kind": "probe" },
+      "expect_status": [400, 403]
+    },
+    "cleanup": {
+      "method": "DELETE",
+      "path": "/orders/runs/{{run_id}}",
+      "expect_status": [200, 204]
+    },
+    "residue_check": {
+      "method": "GET",
+      "path": "/orders/runs/{{run_id}}/count",
+      "expect_status": 200,
+      "expect_zero_path": "$.remaining"
+    }
+  },
+  "chain": {
+    "correlation_header": "X-LoadCompass-Trace",
+    "services": [
+      {
+        "name": "order-gateway",
+        "role": "entry",
+        "mode": "real_isolated",
+        "revision": "v1"
+      },
+      {
+        "name": "fulfillment-worker",
+        "role": "consumer",
+        "mode": "real_isolated",
+        "revision": "v2"
+      },
+      {
+        "name": "payment-notifier",
+        "role": "callback",
+        "mode": "mock",
+        "revision": "mock-v1"
+      }
+    ],
+    "trace_query": {
+      "method": "GET",
+      "path": "/traces/runs/{{run_id}}",
+      "expect_status": 200,
+      "items_path": "$.traces"
+    },
+    "late_callback_probe": {
+      "method": "POST",
+      "path": "/callbacks/unknown-trace",
+      "body": { "status": "completed" },
+      "expect_status": [400, 403, 404, 409]
+    },
+    "environment_diffs": [
+      "fulfillment-worker isolated replica count is 1 (production uses 4)",
+      "payment-notifier is still mocked; its capacity cannot be extrapolated"
+    ]
+  },
+  "scenarios": [
+    {
+      "name": "order-to-fulfillment-chain",
+      "steps": [
+        {
+          "name": "submit-order",
+          "method": "POST",
+          "path": "/orders",
+          "effect": "async",
+          "body": {
+            "run": "{{run_id}}",
+            "trace": "{{trace_id}}",
+            "seq": "{{iter}}"
+          },
+          "extract": {
+            "order_id": "$.id"
+          },
+          "assertions": [
+            { "kind": "status", "equals": 202 },
+            { "kind": "json_type", "path": "$.id", "equals": "string" }
+          ],
+          "poll": {
+            "method": "GET",
+            "path": "/orders/{{extracted.order_id}}",
+            "interval_ms": 50,
+            "timeout_ms": 3000,
+            "status_path": "$.status",
+            "done_values": ["completed"],
+            "failed_values": ["failed", "cancelled"],
+            "cancel": {
+              "method": "POST",
+              "path": "/orders/{{extracted.order_id}}/cancel"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

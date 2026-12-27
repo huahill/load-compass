@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "data_scale": {
+    "dataset": "catalog-10k",
+    "records": 10000,
+    "approx_mib": 12.5
+  },
+  "notes": "synthetic catalog baseline v1"
+}

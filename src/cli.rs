@@ -1,0 +1,792 @@
+//! Command-line interface for LoadCompass (`lc` / `loadcompass`).
+
+use crate::cluster::{self, CollectArgs};
+use crate::diagnosis::{diagnose_run_with_traces_and_lang, diagnosis_markdown_lang};
+use crate::engine::{load_execution_plan, required_env_headers, run_execution, RunPolicy};
+use crate::i18n::{resolve_lang, Lang};
+use crate::observations::{
+    analyze_l0, demo_data, history_from_dir, read_json, snapshot_from_dir, validate_config,
+};
+use crate::planning::{load_spec, review_markdown_lang, review_plan};
+use crate::regression::{
+    compare_diagnoses_with_lang, comparison_markdown_lang, load_diagnosis, load_metrics_optional,
+};
+use crate::report::{render_comparison_lang, render_diagnosis_lang, render_l0_lang, BRAND};
+use crate::tracing::{collect_traces, traces_markdown_lang, TraceBackend, TraceCollectArgs};
+use clap::{Parser, Subcommand};
+use serde_json::Value;
+use std::env;
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "lc",
+    version,
+    about = "LoadCompass · Kubernetes baseline observation, native async load engine, and offline L0-L3 diagnosis"
+)]
+struct Cli {
+    /// Report and output language (en or zh; overrides LC_LANG and OS/shell locale auto-detection)
+    #[arg(long, global = true, value_enum)]
+    lang: Option<Lang>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Generate a synthetic L0 baseline demo report
+    Demo {
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Analyze local sanitized Prometheus or PodMetricsList exports (L0)
+    Observe {
+        /// Sanitized L0 configuration JSON
+        #[arg(long)]
+        config: PathBuf,
+        /// Local export directory
+        #[arg(long)]
+        data: PathBuf,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Live read-only Kubernetes and Prometheus collection (L0)
+    Collect {
+        /// Trusted kubeconfig file path
+        #[arg(long)]
+        kubeconfig: PathBuf,
+        /// Optional kubeconfig context name
+        #[arg(long)]
+        context: Option<String>,
+        /// Environment alias (sanitized short identifier)
+        #[arg(long)]
+        environment: String,
+        /// Target Kubernetes namespace
+        #[arg(long)]
+        namespace: String,
+        /// Target Deployment name (optional if unique in namespace)
+        #[arg(long)]
+        deployment: Option<String>,
+        /// Target container name (optional if single-container Pod)
+        #[arg(long)]
+        container: Option<String>,
+        /// Historical range in days (1-30)
+        #[arg(long)]
+        days: Option<i64>,
+        /// Short-window historical range in minutes (5-120)
+        #[arg(long)]
+        minutes: Option<i64>,
+        /// Step interval in seconds for short-window history (10-300; requires --minutes)
+        #[arg(long = "step-seconds")]
+        step_seconds: Option<i64>,
+        /// Collect backend diagnostic series (CFS throttling, packet drops, host CPU, JVM/HikariCP, HTTP endpoint shares)
+        #[arg(long)]
+        diagnostics: bool,
+        /// Namespace hosting Prometheus Service
+        #[arg(long = "prom-namespace")]
+        prom_namespace: Option<String>,
+        /// Explicit Prometheus Service name
+        #[arg(long = "prom-service")]
+        prom_service: Option<String>,
+        /// Cluster label filter for multi-cluster Prometheus
+        #[arg(long)]
+        cluster: Option<String>,
+        /// Service label filter for optional business metrics
+        #[arg(long)]
+        service: Option<String>,
+        /// Request rate counter metric name
+        #[arg(long = "qps-counter")]
+        qps_counter: Option<String>,
+        /// Backlog gauge metric name
+        #[arg(long = "backlog-gauge")]
+        backlog_gauge: Option<String>,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Offline safety review for an L1/L2/L3 load specification (zero network requests)
+    Plan {
+        /// Local load specification JSON
+        #[arg(long)]
+        spec: PathBuf,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Execute a ready plan with the built-in native async engine (loopback or authorized non-prod)
+    Run {
+        /// Reviewed L1/L2/L3 plan.json
+        #[arg(long)]
+        plan: PathBuf,
+        /// Scenario name to execute
+        #[arg(long)]
+        scenario: String,
+        /// Target origin URL (loopback only by default)
+        #[arg(long = "base-url")]
+        base_url: String,
+        /// Explicitly authorized non-production host (must exactly match --base-url host; requires stop guards)
+        #[arg(long = "allow-remote-host")]
+        allow_remote_host: Option<String>,
+        /// Validate execution config without sending traffic
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Stop early when cumulative HTTP failure ratio exceeds this threshold (0..1)
+        #[arg(long = "max-error-rate", value_parser = parse_guard_rate)]
+        max_error_rate: Option<f64>,
+        /// Stop early when no HTTP metrics arrive for this many seconds
+        #[arg(long = "max-stale-seconds", value_parser = parse_guard_seconds)]
+        max_stale_seconds: Option<f64>,
+        /// Stop early when recent P95 latency (min 20 samples) exceeds this millisecond threshold
+        #[arg(long = "max-p95-latency-ms", value_parser = parse_guard_seconds)]
+        max_p95_latency_ms: Option<f64>,
+        /// Stop early when L2/L3 async terminal failure ratio exceeds this threshold (0..1)
+        #[arg(long = "max-terminal-failure-rate", value_parser = parse_guard_rate)]
+        max_terminal_failure_rate: Option<f64>,
+        /// Stop early when this local file exists
+        #[arg(long = "stop-file")]
+        stop_file: Option<PathBuf>,
+        /// Guard polling interval in seconds (default: 1.0)
+        #[arg(long = "poll-interval", default_value_t = 1.0, value_parser = parse_guard_seconds)]
+        poll_interval: f64,
+        /// Disable HTTP/1.1 Keep-Alive connection pooling (open a fresh TCP/TLS connection per request)
+        #[arg(long = "no-keepalive")]
+        no_keepalive: bool,
+        /// Disable automatic W3C traceparent header injection and slow trace_id capture
+        #[arg(long = "no-trace-w3c")]
+        no_trace_w3c: bool,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Read-only distributed trace collection from Tempo, Jaeger, or Zipkin for slow requests
+    Traces {
+        /// Execution artifact execution.json containing W3C slow_traces
+        #[arg(long)]
+        execution: PathBuf,
+        /// Trusted kubeconfig file path (queries tracing Service via K8s API Service Proxy)
+        #[arg(long)]
+        kubeconfig: Option<PathBuf>,
+        /// Optional kubeconfig context name
+        #[arg(long)]
+        context: Option<String>,
+        /// Kubernetes namespace hosting the tracing Service (e.g. monitoring)
+        #[arg(long = "trace-namespace")]
+        trace_namespace: Option<String>,
+        /// Kubernetes Service name of the tracing backend (e.g. tempo, jaeger-query)
+        #[arg(long = "trace-service")]
+        trace_service: Option<String>,
+        /// Explicit Service port override (auto-detects 3200, 16686, 9411, or 80 if omitted)
+        #[arg(long = "trace-port")]
+        trace_port: Option<u16>,
+        /// Direct HTTP/HTTPS tracing backend URL (alternative to --kubeconfig proxy)
+        #[arg(long = "backend-url")]
+        backend_url: Option<String>,
+        /// Tracing backend protocol (auto, tempo, jaeger, zipkin)
+        #[arg(long, value_enum, default_value_t = TraceBackend::Auto)]
+        backend: TraceBackend,
+        /// Maximum number of slowest traces to query (1-30, default 10)
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Pure-offline time-window alignment, 6-layer elimination audit, and capacity lower bound (L1-L3)
+    Diagnose {
+        /// Execution artifact execution.json
+        #[arg(long)]
+        execution: PathBuf,
+        /// Optional L0 service summary.json
+        #[arg(long)]
+        service: Option<PathBuf>,
+        /// Optional sanitized dependency time-series JSON
+        #[arg(long)]
+        dependencies: Option<PathBuf>,
+        /// Optional acceptance criteria JSON
+        #[arg(long)]
+        criteria: Option<PathBuf>,
+        /// Optional collected traces.json from `lc traces` (for SQL / downstream RPC span attribution)
+        #[arg(long)]
+        traces: Option<PathBuf>,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Render a self-contained zero-JS offline HTML report from diagnosis.json
+    Report {
+        /// Offline diagnosis.json
+        #[arg(long)]
+        diagnosis: PathBuf,
+        /// Optional metrics.json from the same run (for per-second sparklines)
+        #[arg(long)]
+        metrics: Option<PathBuf>,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify 6-dimension comparability and compare baseline vs. candidate diagnoses (L1-L3)
+    Compare {
+        /// Baseline diagnosis.json
+        #[arg(long)]
+        baseline: PathBuf,
+        /// Candidate diagnosis.json
+        #[arg(long)]
+        candidate: PathBuf,
+        /// Optional sanitized baseline run metadata (including data_scale)
+        #[arg(long = "baseline-meta")]
+        baseline_meta: Option<PathBuf>,
+        /// Optional sanitized candidate run metadata (including data_scale)
+        #[arg(long = "candidate-meta")]
+        candidate_meta: Option<PathBuf>,
+        /// Optional regression thresholds criteria JSON
+        #[arg(long)]
+        criteria: Option<PathBuf>,
+        /// Downgrade missing data_scale on both sides from blocking to caveat
+        #[arg(long = "allow-unverified-scale")]
+        allow_unverified_scale: bool,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+fn parse_guard_rate(s: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .parse()
+        .map_err(|_| "rate threshold must be a number between 0 and 1".to_string())?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err("rate threshold must be between 0 and 1".into());
+    }
+    Ok(v)
+}
+
+fn parse_guard_seconds(s: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .parse()
+        .map_err(|_| "duration/latency value must be a positive number".to_string())?;
+    if !v.is_finite() || v <= 0.0 {
+        return Err("duration/latency value must be positive".into());
+    }
+    Ok(v)
+}
+
+fn ensure_new_out_dir(out: &Path) -> Result<(), &'static str> {
+    if fs::symlink_metadata(out).is_ok() {
+        return Err("output directory already exists; specify a new path");
+    }
+    Ok(())
+}
+
+fn create_out_dir(out: &Path) -> Result<(), &'static str> {
+    ensure_new_out_dir(out)?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)
+                .map_err(|_| "local file I/O failed; check path and permissions")?;
+        }
+    }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(out).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "output directory already exists; specify a new path"
+        } else {
+            "local file I/O failed; check path and permissions"
+        }
+    })
+}
+
+fn write_json_file(path: &Path, val: &Value) -> Result<(), &'static str> {
+    let mut text = serde_json::to_string_pretty(val).map_err(|_| "JSON serialization failed")?;
+    text.push('\n');
+    fs::write(path, text).map_err(|_| "local file I/O failed; check path and permissions")
+}
+
+fn write_text_file(path: &Path, text: &str) -> Result<(), &'static str> {
+    fs::write(path, text).map_err(|_| "local file I/O failed; check path and permissions")
+}
+
+fn cli_err(msg: &str) -> u8 {
+    eprintln!("error: {msg}");
+    2
+}
+
+pub fn run() -> u8 {
+    run_from_args(env::args_os())
+}
+
+pub fn run_from_args<I, T>(iter: I) -> u8
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(iter) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = e.exit_code() as u8;
+            let _ = e.print();
+            return code;
+        }
+    };
+    let lang = resolve_lang(cli.lang);
+
+    match cli.command {
+        Commands::Demo { out } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let (mut cfg, data) = demo_data();
+            if let Err(e) = validate_config(&mut cfg) {
+                return cli_err(&e.to_string());
+            }
+            let summary = analyze_l0(&cfg, &data);
+            let html = render_l0_lang(&summary, lang);
+            if let Err(m) = create_out_dir(&out)
+                .and_then(|_| write_json_file(&out.join("summary.json"), &summary))
+                .and_then(|_| write_text_file(&out.join("report.html"), &html))
+            {
+                return cli_err(m);
+            }
+            println!(
+                "{BRAND} L0 · {} · {}",
+                summary["source"].as_str().unwrap_or(""),
+                out.join("report.html").display()
+            );
+            0
+        }
+
+        Commands::Observe { config, data, out } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let mut cfg = match read_json(&config) {
+                Ok(v) => v,
+                Err(e) => return cli_err(&e.to_string()),
+            };
+            if let Err(e) = validate_config(&mut cfg) {
+                return cli_err(&e.to_string());
+            }
+            let raw = if cfg.get("range").is_some_and(|v| !v.is_null()) {
+                history_from_dir(&cfg, &data)
+            } else {
+                snapshot_from_dir(&cfg, &data)
+            };
+            let raw = match raw {
+                Ok(d) => d,
+                Err(e) => return cli_err(&e.to_string()),
+            };
+            let summary = analyze_l0(&cfg, &raw);
+            let html = render_l0_lang(&summary, lang);
+            if let Err(m) = create_out_dir(&out)
+                .and_then(|_| write_json_file(&out.join("summary.json"), &summary))
+                .and_then(|_| write_text_file(&out.join("report.html"), &html))
+            {
+                return cli_err(m);
+            }
+            println!(
+                "{BRAND} L0 · {} · {}",
+                summary["source"].as_str().unwrap_or(""),
+                out.join("report.html").display()
+            );
+            0
+        }
+
+        Commands::Collect {
+            kubeconfig,
+            context,
+            environment,
+            namespace,
+            deployment,
+            container,
+            days,
+            minutes,
+            step_seconds,
+            diagnostics,
+            prom_namespace,
+            prom_service,
+            cluster,
+            service,
+            qps_counter,
+            backlog_gauge,
+            out,
+        } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let cargs = CollectArgs {
+                kubeconfig,
+                context,
+                environment,
+                namespace,
+                deployment,
+                container,
+                days,
+                minutes,
+                step_seconds,
+                diagnostics,
+                prom_namespace,
+                prom_service,
+                cluster,
+                service,
+                qps_counter,
+                backlog_gauge,
+            };
+            let (cfg, raw) = match cluster::collect(&cargs) {
+                Ok(pair) => pair,
+                Err(e) => return cli_err(&e.to_string()),
+            };
+            let summary = analyze_l0(&cfg, &raw);
+            let html = render_l0_lang(&summary, lang);
+            if let Err(m) = create_out_dir(&out)
+                .and_then(|_| write_json_file(&out.join("summary.json"), &summary))
+                .and_then(|_| write_text_file(&out.join("report.html"), &html))
+            {
+                return cli_err(m);
+            }
+            println!(
+                "{BRAND} L0 · {} · {}",
+                summary["source"].as_str().unwrap_or(""),
+                out.join("report.html").display()
+            );
+            0
+        }
+
+        Commands::Plan { spec, out } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let spec_doc = match load_spec(&spec) {
+                Ok(v) => v,
+                Err(_) => {
+                    return cli_err(
+                        "invalid plan specification; check local JSON and schema constraints",
+                    )
+                }
+            };
+            let result = match review_plan(&spec_doc) {
+                Ok(v) => v,
+                Err(_) => {
+                    return cli_err(
+                        "invalid plan specification; check local JSON and schema constraints",
+                    )
+                }
+            };
+            let md = format!("{}\n", review_markdown_lang(&result, lang));
+            if let Err(m) = create_out_dir(&out)
+                .and_then(|_| write_json_file(&out.join("plan.json"), &result))
+                .and_then(|_| write_text_file(&out.join("review.md"), &md))
+            {
+                return cli_err(m);
+            }
+            let stage = result["level"].as_str().unwrap_or("L1");
+            let status = result["status"].as_str().unwrap_or("");
+            println!(
+                "{BRAND} {stage} · {status} · {}",
+                out.join("review.md").display()
+            );
+            if status == "blocked" {
+                3
+            } else {
+                0
+            }
+        }
+
+        Commands::Run {
+            plan,
+            scenario,
+            base_url,
+            allow_remote_host,
+            dry_run,
+            max_error_rate,
+            max_stale_seconds,
+            max_p95_latency_ms,
+            max_terminal_failure_rate,
+            stop_file,
+            poll_interval,
+            no_keepalive,
+            no_trace_w3c,
+            out,
+        } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let execution = match load_execution_plan(
+                &plan,
+                &scenario,
+                &base_url,
+                allow_remote_host.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    return cli_err(
+                        "invalid execution plan; only reviewed ready plans and loopback (or explicitly authorized non-prod) origins are allowed",
+                    );
+                }
+            };
+            if execution["target_scope"].as_str() == Some("remote_authorized")
+                && !dry_run
+                && (max_error_rate.is_none() || max_stale_seconds.is_none())
+            {
+                return cli_err(
+                    "remote authorized runs require both --max-error-rate and --max-stale-seconds",
+                );
+            }
+            if !dry_run {
+                let missing: Vec<String> = required_env_headers(&execution)
+                    .into_iter()
+                    .filter(|name| env::var(name).map(|v| v.is_empty()).unwrap_or(true))
+                    .collect();
+                if !missing.is_empty() {
+                    return cli_err(&format!(
+                        "missing runtime auth header environment variable(s) (values are never written to disk): {}",
+                        missing.join(", ")
+                    ));
+                }
+            }
+            if let Err(m) = create_out_dir(&out) {
+                return cli_err(m);
+            }
+
+            let run_id = Uuid::new_v4().simple().to_string();
+            let policy = RunPolicy {
+                max_error_rate,
+                max_stale_seconds,
+                max_p95_latency_ms,
+                max_terminal_failure_rate,
+                stop_file,
+                poll_interval,
+                min_latency_samples: 20,
+                keep_alive: !no_keepalive,
+                trace_w3c: !no_trace_w3c,
+            };
+
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(_) => return cli_err("failed to initialize async runtime"),
+            };
+            let outcome = rt.block_on(run_execution(&execution, &run_id, &policy, dry_run));
+
+            if let Some(metrics_doc) = &outcome.metrics_doc {
+                if let Err(m) = write_json_file(&out.join("metrics.json"), metrics_doc) {
+                    return cli_err(m);
+                }
+            }
+            if let Err(m) = write_json_file(&out.join("execution.json"), &outcome.descriptor) {
+                return cli_err(m);
+            }
+            let status = outcome.descriptor["status"].as_str().unwrap_or("");
+            let stage = outcome.descriptor["level"].as_str().unwrap_or("L1");
+            println!(
+                "{BRAND} {stage} · {status} · {}",
+                out.join("execution.json").display()
+            );
+            outcome.exit_code
+        }
+
+        Commands::Traces {
+            execution,
+            kubeconfig,
+            context,
+            trace_namespace,
+            trace_service,
+            trace_port,
+            backend_url,
+            backend,
+            limit,
+            out,
+        } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let targs = TraceCollectArgs {
+                execution,
+                kubeconfig,
+                context,
+                trace_namespace,
+                trace_service,
+                trace_port,
+                backend_url,
+                backend,
+                limit,
+            };
+            let doc = match collect_traces(&targs) {
+                Ok(v) => v,
+                Err(e) => return cli_err(&e.to_string()),
+            };
+            let md = format!("{}\n", traces_markdown_lang(&doc, lang));
+            if let Err(m) = create_out_dir(&out)
+                .and_then(|_| write_json_file(&out.join("traces.json"), &doc))
+                .and_then(|_| write_text_file(&out.join("traces.md"), &md))
+            {
+                return cli_err(m);
+            }
+            let bname = doc["backend"].as_str().unwrap_or("auto");
+            let found = doc["found_traces"].as_u64().unwrap_or(0);
+            let queried = doc["queried_traces"].as_u64().unwrap_or(0);
+            println!(
+                "{BRAND} TRACES · {bname} ({found}/{queried}) · {}",
+                out.join("traces.md").display()
+            );
+            0
+        }
+
+        Commands::Diagnose {
+            execution,
+            service,
+            dependencies,
+            criteria,
+            traces,
+            out,
+        } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let result = match diagnose_run_with_traces_and_lang(
+                &execution,
+                service.as_deref(),
+                dependencies.as_deref(),
+                criteria.as_deref(),
+                traces.as_deref(),
+                lang,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    return cli_err(
+                        "invalid diagnosis inputs or mismatched targets; check sanitized local JSON files",
+                    );
+                }
+            };
+            let md = format!("{}\n", diagnosis_markdown_lang(&result, lang));
+            if let Err(m) = create_out_dir(&out)
+                .and_then(|_| write_json_file(&out.join("diagnosis.json"), &result))
+                .and_then(|_| write_text_file(&out.join("diagnosis.md"), &md))
+            {
+                return cli_err(m);
+            }
+            let verdict = result["verdict"].as_str().unwrap_or("");
+            let stage = result["level"].as_str().unwrap_or("L1");
+            println!(
+                "{BRAND} {stage} · {verdict} · {}",
+                out.join("diagnosis.md").display()
+            );
+            if verdict == "verified_lower_bound" {
+                0
+            } else {
+                3
+            }
+        }
+
+        Commands::Report {
+            diagnosis,
+            metrics,
+            out,
+        } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let diag = match load_diagnosis(&diagnosis) {
+                Ok(v) => v,
+                Err(_) => return cli_err("invalid report inputs or mismatched run ID"),
+            };
+            let metrics_doc = match metrics {
+                Some(p) => match load_metrics_optional(&p) {
+                    Ok(v) => Some(v),
+                    Err(_) => return cli_err("invalid report inputs or mismatched run ID"),
+                },
+                None => None,
+            };
+            if let Some(m) = &metrics_doc {
+                if !diag["run"].is_null() && !m["run"].is_null() && m["run"] != diag["run"] {
+                    return cli_err("invalid report inputs or mismatched run ID");
+                }
+            }
+            let html = render_diagnosis_lang(&diag, metrics_doc.as_ref(), lang);
+            if let Err(m) = create_out_dir(&out)
+                .and_then(|_| write_json_file(&out.join("diagnosis.json"), &diag))
+                .and_then(|_| write_text_file(&out.join("report.html"), &html))
+            {
+                return cli_err(m);
+            }
+            let verdict = diag["verdict"].as_str().unwrap_or("");
+            let stage = diag
+                .pointer("/facts/planned/level")
+                .and_then(|v| v.as_str())
+                .or_else(|| diag["level"].as_str())
+                .map(|s| {
+                    if matches!(s, "L1" | "L2" | "L3") {
+                        s
+                    } else {
+                        "L1"
+                    }
+                })
+                .unwrap_or("L1");
+            println!(
+                "{BRAND} {stage} · {verdict} · {}",
+                out.join("report.html").display()
+            );
+            0
+        }
+
+        Commands::Compare {
+            baseline,
+            candidate,
+            baseline_meta,
+            candidate_meta,
+            criteria,
+            allow_unverified_scale,
+            out,
+        } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let comparison = match compare_diagnoses_with_lang(
+                &baseline,
+                &candidate,
+                baseline_meta.as_deref(),
+                candidate_meta.as_deref(),
+                criteria.as_deref(),
+                allow_unverified_scale,
+                lang,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    return cli_err("invalid comparison inputs; check sanitized local JSON files")
+                }
+            };
+            let md = format!("{}\n", comparison_markdown_lang(&comparison, lang));
+            let html = render_comparison_lang(&comparison, lang);
+            if let Err(m) = create_out_dir(&out)
+                .and_then(|_| write_json_file(&out.join("comparison.json"), &comparison))
+                .and_then(|_| write_text_file(&out.join("comparison.md"), &md))
+                .and_then(|_| write_text_file(&out.join("report.html"), &html))
+            {
+                return cli_err(m);
+            }
+            let verdict = comparison["verdict"].as_str().unwrap_or("");
+            let stage = comparison["level"].as_str().unwrap_or("L1");
+            println!(
+                "{BRAND} {stage} · {verdict} · {}",
+                out.join("report.html").display()
+            );
+            if verdict == "no_regression" {
+                0
+            } else {
+                3
+            }
+        }
+    }
+}

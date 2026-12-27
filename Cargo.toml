@@ -1,0 +1,57 @@
+[package]
+name = "load-compass"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+description = "Stateless Kubernetes performance baselines, native load engine, and staged L0-L3 capacity verification"
+readme = "README.md"
+homepage = "https://github.com/huahill/LoadCompass"
+repository = "https://github.com/huahill/LoadCompass"
+keywords = ["kubernetes", "load-testing", "benchmark", "prometheus", "observability"]
+categories = ["command-line-utilities", "development-tools::profiling", "network-programming"]
+
+[lib]
+name = "loadcompass"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lc"
+path = "src/main.rs"
+
+[[bin]]
+name = "loadcompass"
+path = "src/bin/loadcompass.rs"
+
+[dependencies]
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+native-tls = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sys-locale = "0.3"
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-native-tls = "0.3"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+native-tls = { version = "0.2", features = ["vendored"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,115 @@
+# LoadCompass 完整使用指南
+
+[English](../en/guide.md) | **简体中文**
+
+本指南覆盖 LoadCompass（`lc` / `loadcompass`）的全部命令、L1–L3 计划字段、守卫停测、诊断结论与退出码约定。
+
+---
+
+## 1. 命令与退出码一览
+
+| 命令 | 用途 | 退出码 |
+| --- | --- | --- |
+| `lc demo --out <目录>` | 渲染合成 L0 基线 HTML + JSON | `0` 成功，`2` 参数/目录错误 |
+| `lc observe --config <配置> --data <目录> --out <目录>` | 离线分析脱敏 K8s/Prometheus 导出 | `0` 成功，`2` 输入错误 |
+| `lc collect --kubeconfig <文件> ... --out <目录>` | 在线只读采集 K8s 快照或 Prometheus 历史 | `0` 成功，`2` 权限/参数错误 |
+| `lc plan --spec <JSON> --out <目录>` | 离线安全审查 L1 / L2 / L3 计划（零请求） | `0` ready/review，`3` blocked，`2` 无效输入 |
+| `lc run --plan <plan.json> --scenario <名称> --base-url <origin> --out <目录>` | 经内置 Rust 原生异步引擎执行 `ready` 计划，带实时停测守卫与 W3C `traceparent` 自动注入 | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
+| `lc traces --execution <exec.json> (--kubeconfig <文件> --trace-namespace <ns> --trace-service <svc> \| --backend-url <url>) --out <目录>` | 只读拉取 Grafana Tempo / Jaeger / Zipkin 慢请求链路并聚合内部 Span | `0` 成功，`2` 权限/参数错误 |
+| `lc diagnose --execution <exec.json> [--service <sum.json>] [--dependencies <deps.json>] [--criteria <crit.json>] [--traces <traces.json>] --out <目录>` | 纯离线对齐时间窗、六层排障、内部 Span 瓶颈归因与容量下界 | `0` verified_lower_bound，`3` 未达标/失真/证据不足，`2` 无效输入 |
+| `lc report --diagnosis <diag.json> [--metrics <metrics.json>] --out <目录>` | 渲染零 JS 单文件离线 HTML 报告 | `0` 成功，`2` 无效输入 |
+| `lc compare --baseline <基线> --candidate <候选> [选项] --out <目录>` | 六维可比性前置门禁与跨运行回归判定 | `0` no_regression，`3` 退化或不可比，`2` 无效输入 |
+
+> **输出语言（`--lang`）**：报告与诊断语言默认自动跟随操作系统与终端区域设置（中文环境默认输出简体中文，其余环境输出英文）。可随时通过 `--lang en|zh`（最高优先级）或环境变量 `LC_LANG=en|zh` 显式覆盖（完整优先级：`--lang` > `LC_LANG` > `LC_ALL` / `LC_MESSAGES` / `LANGUAGE` / `LANG` > 系统语言 > `en`）。
+
+---
+
+## 2. L0 · 只读资源基线与接口流量占比采集
+
+使用短窗口历史采集（`--minutes 5..120`，`--step-seconds 10..300`）时，自动启用后端诊断增强：
+- 历史容器 CPU / 内存限额（`kube_pod_container_resource_limits`）
+- 容器 CFS CPU 限流比例（`container_cpu_cfs_throttled_periods_total`）
+- Pod 网络丢包与容器重启计数
+- 匿名化宿主机节点 CPU 饱和度（`kube_pod_info` + `node_cpu_seconds_total`）
+- 运行时信号（JVM GC 停顿、阻塞/等待线程数、HikariCP 活跃比与排队等待）
+- **多标准只读 HTTP 接口流量占比**：自动适配 OpenTelemetry（`http_server_request_duration_seconds_*`）、Micrometer（`http_server_requests_seconds_*`）或通用 Prometheus HTTP 指标，输出脱敏路径模板与 L1 混合权重建议。
+
+---
+
+## 3. L1 · 只读计划、运行时认证头与加权混合
+
+完整示例见 [examples/l1.1-plan.example.json](../../examples/l1.1-plan.example.json)。
+
+### 运行时认证头（`headers_from_env`，零凭据落盘）
+
+凭据值**绝不**写入计划、脚本、指标或报告。在场景或步骤级通过 `headers_from_env` 声明 `LC_*` 环境变量名即可：
+
+```json
+{
+  "name": "authenticated-browse",
+  "headers_from_env": {
+    "Authorization": "LC_AUTH_TOKEN",
+    "X-Tenant-Id": "LC_TENANT_ID"
+  },
+  "steps": [ ... ]
+}
+```
+
+执行 `lc run` 前先 `export LC_AUTH_TOKEN="Bearer ..."`。缺失变量会在发起任何请求前被拦截且只输出变量名；`--dry-run` 无需设置真实凭据。
+
+### 多接口加权混合（`selection: "weighted"`）
+
+在场景中设置 `"selection": "weighted"` 并为各步骤配置正整数 `"weight"`，即可按确定性平滑加权调度分发请求（跨次回归比例严格可复现）：
+
+```json
+{
+  "name": "mixed-read",
+  "selection": "weighted",
+  "steps": [
+    { "name": "list", "method": "GET", "path": "/api/items", "effect": "read", "weight": 60, "assertions": [...] },
+    { "name": "detail", "method": "GET", "path": "/api/items/1", "effect": "read", "weight": 30, "assertions": [...] },
+    { "name": "stats", "method": "GET", "path": "/api/stats", "effect": "read", "weight": 10, "assertions": [...] }
+  ]
+}
+```
+
+`lc diagnose` 与 `lc report` 自动输出分接口请求占比、业务成功率、P50/P95 延迟与 TTFB。
+
+### 受控执行、分布式链路追踪与非生产远程门禁
+
+- `lc run` 默认开启按目标 Origin 复用的 **HTTP/1.1 Keep-Alive 连接池**（避免每次请求重复 TCP/TLS 握手掩盖真实业务吞吐）；如需专门压测网关建连/TLS 握手能力，可传入 `--no-keepalive` 强制每次请求新建短连接。
+- `lc run` 默认自动为每次请求注入标准 W3C Trace Context `traceparent: 00-<trace_id>-<span_id>-01` 请求头，并自动将最慢的 Top-N 请求 `trace_id` 写入 `execution.json`（`summary.slow_traces`）；如需关闭可传入 `--no-trace-w3c`。
+- 使用 `lc traces --execution <execution.json> --kubeconfig <文件> --trace-namespace <ns> --trace-service <svc> --out <目录>`（或 `--backend-url <http(s)://...>`）可经 K8s API Service Proxy（免端口转发）或直连方式只读拉取 **Grafana Tempo**（OTLP JSON）、**Jaeger** 或 **Zipkin v2** 链路并聚合脱敏内部 Span；在 `lc diagnose` 中传入 `--traces <traces.json>` 即可在离线 HTML 报告中直接标出最慢 SQL、下游 RPC 热点（`TRACE_SPAN_BOTTLENECK`）与疑似 `N+1` 循环调用。
+- 默认仅允许本机回环地址（`localhost`、`127.0.0.1`、`[::1]`）。
+- 面向授权非生产测试目标时，必须显式提供精确匹配的 `--allow-remote-host <host>` 并同时开启 `--max-error-rate` 与 `--max-stale-seconds`（自动拒绝 `prod` / `production` / `prd` / `live` 环境别名）。
+- 可选 `--max-p95-latency-ms` 在最近窗口（≥20 样本）P95 超限时实时自动熔断。
+
+---
+
+## 4. L2 · 隔离写入与异步任务验证
+
+完整示例见 [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.json)。
+
+顶层声明 `"level": "L2"` 与 `"isolation"` 契约：
+1. **六域隔离声明**：`credentials`、`database`、`cache`、`queue`、`scheduler`、`external_calls` 全部必须为 `isolated`、`mock` 或 `blocked`（出现 `shared` 或 `unknown` 立即阻断）。
+2. **发压前防误路由探针**（`isolation.misrouting_probe`）：发压前发送不带 `marker_header` 的探测写入，未返回预期 `4xx` 拒绝则零发压中止。
+3. **声明式写入与异步轮询**：支持安全 JSON 请求体占位符（`{{run_id}}`、`{{iter}}`、`{{vu}}`、`{{extracted.<var>}}`）、`extract` 响应提取与 `poll` 状态轮询（含 `done_values`、`failed_values`、`timeout_ms` 与可选 `cancel`）。
+4. **双口径统计与自动清理**：独立统计 `lc_submit_ok` / `lc_submit_duration_ms` 与 `lc_terminal_ok` / `lc_completion_duration_ms`（支持 `--max-terminal-failure-rate` 自动停测），通过 `gracefulStop` 排空在途任务，在 `finally` 中自动调用 `isolation.cleanup` 并以 `isolation.residue_check` 核验残留归零。
+
+---
+
+## 5. L3 · 多服务全链路协同验证
+
+完整示例见 [examples/l3-chain-plan.example.json](../../examples/l3-chain-plan.example.json)。
+
+顶层声明 `"level": "L3"`，同时包含 `"isolation"` 与 `"chain"`：
+1. **多服务拓扑门禁**：`chain.services` 至少包含 2 个 `real_isolated` 真实隔离服务，禁止 `shared` / `unknown`；仍在模拟的服务与 `environment_diffs` 强制在诊断与 HTML 报告中披露。
+2. **全链路关联与晚到回调拦截**：每次迭代自动传播 `X-LoadCompass-Trace`（`<run_id>-<iter>`），发压前先以 `chain.late_callback_probe` 核验无标记/晚到回调会被 `4xx` 拒绝。
+3. **逐跳瓶颈定位**：排空后、清理前经 `chain.trace_query` 采集脱敏逐跳记录，聚合各服务 P50/P95/Max 延迟、端到端耗时占比、重试、重复投递、消费者重启并定位主瓶颈跳（`CHAIN_HOP_BOTTLENECK`）。
+
+---
+
+## 6. 诊断结论与可比性口径
+
+- **四类结论**：`verified_lower_bound`（已验证稳定容量下界）、`threshold_breached`（突破 SLO 或生命周期阈值）、`invalid_measurement`（发压机饱和、并发触顶或安全探针未通过）、`inconclusive`（服务端时序或稳态窗覆盖不足）。
+- **六维可比性门禁（`lc compare`）**：核验 `scenario_and_load`（含级别、混合权重与 L3 拓扑）、`revision`、`quota_and_replicas`、`data_scale`（未声明默认阻断，两侧均缺失时可经 `--allow-unverified-scale` 降级提示）、`sampling` 与 `dependencies`。

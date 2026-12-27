@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "max_p95_latency_increase_ratio": 0.10,
+  "min_latency_delta_ms": 5.0
+}

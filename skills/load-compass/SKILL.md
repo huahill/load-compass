@@ -1,0 +1,24 @@
+---
+name: load-compass
+description: 用 LoadCompass 分析 Kubernetes 服务 CPU、内存、请求速率、积压与副本状态（L0），并执行分层离线计划审查、受控发压与停测、六层性能诊断、离线报告回归及隔离写入/全链路验证（L1–L3）。不调整资源配置，远程发压与写入需按当次明确授权与隔离门禁。
+---
+
+# LoadCompass · 负载罗盘 · 性能观测与分层验证
+
+生成报告、图表、摘要和对话回复时，品牌名统一写作 **LoadCompass**。命令和 Skill 标识符保持原样。服务名等原始数据保持不变。
+
+先区分观察现有负载（L0）、只读压测与回归（L1）、隔离写入与异步任务（L2）及多服务全链路（L3）。不要用快照代替历史峰值，或据此推荐扩容倍数。
+
+- 在源码仓库中优先使用已构建的 `./target/release/lc`（或 `cargo run --quiet --bin lc --`）。在其他目录使用已安装的 `lc` 或 `loadcompass`，先用 `--help` 确认是 LoadCompass。路径以调用时的工作目录为准，产物保存在源码仓库之外。
+- 演示时运行 `lc demo --out <新目录>`，标明数据为合成样例。
+- 需要审查候选场景（L1 只读、L2 隔离写入或 L3 多服务全链路）时，先准备脱敏的本地 JSON（运行时鉴权仅允许通过 `headers_from_env` 引用 `LC_*` 环境变量），再运行 `lc plan --spec <计划 JSON> --out <新目录>`。阅读 plan.json 和 review.md，blocked 计划不得执行。
+- 需要执行已审查计划时，只对 status 为 ready 的 plan.json 使用 `lc run --plan <plan.json> --scenario <名称> --base-url <origin> --out <新目录>`（内置原生 Rust 异步发压引擎，无需外部 k6）。先加 `--dry-run` 校验执行配置。默认仅允许 localhost、127.0.0.1 或 [::1] 本机回环合成服务，禁止通过端口转发接入业务环境。面向获授权的非生产测试域名执行时，必须显式传入与 `--base-url` 主机名完全一致的 `--allow-remote-host <host>`，且同时开启 `--max-error-rate` 与 `--max-stale-seconds`（拒绝生产环境别名并施加更严格的速率/并发/总量上限）。L2/L3 运行前自动校验防误路由与晚到回调探针，并在收尾自动执行清理与残留归零核验。
+- 守护运行建议同时指定 `--max-error-rate`（累计 HTTP 失败比例）和 `--max-stale-seconds`（有效指标无更新秒数），按需指定 `--max-p95-latency-ms`（最近窗口 ≥20 样本 P95 延迟超限停测）、`--max-terminal-failure-rate`（L2/L3 终态失败率超限停测）、`--stop-file` 和 `--poll-interval`。停止文件已存在会阻止启动，运行时可创建该文件或按 Ctrl+C。检查 execution.json 的 status、reason、exit_code 与同目录脱敏 metrics.json。主动停测返回 5，超时或执行失败返回 4。
+- 需要拉取慢请求的内部 SQL / 下游 RPC 链路时，利用 `lc run` 默认自动注入的 W3C `traceparent` 与 `execution.json` 中记录的 `slow_traces`，运行只读命令 `lc traces --execution <execution.json> --kubeconfig <文件> --trace-namespace <ns> --trace-service <svc> --out <新目录>`（或 `--backend-url <url>`），自动兼容 Grafana Tempo（OTLP JSON）、Jaeger 与 Zipkin v2，生成 `traces.json` 与 `traces.md`。
+- 需要做离线性能诊断时，运行 `lc diagnose --execution <execution.json> [--service <summary.json>] [--dependencies <deps.json>] [--criteria <criteria.json>] [--traces <traces.json>] --out <新目录>`。该命令纯离线且不启动子进程，输出 `diagnosis.json` 和 `diagnosis.md`（覆盖六层排障、分接口延迟、内部 Span 热点与疑似 N+1、L2 生命周期与 L3 逐跳瓶颈）。退出码 0 表示确立 `verified_lower_bound`，3 表示未达标、测量失真或证据不足，2 表示输入无效或目标不一致。
+- 需要离线报告或跨运行回归对比时，使用 `lc report --diagnosis <diagnosis.json> [--metrics <metrics.json>] --out <新目录>` 生成独立无 JS `report.html`，或使用 `lc compare --baseline <base> --candidate <cand> [--baseline-meta <meta>] [--candidate-meta <meta>] [--criteria <criteria>] [--allow-unverified-scale] --out <新目录>`。`compare` 核验场景、版本、配额、数据规模、采样、依赖与链路拓扑可比性；未提供 `data_scale` 默认阻断为 `not_comparable`（退出码 3），`no_regression` 返回 0，`regressed` 返回 3。
+- 有本地导出时先查 [输入与指标约定](./references/baseline.md)。仅使用用户指定的可信数据目录。确认环境、工作负载、版本、容器和时间窗。输入应已脱敏，禁止读取 kubeconfig、凭据或原始请求日志。
+- 运行 `lc observe --config <配置文件> --data <导出目录> --out <新目录>`。
+- 仅在用户授权在线观测并明确环境、可信 kubeconfig 和命名空间后，根据 [只读采集](./references/collect.md) 运行 `collect`（支持 `--minutes` 短窗口、多标准 HTTP 流量占比与运行时/CFS/宿主机诊断）。多个环境分别执行并分别保存结果。只在指定命名空间内识别目标，监控命名空间需在授权范围内。不要根据本地文件存在或过去的配置推定本次授权。
+- 报告引用 summary.json / diagnosis.json 的数值，给出 HTML 路径、数据来源和时间范围。区分每副本与总量、缺失与零、采样窗口与瞬时量，以及模拟边界与环境差异。
+- 采集失败时说明缺失的权限、指标或目标信息。不得扩大查询范围、自动部署组件、回放请求、发起未授权压测、查库或改配置。后续阶段见 [路线图](./references/roadmap.md)。

@@ -1,0 +1,3663 @@
+//! Pure offline L1.4 / L2 / L3 performance diagnosis, 6-layer elimination audit,
+//! counterexamples, and verified capacity lower bound.
+
+use crate::i18n::{self, Lang};
+use crate::observations::{METRICS, RESOURCES};
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
+
+const DEPENDENCY_KINDS: [&str; 4] = ["db", "cache", "downstream_http", "queue"];
+const DEPENDENCY_MODES: [&str; 3] = ["real", "mock", "unknown"];
+const DEPENDENCY_SERIES: [&str; 5] = [
+    "qps",
+    "error_rate",
+    "latency_p95_ms",
+    "saturation",
+    "backlog",
+];
+const SNAPSHOT_SOURCES: [&str; 2] = ["kubernetes-snapshot", "kubernetes-live"];
+const NON_BREACH_STOPS: [&str; 8] = [
+    "stop_file",
+    "user_cancelled",
+    "metrics_stale",
+    "timeout",
+    "monitor_error",
+    "k6_unavailable",
+    "metrics_missing",
+    "local_execution_error",
+];
+
+#[derive(Debug, Clone)]
+pub struct DiagnosisInputError(pub String);
+
+impl fmt::Display for DiagnosisInputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DiagnosisInputError {}
+
+pub type Result<T> = std::result::Result<T, DiagnosisInputError>;
+
+fn fail<T>(msg: impl Into<String>) -> Result<T> {
+    Err(DiagnosisInputError(msg.into()))
+}
+
+fn short_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$").unwrap())
+}
+
+fn read_json_obj(path: &Path, label: &str) -> Result<Map<String, Value>> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| DiagnosisInputError(format!("{label} must be a regular local JSON file")))?;
+    if !meta.file_type().is_file() {
+        return fail(format!("{label} must be a regular local JSON file"));
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|_| DiagnosisInputError(format!("unable to parse {label}")))?;
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|_| DiagnosisInputError(format!("unable to parse {label}")))?;
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => fail(format!("{label} must be a JSON object")),
+    }
+}
+
+fn finite_number(val: &Value, label: &str, minimum: f64) -> Result<f64> {
+    let Some(n) = val.as_f64() else {
+        return fail(format!("{label} must be a finite number"));
+    };
+    if !n.is_finite() || n < minimum || n > 1e30 {
+        return fail(format!("{label} is out of range"));
+    }
+    Ok(n)
+}
+
+fn ratio(val: &Value, label: &str, allow_zero: bool) -> Result<f64> {
+    let parsed = finite_number(val, label, 0.0)?;
+    if parsed > 1.0 || (!allow_zero && parsed <= 0.0) {
+        return fail(format!("{label} must be between 0 and 1"));
+    }
+    Ok(parsed)
+}
+
+fn int_value(val: &Value, label: &str, minimum: i64) -> Result<i64> {
+    let Some(n) = val.as_i64() else {
+        return fail(format!("{label} must be an integer >= {minimum}"));
+    };
+    if n < minimum {
+        return fail(format!("{label} must be an integer >= {minimum}"));
+    }
+    Ok(n)
+}
+
+fn short_id(val: &Value, label: &str) -> Result<String> {
+    let Some(s) = val.as_str() else {
+        return fail(format!("{label} must be a sanitized short identifier"));
+    };
+    if !short_id_re().is_match(s) {
+        return fail(format!("{label} must be a sanitized short identifier"));
+    }
+    Ok(s.to_string())
+}
+
+fn utc_iso(seconds: Option<i64>) -> Value {
+    match seconds {
+        None => Value::Null,
+        Some(ts) => match DateTime::<Utc>::from_timestamp(ts, 0) {
+            Some(dt) => Value::String(dt.to_rfc3339()),
+            None => Value::Null,
+        },
+    }
+}
+
+fn round_f64(value: Option<f64>, digits: i32) -> Option<f64> {
+    value.map(|v| {
+        let factor = 10_f64.powi(digits);
+        let r = (v * factor).round() / factor;
+        if r == -0.0 {
+            0.0
+        } else {
+            r
+        }
+    })
+}
+
+fn round_val(value: Option<f64>, digits: i32) -> Value {
+    match round_f64(value, digits) {
+        Some(v) => json!(v),
+        None => Value::Null,
+    }
+}
+
+pub fn default_criteria() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("schema".into(), json!(1));
+    m.insert("min_arrival_ratio".into(), json!(0.95));
+    m.insert("max_dropped_iteration_ratio".into(), json!(0.01));
+    m.insert("max_http_error_rate".into(), json!(0.0));
+    m.insert("min_business_success_rate".into(), json!(1.0));
+    m.insert("max_p95_latency_ms".into(), Value::Null);
+    m.insert("steady_trim_seconds".into(), json!(0));
+    m.insert("min_steady_seconds".into(), json!(10));
+    m.insert("min_service_points".into(), json!(5));
+    m.insert("max_generator_cpu_ratio".into(), json!(0.85));
+    m.insert("max_generator_memory_ratio".into(), json!(0.85));
+    m.insert("max_service_cpu_limit_ratio".into(), json!(0.85));
+    m.insert("max_service_memory_limit_ratio".into(), json!(0.85));
+    m.insert("clock_skew_tolerance_seconds".into(), json!(2));
+    m
+}
+
+pub fn load_criteria(path: Option<&Path>) -> Result<Value> {
+    let mut merged = default_criteria();
+    let Some(p) = path else {
+        return Ok(Value::Object(merged));
+    };
+    let raw = read_json_obj(p, "criteria")?;
+    for k in raw.keys() {
+        if !merged.contains_key(k) {
+            return fail("criteria contains unknown fields");
+        }
+    }
+    if let Some(s) = raw.get("schema") {
+        if s.as_i64() != Some(1) {
+            return fail("criteria schema must be 1");
+        }
+    }
+    for (k, v) in raw {
+        merged.insert(k, v);
+    }
+    merged.insert("schema".into(), json!(1));
+    let v = ratio(&merged["min_arrival_ratio"], "min_arrival_ratio", false)?;
+    merged.insert("min_arrival_ratio".into(), json!(v));
+    let v = ratio(
+        &merged["max_dropped_iteration_ratio"],
+        "max_dropped_iteration_ratio",
+        true,
+    )?;
+    merged.insert("max_dropped_iteration_ratio".into(), json!(v));
+    let v = ratio(&merged["max_http_error_rate"], "max_http_error_rate", true)?;
+    merged.insert("max_http_error_rate".into(), json!(v));
+    let v = ratio(
+        &merged["min_business_success_rate"],
+        "min_business_success_rate",
+        false,
+    )?;
+    merged.insert("min_business_success_rate".into(), json!(v));
+    if !merged["max_p95_latency_ms"].is_null() {
+        let p95 = finite_number(&merged["max_p95_latency_ms"], "max_p95_latency_ms", 0.0)?;
+        if p95 <= 0.0 {
+            return fail("max_p95_latency_ms must be positive or null");
+        }
+        merged.insert("max_p95_latency_ms".into(), json!(p95));
+    }
+    let v = int_value(&merged["steady_trim_seconds"], "steady_trim_seconds", 0)?;
+    merged.insert("steady_trim_seconds".into(), json!(v));
+    let v = int_value(&merged["min_steady_seconds"], "min_steady_seconds", 1)?;
+    merged.insert("min_steady_seconds".into(), json!(v));
+    let v = int_value(&merged["min_service_points"], "min_service_points", 1)?;
+    merged.insert("min_service_points".into(), json!(v));
+    for key in [
+        "max_generator_cpu_ratio",
+        "max_generator_memory_ratio",
+        "max_service_cpu_limit_ratio",
+        "max_service_memory_limit_ratio",
+    ] {
+        let r = ratio(&merged[key], key, false)?;
+        merged.insert(key.into(), json!(r));
+    }
+    let v = int_value(
+        &merged["clock_skew_tolerance_seconds"],
+        "clock_skew_tolerance_seconds",
+        0,
+    )?;
+    merged.insert("clock_skew_tolerance_seconds".into(), json!(v));
+    Ok(Value::Object(merged))
+}
+
+fn validate_range(raw: &Value, label: &str) -> Result<(i64, i64, i64, usize)> {
+    let Some(obj) = raw.as_object() else {
+        return fail(format!(
+            "{label}.range must contain start, end, step_seconds"
+        ));
+    };
+    if obj.len() != 3
+        || !obj.contains_key("start")
+        || !obj.contains_key("end")
+        || !obj.contains_key("step_seconds")
+    {
+        return fail(format!(
+            "{label}.range must contain start, end, step_seconds"
+        ));
+    }
+    let start = int_value(&obj["start"], &format!("{label}.range.start"), 0)?;
+    let end = int_value(&obj["end"], &format!("{label}.range.end"), 1)?;
+    let step = int_value(
+        &obj["step_seconds"],
+        &format!("{label}.range.step_seconds"),
+        1,
+    )?;
+    if start >= end || end > 4_102_444_800 || (end - start) % step != 0 {
+        return fail(format!("{label}.range must align evenly with step_seconds"));
+    }
+    let size = ((end - start) / step + 1) as usize;
+    if size > 100_000 {
+        return fail(format!("{label}.range has too many points"));
+    }
+    Ok((start, end, step, size))
+}
+
+pub fn load_dependencies(path: &Path) -> Result<Value> {
+    let raw = read_json_obj(path, "dependencies")?;
+    if raw.len() != 3
+        || raw.get("schema").and_then(|v| v.as_i64()) != Some(1)
+        || !raw.contains_key("range")
+        || !raw.contains_key("dependencies")
+    {
+        return fail("dependencies must be schema 1 with range and dependencies");
+    }
+    let (start, end, step, size) = validate_range(&raw["range"], "dependencies")?;
+    let Some(items) = raw["dependencies"].as_array() else {
+        return fail("dependencies list must contain 1 to 100 entries");
+    };
+    if items.is_empty() || items.len() > 100 {
+        return fail("dependencies list must contain 1 to 100 entries");
+    }
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return fail("dependency entry has invalid fields");
+        };
+        if obj.len() != 4
+            || !obj.contains_key("name")
+            || !obj.contains_key("kind")
+            || !obj.contains_key("mode")
+            || !obj.contains_key("series")
+        {
+            return fail("dependency entry has invalid fields");
+        }
+        let name = short_id(&obj["name"], "dependency.name")?;
+        if !seen.insert(name.clone()) {
+            return fail("dependency names must be unique");
+        }
+        let kind = obj["kind"].as_str().unwrap_or("");
+        let mode = obj["mode"].as_str().unwrap_or("");
+        if !DEPENDENCY_KINDS.contains(&kind) {
+            return fail("dependency kind is invalid");
+        }
+        if !DEPENDENCY_MODES.contains(&mode) {
+            return fail("dependency mode is invalid");
+        }
+        let Some(series) = obj["series"].as_object() else {
+            return fail("dependency series is invalid");
+        };
+        if series.is_empty()
+            || series
+                .keys()
+                .any(|k| !DEPENDENCY_SERIES.contains(&k.as_str()))
+        {
+            return fail("dependency series is invalid");
+        }
+        let mut parsed_series = Map::new();
+        for (metric, vals_val) in series {
+            let Some(vals) = vals_val.as_array() else {
+                return fail("dependency series length must match range");
+            };
+            if vals.len() != size {
+                return fail("dependency series length must match range");
+            }
+            let mut row = Vec::with_capacity(size);
+            for entry in vals {
+                if entry.is_null() {
+                    row.push(Value::Null);
+                } else if matches!(metric.as_str(), "error_rate" | "saturation") {
+                    row.push(json!(ratio(
+                        entry,
+                        &format!("dependency.{name}.{metric}"),
+                        true
+                    )?));
+                } else {
+                    row.push(json!(finite_number(
+                        entry,
+                        &format!("dependency.{name}.{metric}"),
+                        0.0
+                    )?));
+                }
+            }
+            parsed_series.insert(metric.clone(), Value::Array(row));
+        }
+        cleaned.push(json!({
+            "name": name,
+            "kind": kind,
+            "mode": mode,
+            "series": parsed_series,
+        }));
+    }
+    Ok(json!({
+        "schema": 1,
+        "range": {"start": start, "end": end, "step_seconds": step},
+        "dependencies": cleaned,
+    }))
+}
+
+fn validate_target(raw: Option<&Value>, label: &str) -> Result<Value> {
+    let Some(obj) = raw.and_then(|v| v.as_object()) else {
+        return fail(format!(
+            "{label} target must contain service, environment, revision"
+        ));
+    };
+    if obj.len() != 3
+        || !obj.contains_key("service")
+        || !obj.contains_key("environment")
+        || !obj.contains_key("revision")
+    {
+        return fail(format!(
+            "{label} target must contain service, environment, revision"
+        ));
+    }
+    Ok(json!({
+        "service": short_id(&obj["service"], &format!("{label}.target.service"))?,
+        "environment": short_id(&obj["environment"], &format!("{label}.target.environment"))?,
+        "revision": short_id(&obj["revision"], &format!("{label}.target.revision"))?,
+    }))
+}
+
+fn validate_latency_dict(raw: &Value, label: &str) -> Result<Value> {
+    let Some(obj) = raw.as_object() else {
+        return fail(format!("{label} must be an object"));
+    };
+    let obs = match obj.get("observed") {
+        Some(v) => int_value(v, &format!("{label}.observed"), 0)?,
+        None => 0,
+    };
+    let mut out = Map::new();
+    out.insert("observed".into(), json!(obs));
+    for key in ["p50", "p95", "p99", "max"] {
+        match obj.get(key) {
+            None | Some(Value::Null) => {
+                out.insert(key.into(), Value::Null);
+            }
+            Some(v) => {
+                out.insert(
+                    key.into(),
+                    json!(finite_number(v, &format!("{label}.{key}"), 0.0)?),
+                );
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn validate_metrics(path: &Path, expected_run: Option<&Value>) -> Result<Value> {
+    let raw = read_json_obj(path, "metrics")?;
+    if raw.get("schema").and_then(|v| v.as_i64()) != Some(1) {
+        return fail("metrics schema must be 1");
+    }
+    if let Some(exp) = expected_run {
+        if !exp.is_null() && raw.get("run") != Some(exp) {
+            return fail("metrics run id does not match execution");
+        }
+    }
+    let bucket_seconds = int_value(
+        raw.get("bucket_seconds").unwrap_or(&Value::Null),
+        "metrics.bucket_seconds",
+        1,
+    )?;
+    let Some(buckets) = raw.get("buckets").and_then(|v| v.as_array()) else {
+        return fail("metrics buckets must be a list");
+    };
+    let mut prev_ts: i64 = -1;
+    let mut cleaned_buckets = Vec::with_capacity(buckets.len());
+    for b in buckets {
+        let Some(obj) = b.as_object() else {
+            return fail("metrics bucket must be an object");
+        };
+        let ts = int_value(
+            obj.get("ts").unwrap_or(&Value::Null),
+            "metrics.bucket.ts",
+            0,
+        )?;
+        if ts <= prev_ts {
+            return fail("metrics buckets must have strictly increasing timestamps");
+        }
+        prev_ts = ts;
+        let peak_vus = match obj.get("peak_vus") {
+            None | Some(Value::Null) => Value::Null,
+            Some(v) => json!(int_value(v, "bucket.peak_vus", 0)?),
+        };
+        let lat_raw = obj
+            .get("latency_ms")
+            .cloned()
+            .unwrap_or_else(|| json!({"observed": 0}));
+        let z = json!(0);
+        cleaned_buckets.push(json!({
+            "ts": ts,
+            "iterations": int_value(obj.get("iterations").unwrap_or(&z), "bucket.iterations", 0)?,
+            "dropped_iterations": int_value(obj.get("dropped_iterations").unwrap_or(&z), "bucket.dropped_iterations", 0)?,
+            "requests": int_value(obj.get("requests").unwrap_or(&z), "bucket.requests", 0)?,
+            "http_failed": int_value(obj.get("http_failed").unwrap_or(&z), "bucket.http_failed", 0)?,
+            "business_ok_requests": int_value(obj.get("business_ok_requests").unwrap_or(&z), "bucket.business_ok_requests", 0)?,
+            "business_failed_requests": int_value(obj.get("business_failed_requests").unwrap_or(&z), "bucket.business_failed_requests", 0)?,
+            "business_ok_iterations": int_value(obj.get("business_ok_iterations").unwrap_or(&z), "bucket.business_ok_iterations", 0)?,
+            "business_failed_iterations": int_value(obj.get("business_failed_iterations").unwrap_or(&z), "bucket.business_failed_iterations", 0)?,
+            "peak_vus": peak_vus,
+            "latency_ms": validate_latency_dict(&lat_raw, "bucket.latency_ms")?,
+        }));
+    }
+    let default_hr = json!({"source": "unavailable", "samples": []});
+    let hr_val = raw.get("generator_headroom").unwrap_or(&default_hr);
+    let Some(hr_obj) = hr_val.as_object() else {
+        return fail("metrics generator_headroom is invalid");
+    };
+    let source = hr_obj
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unavailable");
+    if source.is_empty() {
+        return fail("metrics generator_headroom.source is invalid");
+    }
+    let samples_arr = match hr_obj.get("samples") {
+        None => &[][..],
+        Some(v) => match v.as_array() {
+            Some(a) => a.as_slice(),
+            None => return fail("metrics generator_headroom is invalid"),
+        },
+    };
+    let mut cleaned_samples = Vec::with_capacity(samples_arr.len());
+    for s in samples_arr {
+        let Some(so) = s.as_object() else {
+            return fail("headroom sample must be an object");
+        };
+        let ts = int_value(so.get("ts").unwrap_or(&Value::Null), "headroom.ts", 0)?;
+        let cpu = match so.get("cpu_ratio") {
+            None | Some(Value::Null) => Value::Null,
+            Some(v) => json!(ratio(v, "headroom.cpu_ratio", true)?),
+        };
+        let mem = match so.get("memory_ratio") {
+            None | Some(Value::Null) => Value::Null,
+            Some(v) => json!(ratio(v, "headroom.memory_ratio", true)?),
+        };
+        cleaned_samples.push(json!({"ts": ts, "cpu_ratio": cpu, "memory_ratio": mem}));
+    }
+    Ok(json!({
+        "schema": 1,
+        "run": raw.get("run").cloned().unwrap_or(Value::Null),
+        "bucket_seconds": bucket_seconds,
+        "buckets": cleaned_buckets,
+        "generator_headroom": {"source": source, "samples": cleaned_samples},
+    }))
+}
+
+fn validate_execution(path: &Path) -> Result<(Value, Option<Value>)> {
+    let mut raw = read_json_obj(path, "execution")?;
+    if raw.get("schema").and_then(|v| v.as_i64()) != Some(1) {
+        return fail("execution schema must be 1");
+    }
+    let target = validate_target(raw.get("target"), "execution")?;
+    let scenario = short_id(
+        raw.get("scenario").unwrap_or(&Value::Null),
+        "execution.scenario",
+    )?;
+    let status = raw.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    if status.is_empty() {
+        return fail("execution status is required");
+    }
+    let Some(load) = raw.get("load").and_then(|v| v.as_object()) else {
+        return fail("execution load is required");
+    };
+    for key in [
+        "iterations_per_second",
+        "duration_seconds",
+        "iterations",
+        "max_concurrency",
+        "request_count",
+        "requests_per_iteration",
+    ] {
+        int_value(
+            load.get(key).unwrap_or(&Value::Null),
+            &format!("execution.load.{key}"),
+            1,
+        )?;
+    }
+    if let Some(win) = raw.get("window") {
+        if !win.is_null() {
+            let Some(wo) = win.as_object() else {
+                return fail("execution window must be an object or null");
+            };
+            let s_unix = int_value(
+                wo.get("started_unix").unwrap_or(&Value::Null),
+                "execution.window.started_unix",
+                0,
+            )?;
+            let e_unix = int_value(
+                wo.get("ended_unix").unwrap_or(&Value::Null),
+                "execution.window.ended_unix",
+                0,
+            )?;
+            if e_unix < s_unix {
+                return fail("execution window ended_unix precedes started_unix");
+            }
+            let default_dur = json!(e_unix - s_unix);
+            finite_number(
+                wo.get("actual_duration_seconds").unwrap_or(&default_dur),
+                "execution.window.actual_duration_seconds",
+                0.0,
+            )?;
+        }
+    }
+    let mut metrics_doc = None;
+    if let Some(mf_val) = raw.get("metrics_file") {
+        if !mf_val.is_null() {
+            let Some(mf) = mf_val.as_str() else {
+                return fail("execution metrics_file must be a plain sibling filename");
+            };
+            if mf.is_empty()
+                || mf == "."
+                || mf == ".."
+                || Path::new(mf).file_name().and_then(|s| s.to_str()) != Some(mf)
+            {
+                return fail("execution metrics_file must be a plain sibling filename");
+            }
+            let mp = path.parent().unwrap_or_else(|| Path::new(".")).join(mf);
+            metrics_doc = Some(validate_metrics(&mp, raw.get("run"))?);
+        }
+    }
+    raw.insert("target".into(), target);
+    raw.insert("scenario".into(), json!(scenario));
+    Ok((Value::Object(raw), metrics_doc))
+}
+
+fn validate_service(path: &Path, expected_target: &Value) -> Result<Value> {
+    let raw = read_json_obj(path, "service summary")?;
+    if raw.get("schema").and_then(|v| v.as_i64()) != Some(1)
+        || raw.get("level").and_then(|v| v.as_str()) != Some("L0")
+    {
+        return fail("service summary must be an L0 schema 1 document");
+    }
+    let target = validate_target(raw.get("target"), "service")?;
+    if target["service"] != expected_target["service"]
+        || target["environment"] != expected_target["environment"]
+    {
+        return fail("service observation target does not match execution target");
+    }
+    if target["revision"] != expected_target["revision"] {
+        let live_history_match = raw.get("source").and_then(|v| v.as_str())
+            == Some("prometheus-live")
+            && target["revision"].as_str() == Some("history")
+            && raw.get("deployment").and_then(|d| d.get("revision"))
+                == Some(&expected_target["revision"]);
+        if !live_history_match {
+            return fail("service observation revision does not match execution target");
+        }
+    }
+    if raw
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .is_empty()
+    {
+        return fail("service summary source is required");
+    }
+    if !raw
+        .get("replicas")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        return fail("service summary replicas are invalid");
+    }
+    let Some(service) = raw.get("service").and_then(|v| v.as_object()) else {
+        return fail("service summary service block is invalid");
+    };
+    if let Some(rng) = raw.get("range") {
+        if !rng.is_null() {
+            let (_, _, _, size) = validate_range(rng, "service")?;
+            for (metric, block) in service {
+                if !METRICS.contains(&metric.as_str()) {
+                    continue;
+                }
+                let Some(vals) = block.get("values").and_then(|v| v.as_array()) else {
+                    return fail(format!("service.{metric}.values is invalid"));
+                };
+                if vals.len() != size {
+                    return fail(format!(
+                        "service.{metric}.values length does not match range"
+                    ));
+                }
+                for pt in vals {
+                    if !pt.is_null() {
+                        finite_number(pt, &format!("service.{metric}"), 0.0)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Value::Object(raw))
+}
+
+fn slice_series(
+    values: &[Value],
+    start: i64,
+    step: i64,
+    win_start: i64,
+    win_end: i64,
+    mode: &str,
+) -> Vec<(i64, Option<f64>)> {
+    let mut out = Vec::new();
+    for (idx, val) in values.iter().enumerate() {
+        let ts = start + (idx as i64) * step;
+        let matched = match mode {
+            "load" => ts >= win_start && ts <= win_end,
+            "pre" => ts < win_start,
+            "recovery" => ts > win_end,
+            _ => false,
+        };
+        if matched {
+            out.push((ts, val.as_f64()));
+        }
+    }
+    out
+}
+
+fn window_stats(points: &[(i64, Option<f64>)]) -> Value {
+    let valid: Vec<f64> = points.iter().filter_map(|(_, v)| *v).collect();
+    let peak = valid.iter().copied().fold(None::<f64>, |acc, x| {
+        Some(match acc {
+            Some(m) => m.max(x),
+            None => x,
+        })
+    });
+    let mean = if valid.is_empty() {
+        None
+    } else {
+        Some(valid.iter().sum::<f64>() / valid.len() as f64)
+    };
+    let last = valid.last().copied();
+    json!({
+        "expected": points.len(),
+        "observed": valid.len(),
+        "peak": round_val(peak, 4),
+        "mean": round_val(mean, 4),
+        "last": round_val(last, 4),
+    })
+}
+
+fn add_counterexample(
+    items: &mut Vec<Value>,
+    code: &str,
+    severity: &str,
+    metric: &str,
+    observed: Value,
+    threshold: Value,
+    message: impl Into<String>,
+) {
+    items.push(json!({
+        "code": code,
+        "severity": severity,
+        "metric": metric,
+        "observed": observed,
+        "threshold": threshold,
+        "message": message.into(),
+    }));
+}
+
+fn analyze_service_diagnostics(
+    raw_diag: Option<&Value>,
+    start: i64,
+    step: i64,
+    load_start: i64,
+    load_end: i64,
+) -> Value {
+    let Some(diag) = raw_diag.and_then(|v| v.as_object()) else {
+        return json!({
+            "available": false,
+            "cpu_throttling_peak": Value::Null,
+            "network_drops_peak": Value::Null,
+            "restarts_delta": Value::Null,
+            "host_node_cpu_peak": Value::Null,
+            "host_node_count": 0,
+            "limits_source": Value::Null,
+            "capability_coverage": {},
+            "hikaricp_pending_peak": Value::Null,
+            "hikaricp_active_ratio_peak": Value::Null,
+            "jvm_gc_pause_peak": Value::Null,
+            "jvm_threads_blocked_peak": Value::Null,
+            "jvm_threads_waiting_peak": Value::Null,
+            "server_http_avg_ms_peak": Value::Null,
+        });
+    };
+
+    let peak_of = |series: Option<&Value>| -> Option<f64> {
+        let arr = series?.as_array()?;
+        let pts = slice_series(arr, start, step, load_start, load_end, "load");
+        let peak = pts
+            .iter()
+            .filter_map(|(_, v)| *v)
+            .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.max(x))));
+        round_f64(peak, 4)
+    };
+
+    let mut restarts_delta: Option<f64> = None;
+    if let Some(arr) = diag.get("restarts_total").and_then(|v| v.as_array()) {
+        let pts = slice_series(arr, start, step, load_start, load_end, "load");
+        let valid: Vec<f64> = pts.iter().filter_map(|(_, v)| *v).collect();
+        if valid.len() >= 2 {
+            restarts_delta = round_f64(Some((valid[valid.len() - 1] - valid[0]).max(0.0)), 4);
+        } else if valid.len() == 1 {
+            restarts_delta = Some(0.0);
+        }
+    }
+
+    let app_rt = diag.get("app_runtime").and_then(|v| v.as_object());
+    let mut cap_cov = Map::new();
+    if let Some(c) = diag.get("capability_coverage").and_then(|v| v.as_object()) {
+        for (k, v) in c {
+            cap_cov.insert(k.clone(), json!(v.as_bool().unwrap_or(false)));
+        }
+    }
+
+    json!({
+        "available": true,
+        "cpu_throttling_peak": peak_of(diag.get("cpu_throttling_ratio")),
+        "network_drops_peak": peak_of(diag.get("network_drops_per_second")),
+        "restarts_delta": restarts_delta,
+        "host_node_cpu_peak": peak_of(diag.get("host_node_cpu_ratio")),
+        "host_node_count": diag.get("host_node_count").and_then(|v| v.as_i64()).unwrap_or(0),
+        "limits_source": diag.get("limits_source").cloned().unwrap_or(Value::Null),
+        "capability_coverage": cap_cov,
+        "hikaricp_pending_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_pending"))),
+        "hikaricp_active_ratio_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_active_ratio"))),
+        "jvm_gc_pause_peak": peak_of(app_rt.and_then(|a| a.get("jvm_gc_pause_ratio"))),
+        "jvm_threads_blocked_peak": peak_of(app_rt.and_then(|a| a.get("jvm_threads_blocked"))),
+        "jvm_threads_waiting_peak": peak_of(app_rt.and_then(|a| a.get("jvm_threads_waiting"))),
+        "server_http_avg_ms_peak": peak_of(app_rt.and_then(|a| a.get("server_http_avg_ms"))),
+    })
+}
+
+fn analyze_service(
+    service_doc: Option<&Value>,
+    load_start: Option<i64>,
+    load_end: Option<i64>,
+    criteria: &Value,
+    gaps: &mut BTreeSet<String>,
+    counterexamples: &mut Vec<Value>,
+    lang: Lang,
+) -> (Value, Value, bool) {
+    let Some(sdoc) = service_doc else {
+        gaps.insert("service_unobserved".into());
+        add_counterexample(
+            counterexamples,
+            "SERVICE_UNOBSERVED",
+            "invalidates_bound",
+            "service",
+            Value::Null,
+            json!("L0 range summary required"),
+            i18n::ce_msg("SERVICE_UNOBSERVED", lang),
+        );
+        return (
+            json!({"status": "unobserved", "source": Value::Null, "metrics": {}}),
+            json!({"observed": false, "recovered": Value::Null, "details": []}),
+            false,
+        );
+    };
+
+    let source = sdoc["source"].as_str().unwrap_or("");
+    let rng = sdoc.get("range").filter(|v| !v.is_null());
+    if rng.is_none() || SNAPSHOT_SOURCES.contains(&source) {
+        gaps.insert("service_snapshot_only".into());
+        add_counterexample(
+            counterexamples,
+            "SERVICE_SNAPSHOT_ONLY",
+            "invalidates_bound",
+            "service.source",
+            json!(source),
+            json!("ranged time-series"),
+            i18n::ce_msg("SERVICE_SNAPSHOT_ONLY", lang),
+        );
+        return (
+            json!({"status": "snapshot_only", "source": source, "metrics": {}}),
+            json!({"observed": false, "recovered": Value::Null, "details": []}),
+            false,
+        );
+    }
+
+    let rng = rng.unwrap();
+    let (Some(l_start), Some(l_end)) = (load_start, load_end) else {
+        return (
+            json!({"status": "unaligned", "source": source, "range": rng, "metrics": {}}),
+            json!({"observed": false, "recovered": Value::Null, "details": []}),
+            false,
+        );
+    };
+
+    let start = rng["start"].as_i64().unwrap();
+    let end = rng["end"].as_i64().unwrap();
+    let step = rng["step_seconds"].as_i64().unwrap();
+    let overlap_start = l_start.max(start);
+    let overlap_end = l_end.min(end);
+    let limits_per = sdoc.get("limits_per_replica").and_then(|v| v.as_object());
+    let mut replica_count = sdoc["replicas"]
+        .as_array()
+        .map(|a| a.len() as i64)
+        .unwrap_or(0);
+
+    if let Some(exp_arr) = sdoc
+        .get("replica_history")
+        .and_then(|v| v.get("expected"))
+        .and_then(|v| v.as_array())
+    {
+        let exp_pts = slice_series(exp_arr, start, step, l_start, l_end, "load");
+        let valid_exp: BTreeSet<i64> = exp_pts
+            .iter()
+            .filter_map(|(_, v)| v.map(|x| x as i64))
+            .collect();
+        if !valid_exp.is_empty() {
+            let unique_exp: Vec<i64> = valid_exp.into_iter().collect();
+            replica_count = *unique_exp.last().unwrap();
+            if unique_exp.len() > 1 {
+                gaps.insert("service_replica_changed".into());
+                add_counterexample(
+                    counterexamples,
+                    "SERVICE_METRICS_GAP",
+                    "invalidates_bound",
+                    "service.replica_history.expected",
+                    json!(unique_exp),
+                    json!("constant replica count in load window"),
+                    i18n::ce_msg("SERVICE_REPLICA_CHANGED", lang),
+                );
+            }
+        }
+    }
+
+    let service_series = sdoc["service"].as_object().unwrap();
+    let mut metrics_facts = Map::new();
+    let mut pre_facts = Map::new();
+    let mut rec_facts = Map::new();
+
+    for metric in METRICS {
+        let Some(vals) = service_series
+            .get(metric)
+            .and_then(|b| b.get("values"))
+            .and_then(|v| v.as_array())
+        else {
+            gaps.insert(format!("service_{metric}_missing"));
+            continue;
+        };
+        let load_pts = slice_series(vals, start, step, l_start, l_end, "load");
+        let pre_pts = slice_series(vals, start, step, l_start, l_end, "pre");
+        let rec_pts = slice_series(vals, start, step, l_start, l_end, "recovery");
+        let mut stat = window_stats(&load_pts);
+        let limit_per = if RESOURCES.contains(&metric) {
+            limits_per
+                .and_then(|m| m.get(metric))
+                .and_then(|v| v.as_f64())
+        } else {
+            None
+        };
+        let total_limit = limit_per.map(|lp| lp * replica_count as f64);
+        let peak_ratio = match (stat["peak"].as_f64(), total_limit) {
+            (Some(pk), Some(tl)) if tl > 0.0 => round_f64(Some(pk / tl), 4),
+            _ => None,
+        };
+        stat["total_limit"] = round_val(total_limit, 4);
+        stat["peak_ratio_of_limit"] = match peak_ratio {
+            Some(v) => json!(v),
+            None => Value::Null,
+        };
+        metrics_facts.insert(metric.into(), stat);
+        if !pre_pts.is_empty() {
+            pre_facts.insert(metric.into(), window_stats(&pre_pts));
+        }
+        if !rec_pts.is_empty() {
+            rec_facts.insert(metric.into(), window_stats(&rec_pts));
+        }
+    }
+
+    let resource_expected: Vec<usize> = RESOURCES
+        .iter()
+        .filter_map(|m| {
+            metrics_facts
+                .get(*m)
+                .and_then(|v| v["expected"].as_u64())
+                .map(|n| n as usize)
+        })
+        .collect();
+    let resource_observed: Vec<usize> = RESOURCES
+        .iter()
+        .filter_map(|m| {
+            metrics_facts
+                .get(*m)
+                .and_then(|v| v["observed"].as_u64())
+                .map(|n| n as usize)
+        })
+        .collect();
+    let mut service_valid = true;
+
+    if overlap_start > overlap_end
+        || resource_expected.is_empty()
+        || resource_expected.iter().copied().max().unwrap_or(0) == 0
+    {
+        service_valid = false;
+        gaps.insert("service_window_mismatch".into());
+        add_counterexample(
+            counterexamples,
+            "SERVICE_WINDOW_MISMATCH",
+            "invalidates_bound",
+            "service.range",
+            json!({"start": start, "end": end}),
+            json!({"start": l_start, "end": l_end}),
+            i18n::ce_msg("SERVICE_WINDOW_MISMATCH", lang),
+        );
+    } else {
+        let missing_res: Vec<&str> = RESOURCES
+            .iter()
+            .copied()
+            .filter(|m| !metrics_facts.contains_key(*m))
+            .collect();
+        let gapped_res: Vec<&str> = RESOURCES
+            .iter()
+            .copied()
+            .filter(|m| {
+                metrics_facts.get(*m).is_some_and(|v| {
+                    v["observed"].as_u64().unwrap_or(0) < v["expected"].as_u64().unwrap_or(0)
+                })
+            })
+            .collect();
+        if !missing_res.is_empty() || !gapped_res.is_empty() {
+            service_valid = false;
+            gaps.insert("service_metrics_gap".into());
+            add_counterexample(
+                counterexamples,
+                "SERVICE_METRICS_GAP",
+                "invalidates_bound",
+                "service.resources",
+                json!({"missing": missing_res, "gapped": gapped_res}),
+                json!("complete resource points in load window"),
+                i18n::ce_msg("SERVICE_METRICS_GAP", lang),
+            );
+        }
+        let min_obs = resource_observed.iter().copied().min().unwrap_or(0);
+        let min_pts = criteria["min_service_points"].as_u64().unwrap_or(5) as usize;
+        if min_obs < min_pts {
+            service_valid = false;
+            gaps.insert("service_coarse_sampling".into());
+            add_counterexample(
+                counterexamples,
+                "SERVICE_COARSE_SAMPLING",
+                "invalidates_bound",
+                "service.observed_points",
+                json!(min_obs),
+                json!(min_pts),
+                i18n::ce_coarse_sampling_msg(min_obs, step, lang),
+            );
+        }
+    }
+
+    // Recovery window
+    let mut recovery_details: Vec<String> = Vec::new();
+    let rec_all_empty = rec_facts.is_empty()
+        || rec_facts
+            .values()
+            .all(|v| v["observed"].as_u64().unwrap_or(0) == 0);
+    let recovery_summary = if rec_all_empty {
+        gaps.insert("recovery_window_unobserved".into());
+        add_counterexample(
+            counterexamples,
+            "NO_RECOVERY_OBSERVED",
+            "limits_conclusion",
+            "service.recovery",
+            json!(0),
+            json!(">= 1 post-load sample"),
+            i18n::ce_msg("NO_RECOVERY_UNOBSERVED", lang),
+        );
+        json!({
+            "observed": false,
+            "recovered": Value::Null,
+            "metrics": rec_facts,
+            "details": recovery_details,
+        })
+    } else {
+        let mut recovered = true;
+        if let Some(last_b) = rec_facts.get("backlog").and_then(|v| v["last"].as_f64()) {
+            if last_b > 0.0 {
+                recovered = false;
+                recovery_details.push(i18n::recovery_backlog_detail(last_b, lang));
+            }
+        }
+        let cpu_load = metrics_facts.get("cpu").and_then(|v| v["peak"].as_f64());
+        let cpu_rec = rec_facts.get("cpu").and_then(|v| v["last"].as_f64());
+        let cpu_pre = pre_facts.get("cpu").and_then(|v| v["mean"].as_f64());
+        if let (Some(cl), Some(cr)) = (cpu_load, cpu_rec) {
+            if cl > 0.0 && cr >= cl * 0.9 && cpu_pre.map_or(true, |cp| cr > cp * 1.25) {
+                recovered = false;
+                recovery_details.push(i18n::recovery_cpu_detail(lang));
+            }
+        }
+        if !recovered {
+            gaps.insert("recovery_incomplete".into());
+            add_counterexample(
+                counterexamples,
+                "NO_RECOVERY_OBSERVED",
+                "limits_conclusion",
+                "service.recovery",
+                json!(recovery_details),
+                json!("post-load drop to baseline"),
+                i18n::ce_msg("NO_RECOVERY_INCOMPLETE", lang),
+            );
+        }
+        json!({
+            "observed": true,
+            "recovered": recovered,
+            "metrics": rec_facts,
+            "details": recovery_details,
+        })
+    };
+
+    let mut restarts = Value::Null;
+    let mut oom_detected = false;
+    if let Some(dep) = sdoc.get("deployment").and_then(|v| v.as_object()) {
+        if let Some(counts) = dep.get("restarts").and_then(|v| v.as_array()) {
+            if counts.iter().all(|v| v.is_i64()) {
+                let sum: i64 = counts.iter().filter_map(|v| v.as_i64()).sum();
+                restarts = json!(sum);
+            }
+        }
+        if let Some(ooms) = dep.get("last_oom").and_then(|v| v.as_array()) {
+            oom_detected = ooms.iter().any(|v| v.as_bool().unwrap_or(false));
+        }
+    }
+
+    let service_facts = json!({
+        "status": if service_valid { "aligned" } else { "incomplete" },
+        "source": source,
+        "range": rng,
+        "replica_count": replica_count,
+        "metrics": metrics_facts,
+        "pre_window": pre_facts,
+        "restarts": restarts,
+        "oom_detected": oom_detected,
+        "diagnostics": analyze_service_diagnostics(sdoc.get("diagnostics"), start, step, l_start, l_end),
+    });
+    (service_facts, recovery_summary, service_valid)
+}
+
+fn analyze_dependencies(
+    deps_doc: Option<&Value>,
+    load_start: Option<i64>,
+    load_end: Option<i64>,
+    gaps: &mut BTreeSet<String>,
+    counterexamples: &mut Vec<Value>,
+    lang: Lang,
+) -> Value {
+    let Some(ddoc) = deps_doc else {
+        gaps.insert("dependencies_unobserved".into());
+        add_counterexample(
+            counterexamples,
+            "DEPENDENCY_UNOBSERVED",
+            "limits_conclusion",
+            "dependencies",
+            Value::Null,
+            json!("optional sanitized dependency series"),
+            i18n::ce_msg("DEPENDENCY_UNOBSERVED", lang),
+        );
+        return json!({"status": "unobserved", "items": []});
+    };
+
+    let rng = &ddoc["range"];
+    let start = rng["start"].as_i64().unwrap();
+    let step = rng["step_seconds"].as_i64().unwrap();
+    let mut items_out = Vec::new();
+    let mut mock_names = Vec::new();
+
+    for dep in ddoc["dependencies"].as_array().unwrap() {
+        let name = dep["name"].as_str().unwrap();
+        let kind = dep["kind"].as_str().unwrap();
+        let mode = dep["mode"].as_str().unwrap();
+        if mode == "mock" {
+            mock_names.push(name.to_string());
+        }
+        let mut dep_metrics = Map::new();
+        let mut dep_pre = Map::new();
+        for (metric, vals_val) in dep["series"].as_object().unwrap() {
+            let vals = vals_val.as_array().unwrap();
+            let (Some(ls), Some(le)) = (load_start, load_end) else {
+                dep_metrics.insert(
+                    metric.clone(),
+                    json!({"expected": 0, "observed": 0, "peak": Value::Null, "mean": Value::Null}),
+                );
+                continue;
+            };
+            let load_pts = slice_series(vals, start, step, ls, le, "load");
+            let pre_pts = slice_series(vals, start, step, ls, le, "pre");
+            let st = window_stats(&load_pts);
+            if st["observed"].as_u64().unwrap_or(0) < st["expected"].as_u64().unwrap_or(0) {
+                gaps.insert(format!("dependency_{name}_{metric}_gap"));
+            }
+            dep_metrics.insert(metric.clone(), st);
+            if !pre_pts.is_empty() {
+                dep_pre.insert(metric.clone(), window_stats(&pre_pts));
+            }
+        }
+        items_out.push(json!({
+            "name": name,
+            "kind": kind,
+            "mode": mode,
+            "metrics": dep_metrics,
+            "pre_window": dep_pre,
+        }));
+    }
+
+    if !mock_names.is_empty() {
+        gaps.insert("dependency_mocked".into());
+        add_counterexample(
+            counterexamples,
+            "DEPENDENCY_MOCKED",
+            "limits_conclusion",
+            "dependencies.mode",
+            json!(mock_names),
+            json!("real"),
+            i18n::ce_msg("DEPENDENCY_MOCKED", lang),
+        );
+    }
+    json!({"status": "observed", "range": rng, "items": items_out})
+}
+
+fn pct_ms(vals: &[f64], pct: f64) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut ordered = vals.to_vec();
+    ordered.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((ordered.len() as f64 * pct).ceil() as usize).saturating_sub(1);
+    round_f64(Some(ordered[idx.min(ordered.len() - 1)]), 3)
+}
+
+fn fmt_pct(val: Option<f64>, lang: Lang) -> String {
+    match val {
+        None => i18n::na_label(lang).into(),
+        Some(v) => format!("{:.1}%", v * 100.0),
+    }
+}
+
+fn fmt_ms(val: Option<f64>, lang: Lang) -> String {
+    match val {
+        None => i18n::na_label(lang).into(),
+        Some(v) => format!("{v:.1}ms"),
+    }
+}
+
+fn fmt_cnt(val: Option<f64>, lang: Lang) -> String {
+    match val {
+        None => i18n::na_label(lang).into(),
+        Some(v) if (v - v.round()).abs() < 1e-9 => format!("{}", v.round() as i64),
+        Some(v) => format!("{v:.1}"),
+    }
+}
+
+fn fmt_opt_str(v: &Value) -> String {
+    match v {
+        Value::Null => "None".into(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+pub fn diagnose_run(
+    execution_path: &Path,
+    service_path: Option<&Path>,
+    dependencies_path: Option<&Path>,
+    criteria_path: Option<&Path>,
+) -> Result<Value> {
+    diagnose_run_with_lang(
+        execution_path,
+        service_path,
+        dependencies_path,
+        criteria_path,
+        Lang::En,
+    )
+}
+
+pub fn diagnose_run_with_lang(
+    execution_path: &Path,
+    service_path: Option<&Path>,
+    dependencies_path: Option<&Path>,
+    criteria_path: Option<&Path>,
+    lang: Lang,
+) -> Result<Value> {
+    diagnose_run_with_traces_and_lang(
+        execution_path,
+        service_path,
+        dependencies_path,
+        criteria_path,
+        None,
+        lang,
+    )
+}
+
+pub fn diagnose_run_with_traces_and_lang(
+    execution_path: &Path,
+    service_path: Option<&Path>,
+    dependencies_path: Option<&Path>,
+    criteria_path: Option<&Path>,
+    traces_path: Option<&Path>,
+    lang: Lang,
+) -> Result<Value> {
+    let criteria = load_criteria(criteria_path)?;
+    let (execution, metrics_doc) = validate_execution(execution_path)?;
+    let service_doc = match service_path {
+        Some(p) => Some(validate_service(p, &execution["target"])?),
+        None => None,
+    };
+    let deps_doc = match dependencies_path {
+        Some(p) => Some(load_dependencies(p)?),
+        None => None,
+    };
+    let traces_doc = match traces_path {
+        Some(p) => {
+            let td = crate::tracing::load_traces_optional(p)
+                .map_err(|e| DiagnosisInputError(e.to_string()))?;
+            if !execution["run"].is_null() && !td["run"].is_null() && td["run"] != execution["run"]
+            {
+                return fail("traces run id does not match execution");
+            }
+            Some(td)
+        }
+        None => None,
+    };
+
+    let load = &execution["load"];
+    let planned_ips = load["iterations_per_second"].as_i64().unwrap();
+    let reqs_per_iter = load["requests_per_iteration"].as_i64().unwrap();
+    let planned_rps = planned_ips * reqs_per_iter;
+    let planned_duration = load["duration_seconds"].as_i64().unwrap();
+    let planned_iterations = load["iterations"].as_i64().unwrap();
+    let planned_requests = load["request_count"].as_i64().unwrap();
+    let max_concurrency = load["max_concurrency"].as_i64().unwrap();
+
+    let mut gaps = BTreeSet::new();
+    let mut counterexamples = Vec::new();
+    let mut hypotheses = Vec::new();
+    let mut retest_plan = Vec::new();
+
+    let window = execution.get("window").and_then(|v| v.as_object());
+    let load_start = window
+        .and_then(|w| w.get("started_unix"))
+        .and_then(|v| v.as_i64());
+    let load_end = window
+        .and_then(|w| w.get("ended_unix"))
+        .and_then(|v| v.as_i64());
+    let actual_duration = match (window, load_start, load_end) {
+        (Some(w), Some(s), Some(e)) => w
+            .get("actual_duration_seconds")
+            .and_then(|v| v.as_f64())
+            .or(Some((e - s) as f64)),
+        _ => None,
+    };
+
+    let exec_status = execution["status"].as_str().unwrap_or("");
+    let has_exec_timeseries = exec_status != "dry-run" && window.is_some() && metrics_doc.is_some();
+    if !has_exec_timeseries {
+        gaps.insert("execution_timeseries_missing".into());
+        add_counterexample(
+            &mut counterexamples,
+            "EXECUTION_TIMESERIES_MISSING",
+            "invalidates_bound",
+            "execution.metrics_file",
+            execution
+                .get("metrics_file")
+                .cloned()
+                .unwrap_or(Value::Null),
+            json!("metrics.json"),
+            i18n::ce_msg("EXECUTION_TIMESERIES_MISSING", lang),
+        );
+    }
+
+    let empty_vec = Vec::new();
+    let buckets = metrics_doc
+        .as_ref()
+        .and_then(|m| m["buckets"].as_array())
+        .unwrap_or(&empty_vec);
+    let summary = execution.get("summary").and_then(|v| v.as_object());
+
+    let (
+        actual_requests,
+        completed_iterations,
+        dropped_iterations,
+        http_failed,
+        biz_ok_reqs,
+        biz_fail_reqs,
+        biz_ok_iters,
+        biz_fail_iters,
+        peak_vus,
+        latency_ms,
+        timing_breakdown,
+        by_step,
+    ) = if let Some(sum) = summary {
+        let lat = validate_latency_dict(
+            sum.get("latency_ms").unwrap_or(&json!({"observed": 0})),
+            "execution.summary.latency_ms",
+        )?;
+        let tb = match sum.get("timing_breakdown_ms").and_then(|v| v.as_object()) {
+            Some(obj) => {
+                let mut m = Map::new();
+                for (phase, val) in obj {
+                    if val.is_object() {
+                        m.insert(
+                            phase.clone(),
+                            validate_latency_dict(val, &format!("timing_breakdown_ms.{phase}"))?,
+                        );
+                    }
+                }
+                Some(Value::Object(m))
+            }
+            None => None,
+        };
+        let mut steps_out = Vec::new();
+        if let Some(arr) = sum.get("by_step").and_then(|v| v.as_array()) {
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(so) = item.as_object() else { continue };
+                let Some(name) = so.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let st_lat = validate_latency_dict(
+                    so.get("latency_ms").unwrap_or(&json!({"observed": 0})),
+                    &format!("execution.summary.by_step[{idx}].latency_ms"),
+                )?;
+                let st_ttfb = match so.get("ttfb_ms").filter(|v| v.is_object()) {
+                    Some(v) => validate_latency_dict(
+                        v,
+                        &format!("execution.summary.by_step[{idx}].ttfb_ms"),
+                    )?,
+                    None => {
+                        json!({"observed": 0, "p50": Value::Null, "p95": Value::Null, "p99": Value::Null, "max": Value::Null})
+                    }
+                };
+                steps_out.push(json!({
+                    "name": name,
+                    "requests": so.get("requests").and_then(|v| v.as_i64()).unwrap_or(0),
+                    "request_share": so.get("request_share").cloned().unwrap_or(Value::Null),
+                    "http_failed": so.get("http_failed").and_then(|v| v.as_i64()).unwrap_or(0),
+                    "http_error_rate": so.get("http_error_rate").cloned().unwrap_or(Value::Null),
+                    "business_ok_requests": so.get("business_ok_requests").and_then(|v| v.as_i64()).unwrap_or(0),
+                    "business_failed_requests": so.get("business_failed_requests").and_then(|v| v.as_i64()).unwrap_or(0),
+                    "business_request_success_rate": so.get("business_request_success_rate").cloned().unwrap_or(Value::Null),
+                    "latency_ms": st_lat,
+                    "ttfb_ms": st_ttfb,
+                }));
+            }
+        }
+        (
+            sum.get("actual_requests")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            sum.get("completed_iterations")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            sum.get("dropped_iterations")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            sum.get("http_failed_requests")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            sum.get("business_ok_requests")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            sum.get("business_failed_requests")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            sum.get("business_ok_iterations")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            sum.get("business_failed_iterations")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            sum.get("peak_vus").and_then(|v| v.as_i64()),
+            lat,
+            tb,
+            steps_out,
+        )
+    } else {
+        let mut reqs = 0;
+        let mut iters = 0;
+        let mut dropped = 0;
+        let mut hf = 0;
+        let mut bok_r = 0;
+        let mut bfl_r = 0;
+        let mut bok_i = 0;
+        let mut bfl_i = 0;
+        let mut p_vus: Option<i64> = None;
+        let mut obs_lat = 0;
+        let mut p95_max: Option<f64> = None;
+        let mut max_max: Option<f64> = None;
+        for b in buckets {
+            reqs += b["requests"].as_i64().unwrap_or(0);
+            iters += b["iterations"].as_i64().unwrap_or(0);
+            dropped += b["dropped_iterations"].as_i64().unwrap_or(0);
+            hf += b["http_failed"].as_i64().unwrap_or(0);
+            bok_r += b["business_ok_requests"].as_i64().unwrap_or(0);
+            bfl_r += b["business_failed_requests"].as_i64().unwrap_or(0);
+            bok_i += b["business_ok_iterations"].as_i64().unwrap_or(0);
+            bfl_i += b["business_failed_iterations"].as_i64().unwrap_or(0);
+            if let Some(v) = b["peak_vus"].as_i64() {
+                p_vus = Some(p_vus.map_or(v, |m| m.max(v)));
+            }
+            obs_lat += b["latency_ms"]["observed"].as_i64().unwrap_or(0);
+            if let Some(v) = b["latency_ms"]["p95"].as_f64() {
+                p95_max = Some(p95_max.map_or(v, |m| m.max(v)));
+            }
+            if let Some(v) = b["latency_ms"]["max"].as_f64() {
+                max_max = Some(max_max.map_or(v, |m| m.max(v)));
+            }
+        }
+        (
+            reqs,
+            iters,
+            dropped,
+            hf,
+            bok_r,
+            bfl_r,
+            bok_i,
+            bfl_i,
+            p_vus,
+            json!({
+                "observed": obs_lat,
+                "p50": Value::Null,
+                "p95": p95_max,
+                "p99": Value::Null,
+                "max": max_max,
+            }),
+            None,
+            Vec::new(),
+        )
+    };
+
+    // Steady window
+    let mut steady_window = json!({
+        "valid": false,
+        "started_unix": Value::Null,
+        "ended_unix": Value::Null,
+        "duration_seconds": 0,
+    });
+    let mut steady_requests: i64 = 0;
+    let mut steady_iterations: i64 = 0;
+    let mut steady_biz_ok_reqs: i64 = 0;
+    let mut steady_rps: Option<f64> = None;
+    let mut steady_ips: Option<f64> = None;
+    let mut steady_biz_ok_rps: Option<f64> = None;
+    let mut arrival_ratio: Option<f64> = None;
+    let mut severe_under_bucket_ratio: Option<f64> = None;
+
+    if has_exec_timeseries {
+        if let (Some(ls), Some(le)) = (load_start, load_end) {
+            let trim = criteria["steady_trim_seconds"].as_i64().unwrap_or(0);
+            let active_start = buckets
+                .iter()
+                .find(|b| b["requests"].as_i64().unwrap_or(0) > 0)
+                .or_else(|| buckets.first())
+                .and_then(|b| b["ts"].as_i64())
+                .unwrap_or(ls);
+            let active_end = buckets
+                .iter()
+                .rev()
+                .find(|b| b["requests"].as_i64().unwrap_or(0) > 0)
+                .or_else(|| buckets.last())
+                .and_then(|b| b["ts"].as_i64())
+                .map(|t| t + 1)
+                .unwrap_or(le);
+            let s_start = active_start + trim;
+            let s_end = active_end - trim;
+            let s_dur = (s_end - s_start).max(0);
+            steady_window["started_unix"] = json!(s_start);
+            steady_window["ended_unix"] = json!(s_end);
+            steady_window["started_at"] = utc_iso(Some(s_start));
+            steady_window["ended_at"] = utc_iso(Some(s_end));
+            steady_window["duration_seconds"] = json!(s_dur);
+
+            let min_steady = criteria["min_steady_seconds"].as_i64().unwrap_or(10);
+            if s_dur >= min_steady && !matches!(exec_status, "dry-run" | "timeout") {
+                steady_window["valid"] = json!(true);
+                let mut by_ts: HashMap<i64, i64> = HashMap::new();
+                for b in buckets {
+                    let ts = b["ts"].as_i64().unwrap();
+                    by_ts.insert(ts, b["requests"].as_i64().unwrap_or(0));
+                    if ts >= s_start && ts < s_end {
+                        steady_requests += b["requests"].as_i64().unwrap_or(0);
+                        steady_iterations += b["iterations"].as_i64().unwrap_or(0);
+                        steady_biz_ok_reqs += b["business_ok_requests"].as_i64().unwrap_or(0);
+                    }
+                }
+                let s_dur_f = s_dur as f64;
+                let eff_dur = if trim == 0 {
+                    actual_duration
+                        .filter(|&d| d > 0.0)
+                        .map(|d| d.min(s_dur_f))
+                        .unwrap_or(s_dur_f)
+                } else {
+                    s_dur_f
+                };
+                steady_rps = Some(steady_requests as f64 / eff_dur);
+                steady_ips = Some(steady_iterations as f64 / eff_dur);
+                steady_biz_ok_rps = Some(steady_biz_ok_reqs as f64 / eff_dur);
+                arrival_ratio = Some(steady_rps.unwrap() / planned_rps as f64);
+                let severe_floor = planned_rps as f64 * 0.8;
+                let (check_start, check_end) =
+                    if trim == 0 && s_dur >= 4 && s_dur_f > eff_dur + 0.25 {
+                        (s_start + 1, s_end - 1)
+                    } else {
+                        (s_start, s_end)
+                    };
+                let check_span = (check_end - check_start).max(1) as f64;
+                let under_count = (check_start..check_end)
+                    .filter(|ts| (*by_ts.get(ts).unwrap_or(&0) as f64) < severe_floor)
+                    .count();
+                severe_under_bucket_ratio = Some(under_count as f64 / check_span);
+            } else {
+                gaps.insert("no_steady_window".into());
+                add_counterexample(
+                    &mut counterexamples,
+                    "NO_STEADY_WINDOW",
+                    "invalidates_bound",
+                    "steady_window.duration_seconds",
+                    json!(s_dur),
+                    json!(min_steady),
+                    i18n::ce_msg("NO_STEADY_WINDOW", lang),
+                );
+            }
+        }
+    }
+
+    // Generator headroom
+    let default_hr = json!({"source": "unavailable", "samples": []});
+    let headroom_doc = metrics_doc
+        .as_ref()
+        .map(|m| &m["generator_headroom"])
+        .unwrap_or(&default_hr);
+    let hr_source = headroom_doc["source"].as_str().unwrap_or("unavailable");
+    let hr_samples = headroom_doc["samples"].as_array().unwrap_or(&empty_vec);
+    let gen_cpu_peak = hr_samples
+        .iter()
+        .filter_map(|s| s["cpu_ratio"].as_f64())
+        .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.max(x))));
+    let gen_mem_peak = hr_samples
+        .iter()
+        .filter_map(|s| s["memory_ratio"].as_f64())
+        .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.max(x))));
+    if hr_samples.is_empty() {
+        gaps.insert("generator_headroom_missing".into());
+    }
+
+    let dropped_ratio = if planned_iterations > 0 {
+        dropped_iterations as f64 / planned_iterations as f64
+    } else {
+        0.0
+    };
+    let vu_utilization = peak_vus.map(|pv| pv as f64 / max_concurrency as f64);
+    let http_error_rate = if actual_requests > 0 {
+        Some(http_failed as f64 / actual_requests as f64)
+    } else {
+        None
+    };
+    let http_success_rate = if actual_requests > 0 {
+        Some((actual_requests - http_failed) as f64 / actual_requests as f64)
+    } else {
+        None
+    };
+    let biz_req_total = biz_ok_reqs + biz_fail_reqs;
+    let biz_iter_total = biz_ok_iters + biz_fail_iters;
+    let biz_req_rate = if biz_req_total > 0 {
+        Some(biz_ok_reqs as f64 / biz_req_total as f64)
+    } else {
+        None
+    };
+    let biz_iter_rate = if biz_iter_total > 0 {
+        Some(biz_ok_iters as f64 / biz_iter_total as f64)
+    } else {
+        None
+    };
+
+    // Service & dependency alignment
+    let (service_facts, recovery_facts, service_valid) = analyze_service(
+        service_doc.as_ref(),
+        load_start,
+        load_end,
+        &criteria,
+        &mut gaps,
+        &mut counterexamples,
+        lang,
+    );
+    let deps_facts = analyze_dependencies(
+        deps_doc.as_ref(),
+        load_start,
+        load_end,
+        &mut gaps,
+        &mut counterexamples,
+        lang,
+    );
+
+    let reason = execution.get("reason").and_then(|v| v.as_str());
+    let early_non_breach_stop = exec_status != "passed"
+        && (reason.is_some_and(|r| NON_BREACH_STOPS.contains(&r))
+            || matches!(exec_status, "timeout" | "dry-run"));
+    if exec_status != "passed" && reason != Some("process_exit") {
+        add_counterexample(
+            &mut counterexamples,
+            "EARLY_STOP",
+            if early_non_breach_stop {
+                "invalidates_bound"
+            } else {
+                "limits_conclusion"
+            },
+            "execution.reason",
+            execution.get("reason").cloned().unwrap_or(Value::Null),
+            json!("process_exit"),
+            i18n::ce_early_stop_msg(exec_status, reason.unwrap_or("None"), lang),
+        );
+    }
+
+    let mut generator_saturated = false;
+    let is_coarse_loadavg = hr_source == "posix-loadavg";
+    let max_gen_cpu = criteria["max_generator_cpu_ratio"].as_f64().unwrap();
+    let max_gen_mem = criteria["max_generator_memory_ratio"].as_f64().unwrap();
+    if let Some(gcp) = gen_cpu_peak {
+        if gcp >= max_gen_cpu {
+            if is_coarse_loadavg {
+                add_counterexample(
+                    &mut counterexamples,
+                    "GENERATOR_SATURATED",
+                    "limits_conclusion",
+                    "generator.cpu_ratio",
+                    round_val(Some(gcp), 4),
+                    json!(max_gen_cpu),
+                    i18n::ce_msg("GENERATOR_SATURATED_COARSE", lang),
+                );
+            } else {
+                generator_saturated = true;
+                add_counterexample(
+                    &mut counterexamples,
+                    "GENERATOR_SATURATED",
+                    "invalidates_bound",
+                    "generator.cpu_ratio",
+                    round_val(Some(gcp), 4),
+                    json!(max_gen_cpu),
+                    i18n::ce_msg("GENERATOR_SATURATED_CPU", lang),
+                );
+            }
+        }
+    }
+    if let Some(gmp) = gen_mem_peak {
+        if gmp >= max_gen_mem {
+            generator_saturated = true;
+            add_counterexample(
+                &mut counterexamples,
+                "GENERATOR_SATURATED",
+                "invalidates_bound",
+                "generator.memory_ratio",
+                round_val(Some(gmp), 4),
+                json!(max_gen_mem),
+                i18n::ce_msg("GENERATOR_SATURATED_MEM", lang),
+            );
+        }
+    }
+
+    let max_dropped_ratio = criteria["max_dropped_iteration_ratio"].as_f64().unwrap();
+    let min_arrival_ratio = criteria["min_arrival_ratio"].as_f64().unwrap();
+    let mut concurrency_capped = false;
+    if has_exec_timeseries
+        && vu_utilization.is_some_and(|u| u >= 1.0)
+        && (dropped_ratio > max_dropped_ratio
+            || arrival_ratio.is_some_and(|r| r < min_arrival_ratio))
+    {
+        concurrency_capped = true;
+        add_counterexample(
+            &mut counterexamples,
+            "CONCURRENCY_CAPPED",
+            "invalidates_bound",
+            "arrival.peak_vus",
+            json!({
+                "peak_vus": peak_vus,
+                "max_concurrency": max_concurrency,
+                "dropped": dropped_iterations,
+            }),
+            json!({"max_dropped_iteration_ratio": max_dropped_ratio}),
+            i18n::ce_msg("CONCURRENCY_CAPPED", lang),
+        );
+    }
+
+    let steady_valid = steady_window["valid"].as_bool().unwrap_or(false);
+    let mut arrival_shortfall = false;
+    if steady_valid && arrival_ratio.is_some_and(|r| r < min_arrival_ratio) {
+        arrival_shortfall = true;
+        add_counterexample(
+            &mut counterexamples,
+            "ARRIVAL_RATE_SHORTFALL",
+            "invalidates_bound",
+            "arrival.arrival_ratio",
+            round_val(arrival_ratio, 4),
+            json!(min_arrival_ratio),
+            i18n::ce_msg("ARRIVAL_RATE_SHORTFALL_RATIO", lang),
+        );
+    } else if dropped_ratio > max_dropped_ratio && has_exec_timeseries {
+        arrival_shortfall = true;
+        add_counterexample(
+            &mut counterexamples,
+            "ARRIVAL_RATE_SHORTFALL",
+            "invalidates_bound",
+            "arrival.dropped_iteration_ratio",
+            round_val(Some(dropped_ratio), 4),
+            json!(max_dropped_ratio),
+            i18n::ce_msg("ARRIVAL_RATE_SHORTFALL_DROPPED", lang),
+        );
+    }
+
+    let mut arrival_unstable = false;
+    if steady_valid && !arrival_shortfall && severe_under_bucket_ratio.is_some_and(|r| r > 0.2) {
+        arrival_unstable = true;
+        add_counterexample(
+            &mut counterexamples,
+            "ARRIVAL_RATE_UNSTABLE",
+            "invalidates_bound",
+            "arrival.severe_under_bucket_ratio",
+            round_val(severe_under_bucket_ratio, 4),
+            json!(0.2),
+            i18n::ce_msg("ARRIVAL_RATE_UNSTABLE", lang),
+        );
+    }
+
+    // L2 / L3 analysis
+    let exec_level = execution
+        .get("level")
+        .and_then(|v| v.as_str())
+        .unwrap_or("L1");
+    let is_l2 = matches!(exec_level, "L2" | "L3")
+        || execution.get("l2_lifecycle").is_some_and(|v| v.is_object());
+    let is_l3 = exec_level == "L3" || execution.get("l3_chain").is_some_and(|v| v.is_object());
+
+    let mut write_lifecycle: Option<Value> = None;
+    let mut chain_analysis: Option<Value> = None;
+    let mut misrouting_failed = false;
+    let mut late_cb_failed = false;
+    let mut trace_unavailable = false;
+    let mut terminal_breached = false;
+    let mut drain_incomplete = false;
+    let mut cleanup_failed = false;
+    let mut residue_detected = false;
+    let mut l2_mock_domains: Vec<String> = Vec::new();
+    let mut l3_mock_services: Vec<String> = Vec::new();
+    let mut l3_env_diffs: Vec<String> = Vec::new();
+
+    let min_biz_rate = criteria["min_business_success_rate"].as_f64().unwrap();
+
+    if is_l2 {
+        let empty_obj = json!({});
+        let raw_lc = execution
+            .get("l2_lifecycle")
+            .filter(|v| v.is_object())
+            .unwrap_or(&empty_obj);
+        let raw_l2m = summary
+            .and_then(|s| s.get("l2_metrics"))
+            .filter(|v| v.is_object())
+            .unwrap_or(&empty_obj);
+        let probe = raw_lc
+            .get("misrouting_probe")
+            .filter(|v| v.is_object())
+            .unwrap_or(&empty_obj);
+        let drain = raw_lc
+            .get("drain")
+            .filter(|v| v.is_object())
+            .unwrap_or(&empty_obj);
+        let cleanup = raw_lc
+            .get("cleanup")
+            .filter(|v| v.is_object())
+            .unwrap_or(&empty_obj);
+        let residue = raw_lc
+            .get("residue_check")
+            .filter(|v| v.is_object())
+            .unwrap_or(&empty_obj);
+        let iso_deps_val = raw_lc
+            .get("isolation_dependencies")
+            .filter(|v| v.is_object())
+            .or_else(|| {
+                execution
+                    .get("isolation")
+                    .and_then(|v| v.get("dependencies"))
+                    .filter(|v| v.is_object())
+            })
+            .unwrap_or(&empty_obj);
+        let mut iso_sorted = Map::new();
+        if let Some(m) = iso_deps_val.as_object() {
+            let btree: BTreeMap<&String, &Value> = m.iter().collect();
+            for (k, v) in btree {
+                iso_sorted.insert(k.clone(), v.clone());
+                if v.as_str() == Some("mock") {
+                    l2_mock_domains.push(k.clone());
+                }
+            }
+        }
+        let sub_rate = raw_l2m.get("submit_success_rate").and_then(|v| v.as_f64());
+        let term_rate = raw_l2m
+            .get("terminal_success_rate")
+            .and_then(|v| v.as_f64());
+        let sub_lat = match raw_l2m.get("submit_latency_ms").filter(|v| v.is_object()) {
+            Some(v) => validate_latency_dict(v, "l2_metrics.submit_latency_ms")?,
+            None => {
+                json!({"observed": 0, "p50": Value::Null, "p95": Value::Null, "p99": Value::Null, "max": Value::Null})
+            }
+        };
+        let comp_lat = match raw_l2m
+            .get("completion_latency_ms")
+            .filter(|v| v.is_object())
+        {
+            Some(v) => validate_latency_dict(v, "l2_metrics.completion_latency_ms")?,
+            None => {
+                json!({"observed": 0, "p50": Value::Null, "p95": Value::Null, "p99": Value::Null, "max": Value::Null})
+            }
+        };
+
+        write_lifecycle = Some(json!({
+            "submit_ok": raw_l2m.get("submit_ok").and_then(|v| v.as_i64()).unwrap_or(0),
+            "submit_failed": raw_l2m.get("submit_failed").and_then(|v| v.as_i64()).unwrap_or(0),
+            "submit_success_rate": round_val(sub_rate, 4),
+            "terminal_ok": raw_l2m.get("terminal_ok").and_then(|v| v.as_i64()).unwrap_or(0),
+            "terminal_failed": raw_l2m.get("terminal_failed").and_then(|v| v.as_i64()).unwrap_or(0),
+            "terminal_success_rate": round_val(term_rate, 4),
+            "submit_latency_ms": sub_lat,
+            "completion_latency_ms": comp_lat,
+            "misrouting_probe": probe,
+            "drain": drain,
+            "cleanup": cleanup,
+            "residue_check": residue,
+            "isolation_dependencies": iso_sorted,
+        }));
+
+        if reason == Some("misrouting_probe_failed") || probe.get("passed") == Some(&json!(false)) {
+            misrouting_failed = true;
+            gaps.insert("misrouting_probe_failed".into());
+            add_counterexample(
+                &mut counterexamples,
+                "MISROUTING_PROBE_FAILED",
+                "invalidates_bound",
+                "l2_lifecycle.misrouting_probe",
+                probe.get("status").cloned().unwrap_or(Value::Null),
+                probe
+                    .get("expected_statuses")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                i18n::ce_msg("MISROUTING_PROBE_FAILED", lang),
+            );
+        }
+        if reason == Some("terminal_failure_rate") || term_rate.is_some_and(|r| r < min_biz_rate) {
+            terminal_breached = true;
+            if sub_rate.map_or(true, |r| r >= min_biz_rate) {
+                add_counterexample(
+                    &mut counterexamples,
+                    "SUBMIT_OK_TERMINAL_FAILED",
+                    "invalidates_bound",
+                    "l2_metrics.terminal_success_rate",
+                    round_val(term_rate, 4),
+                    json!(min_biz_rate),
+                    i18n::ce_msg("SUBMIT_OK_TERMINAL_FAILED", lang),
+                );
+            }
+        }
+        if drain.get("drained_cleanly") == Some(&json!(false)) {
+            drain_incomplete = true;
+            gaps.insert("drain_incomplete".into());
+            add_counterexample(
+                &mut counterexamples,
+                "DRAIN_INCOMPLETE",
+                "invalidates_bound",
+                "l2_lifecycle.drain.drained_cleanly",
+                json!(false),
+                json!(true),
+                i18n::ce_msg("DRAIN_INCOMPLETE", lang),
+            );
+        }
+        if cleanup
+            .get("attempted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && !cleanup
+                .get("passed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            cleanup_failed = true;
+            gaps.insert("cleanup_failed".into());
+            add_counterexample(
+                &mut counterexamples,
+                "CLEANUP_FAILED",
+                "invalidates_bound",
+                "l2_lifecycle.cleanup.status",
+                cleanup.get("status").cloned().unwrap_or(Value::Null),
+                cleanup
+                    .get("expected_statuses")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                i18n::ce_msg("CLEANUP_FAILED", lang),
+            );
+        }
+        if residue
+            .get("attempted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && !residue
+                .get("passed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            residue_detected = true;
+            gaps.insert("residue_detected".into());
+            add_counterexample(
+                &mut counterexamples,
+                "RESIDUE_DETECTED",
+                "invalidates_bound",
+                "l2_lifecycle.residue_check.remaining",
+                residue.get("remaining").cloned().unwrap_or(Value::Null),
+                json!(0),
+                i18n::ce_msg("RESIDUE_DETECTED", lang),
+            );
+        }
+        if !l2_mock_domains.is_empty() {
+            gaps.insert("isolation_mock_dependency".into());
+            add_counterexample(
+                &mut counterexamples,
+                "ISOLATED_MOCK_DEPENDENCY",
+                "limits_conclusion",
+                "isolation.dependencies",
+                json!(l2_mock_domains),
+                json!("isolated"),
+                i18n::ce_iso_mock_msg(&l2_mock_domains.join(", "), lang),
+            );
+        }
+    }
+
+    if is_l3 {
+        let empty_obj = json!({});
+        let raw_ch = execution
+            .get("l3_chain")
+            .filter(|v| v.is_object())
+            .unwrap_or(&empty_obj);
+        let ch_svcs_raw = raw_ch
+            .get("services")
+            .and_then(|v| v.as_array())
+            .or_else(|| {
+                execution
+                    .get("chain")
+                    .and_then(|v| v.get("services"))
+                    .and_then(|v| v.as_array())
+            });
+        let ch_svcs: Vec<Value> = ch_svcs_raw
+            .map(|a| {
+                a.iter()
+                    .filter(|s| s.is_object() && s.get("name").and_then(|v| v.as_str()).is_some())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let svc_meta: HashMap<String, &Value> = ch_svcs
+            .iter()
+            .filter_map(|s| s["name"].as_str().map(|n| (n.to_string(), s)))
+            .collect();
+        let diffs_raw = raw_ch
+            .get("environment_diffs")
+            .and_then(|v| v.as_array())
+            .or_else(|| {
+                execution
+                    .get("chain")
+                    .and_then(|v| v.get("environment_diffs"))
+                    .and_then(|v| v.as_array())
+            });
+        if let Some(arr) = diffs_raw {
+            for d in arr {
+                if let Some(s) = d.as_str() {
+                    if !s.trim().is_empty() {
+                        l3_env_diffs.push(s.to_string());
+                    }
+                }
+            }
+        }
+        let late_probe = raw_ch
+            .get("late_callback_probe")
+            .filter(|v| v.is_object())
+            .unwrap_or(&empty_obj);
+        let trace_coll = raw_ch
+            .get("trace_collection")
+            .filter(|v| v.is_object())
+            .unwrap_or(&empty_obj);
+        let traces: Vec<&Value> = raw_ch
+            .get("traces")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter(|t| t.is_object()).collect())
+            .unwrap_or_default();
+
+        let mut hop_durations: HashMap<(String, String), Vec<f64>> = HashMap::new();
+        let mut hop_errors: HashMap<(String, String), i64> = HashMap::new();
+        let mut hop_counts: HashMap<(String, String), i64> = HashMap::new();
+        let mut total_retries: i64 = 0;
+        let mut dup_deliveries: i64 = 0;
+        let mut late_cb_rejected: i64 = 0;
+        let mut marker_missing_rejected: i64 = 0;
+        let mut consumer_restarts: i64 = 0;
+        let mut completed_traces: i64 = 0;
+        let mut failed_traces: i64 = 0;
+        let mut e2e_samples: Vec<f64> = Vec::new();
+
+        for tr in &traces {
+            let st = tr
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_lowercase();
+            if matches!(st.as_str(), "completed" | "ok" | "done") {
+                completed_traces += 1;
+            } else if matches!(
+                st.as_str(),
+                "failed" | "error" | "timed_out" | "timeout" | "cancelled"
+            ) {
+                failed_traces += 1;
+            }
+            if let Some(t_ms) = tr.get("total_ms").and_then(|v| v.as_f64()) {
+                if t_ms >= 0.0 {
+                    e2e_samples.push(t_ms);
+                }
+            }
+            total_retries += tr.get("retries").and_then(|v| v.as_i64()).unwrap_or(0);
+            dup_deliveries += tr
+                .get("duplicate_deliveries")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            late_cb_rejected += tr
+                .get("late_callbacks_rejected")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            marker_missing_rejected += tr
+                .get("marker_missing_rejected")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            consumer_restarts += tr
+                .get("consumer_restarts")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if let Some(hops) = tr.get("hops").and_then(|v| v.as_array()) {
+                for hop in hops {
+                    let Some(svc_name) = hop.get("service").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let kind = hop
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("http")
+                        .to_string();
+                    let key = (svc_name.to_string(), kind);
+                    *hop_counts.entry(key.clone()).or_insert(0) += 1;
+                    if let Some(dur) = hop.get("duration_ms").and_then(|v| v.as_f64()) {
+                        if dur >= 0.0 {
+                            hop_durations.entry(key.clone()).or_default().push(dur);
+                        }
+                    }
+                    let h_st = hop
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ok")
+                        .to_lowercase();
+                    if !matches!(h_st.as_str(), "ok" | "completed" | "done" | "success") {
+                        *hop_errors.entry(key).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let mut hop_rows: Vec<Value> = Vec::new();
+        let mut p95_sum = 0.0;
+        for ((svc_name, kind), count) in &hop_counts {
+            let durs = hop_durations
+                .get(&(svc_name.clone(), kind.clone()))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let p95 = pct_ms(durs, 0.95);
+            if let Some(p) = p95 {
+                p95_sum += p;
+            }
+            let max_d = durs
+                .iter()
+                .copied()
+                .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.max(x))));
+            let meta = svc_meta.get(svc_name);
+            hop_rows.push(json!({
+                "service": svc_name,
+                "kind": kind,
+                "role": meta.and_then(|m| m.get("role")).and_then(|v| v.as_str()).unwrap_or("service"),
+                "mode": meta.and_then(|m| m.get("mode")).and_then(|v| v.as_str()).unwrap_or("real_isolated"),
+                "revision": meta.and_then(|m| m.get("revision")).and_then(|v| v.as_str()).unwrap_or("unknown"),
+                "observed_hops": count,
+                "error_count": hop_errors.get(&(svc_name.clone(), kind.clone())).copied().unwrap_or(0),
+                "p50_ms": pct_ms(durs, 0.50),
+                "p95_ms": p95,
+                "max_ms": round_f64(max_d, 3),
+                "share_of_e2e": Value::Null,
+            }));
+        }
+        for row in &mut hop_rows {
+            if p95_sum > 0.0 {
+                if let Some(p) = row["p95_ms"].as_f64() {
+                    row["share_of_e2e"] = round_val(Some(p / p95_sum), 4);
+                }
+            }
+        }
+        hop_rows.sort_by(|a, b| {
+            let pa = a["p95_ms"].as_f64().unwrap_or(-1.0);
+            let pb = b["p95_ms"].as_f64().unwrap_or(-1.0);
+            pb.total_cmp(&pa)
+                .then_with(|| a["service"].as_str().cmp(&b["service"].as_str()))
+        });
+        let bottleneck_hop = hop_rows.first().cloned().unwrap_or(Value::Null);
+        let e2e_max = e2e_samples
+            .iter()
+            .copied()
+            .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.max(x))));
+
+        chain_analysis = Some(json!({
+            "services": ch_svcs,
+            "environment_diffs": l3_env_diffs,
+            "late_callback_probe": late_probe,
+            "trace_collection": trace_coll,
+            "total_traces": traces.len(),
+            "completed_traces": completed_traces,
+            "failed_traces": failed_traces,
+            "e2e_latency_ms": {
+                "observed": e2e_samples.len(),
+                "p50": pct_ms(&e2e_samples, 0.50),
+                "p95": pct_ms(&e2e_samples, 0.95),
+                "p99": pct_ms(&e2e_samples, 0.99),
+                "max": round_f64(e2e_max, 3),
+            },
+            "resilience": {
+                "total_retries": total_retries,
+                "duplicate_deliveries": dup_deliveries,
+                "late_callbacks_rejected": late_cb_rejected,
+                "marker_missing_rejected": marker_missing_rejected,
+                "consumer_restarts": consumer_restarts,
+            },
+            "hops": hop_rows,
+            "bottleneck_hop": bottleneck_hop,
+        }));
+
+        if reason == Some("late_callback_probe_failed")
+            || (late_probe
+                .get("attempted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && late_probe.get("passed") == Some(&json!(false)))
+        {
+            late_cb_failed = true;
+            gaps.insert("late_callback_probe_failed".into());
+            add_counterexample(
+                &mut counterexamples,
+                "LATE_CALLBACK_PROBE_FAILED",
+                "invalidates_bound",
+                "l3_chain.late_callback_probe",
+                late_probe.get("status").cloned().unwrap_or(Value::Null),
+                late_probe
+                    .get("expected_statuses")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                i18n::ce_msg("LATE_CALLBACK_PROBE_FAILED", lang),
+            );
+        }
+        if !misrouting_failed
+            && !late_cb_failed
+            && !trace_coll
+                .get("passed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            trace_unavailable = true;
+            gaps.insert("chain_trace_unavailable".into());
+            add_counterexample(
+                &mut counterexamples,
+                "CHAIN_TRACE_UNAVAILABLE",
+                "invalidates_bound",
+                "l3_chain.trace_collection",
+                trace_coll
+                    .get("trace_count")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                json!(">= 1 correlated trace"),
+                i18n::ce_msg("CHAIN_TRACE_UNAVAILABLE", lang),
+            );
+        }
+        if !traces.is_empty() && (total_retries as f64 / traces.len() as f64) > 0.20 {
+            add_counterexample(
+                &mut counterexamples,
+                "CHAIN_RETRY_AMPLIFICATION",
+                if failed_traces > 0 {
+                    "invalidates_bound"
+                } else {
+                    "limits_conclusion"
+                },
+                "l3_chain.resilience.total_retries",
+                json!(total_retries),
+                json!(format!("<= 20% of {} traces", traces.len())),
+                i18n::ce_chain_retry_msg(traces.len(), total_retries, lang),
+            );
+        }
+        let mut mock_s: Vec<String> = ch_svcs
+            .iter()
+            .filter(|s| s.get("mode").and_then(|v| v.as_str()) == Some("mock"))
+            .filter_map(|s| s.get("name").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        mock_s.sort();
+        l3_mock_services = mock_s;
+        if !l3_mock_services.is_empty() || !l3_env_diffs.is_empty() {
+            gaps.insert("chain_mock_or_env_diff".into());
+            add_counterexample(
+                &mut counterexamples,
+                "CHAIN_MOCK_BOUNDARY",
+                "limits_conclusion",
+                "l3_chain.services",
+                json!({"mock_services": l3_mock_services, "environment_diffs": l3_env_diffs}),
+                json!("full real isolated production parity"),
+                i18n::ce_chain_mock_boundary_msg(&l3_mock_services, l3_env_diffs.len(), lang),
+            );
+        }
+    }
+
+    let max_http_err = criteria["max_http_error_rate"].as_f64().unwrap();
+    let max_p95 = criteria["max_p95_latency_ms"].as_f64();
+    let p95_ms = latency_ms["p95"].as_f64();
+
+    let http_breached =
+        reason == Some("error_rate") || http_error_rate.is_some_and(|r| r > max_http_err);
+    let business_breached = biz_req_rate.is_some_and(|r| r < min_biz_rate)
+        || biz_iter_rate.is_some_and(|r| r < min_biz_rate);
+    let latency_breached = reason == Some("latency_p95")
+        || matches!((max_p95, p95_ms), (Some(lim), Some(p)) if p > lim);
+
+    if business_breached && !http_breached {
+        add_counterexample(
+            &mut counterexamples,
+            "HTTP_OK_BUSINESS_FAILED",
+            "invalidates_bound",
+            "business.request_success_rate",
+            round_val(biz_req_rate, 4),
+            json!(min_biz_rate),
+            i18n::ce_msg("HTTP_OK_BUSINESS_FAILED", lang),
+        );
+    }
+
+    let hard_invalid =
+        generator_saturated || concurrency_capped || misrouting_failed || late_cb_failed;
+    let soft_invalid = arrival_shortfall || arrival_unstable;
+    let l2_breached = terminal_breached
+        || drain_incomplete
+        || cleanup_failed
+        || residue_detected
+        || trace_unavailable;
+    let breached = http_breached
+        || business_breached
+        || latency_breached
+        || l2_breached
+        || (exec_status == "failed" && reason == Some("process_exit") && !soft_invalid);
+
+    let verdict = if hard_invalid {
+        "invalid_measurement"
+    } else if !has_exec_timeseries || early_non_breach_stop {
+        "inconclusive"
+    } else if breached {
+        for item in &mut counterexamples {
+            if matches!(
+                item["code"].as_str(),
+                Some("ARRIVAL_RATE_SHORTFALL" | "ARRIVAL_RATE_UNSTABLE")
+            ) {
+                item["severity"] = json!("limits_conclusion");
+            }
+        }
+        "threshold_breached"
+    } else if soft_invalid {
+        "invalid_measurement"
+    } else if !steady_valid || !service_valid {
+        "inconclusive"
+    } else {
+        "verified_lower_bound"
+    };
+
+    // Timing shares
+    let mut connect_tls_p95_ms: Option<f64> = None;
+    let mut ttfb_p50_ms: Option<f64> = None;
+    let mut ttfb_p95_ms: Option<f64> = None;
+    let mut receiving_p95_ms: Option<f64> = None;
+    let mut connect_tls_share: Option<f64> = None;
+    let mut ttfb_share: Option<f64> = None;
+    let mut receiving_share: Option<f64> = None;
+
+    if let (Some(tb), Some(p95)) = (timing_breakdown.as_ref(), p95_ms) {
+        if p95 > 0.0 {
+            let b_p95 = tb.get("blocked").and_then(|v| v["p95"].as_f64());
+            let c_p95 = tb.get("connecting").and_then(|v| v["p95"].as_f64());
+            let t_p95 = tb.get("tls_handshaking").and_then(|v| v["p95"].as_f64());
+            let w_p50 = tb.get("waiting").and_then(|v| v["p50"].as_f64());
+            let w_p95 = tb.get("waiting").and_then(|v| v["p95"].as_f64());
+            let r_p95 = tb.get("receiving").and_then(|v| v["p95"].as_f64());
+            if b_p95.is_some() || c_p95.is_some() || t_p95.is_some() {
+                let conn = b_p95.unwrap_or(0.0) + c_p95.unwrap_or(0.0) + t_p95.unwrap_or(0.0);
+                connect_tls_p95_ms = round_f64(Some(conn), 3);
+                connect_tls_share = round_f64(Some((conn / p95).min(1.0)), 4);
+            }
+            if let Some(w50) = w_p50 {
+                ttfb_p50_ms = round_f64(Some(w50), 3);
+            }
+            if let Some(w) = w_p95 {
+                ttfb_p95_ms = round_f64(Some(w), 3);
+                ttfb_share = round_f64(Some((w / p95).min(1.0)), 4);
+            }
+            if let Some(r) = r_p95 {
+                receiving_p95_ms = round_f64(Some(r), 3);
+                receiving_share = round_f64(Some((r / p95).min(1.0)), 4);
+            }
+        }
+    }
+
+    let svc_diag = service_facts.get("diagnostics");
+    let throttle_peak = svc_diag.and_then(|d| d["cpu_throttling_peak"].as_f64());
+    let net_drops_peak = svc_diag.and_then(|d| d["network_drops_peak"].as_f64());
+    let restarts_delta = svc_diag.and_then(|d| d["restarts_delta"].as_f64());
+    let node_cpu_peak = svc_diag.and_then(|d| d["host_node_cpu_peak"].as_f64());
+    let host_node_count = svc_diag
+        .and_then(|d| d["host_node_count"].as_i64())
+        .unwrap_or(0);
+    let hikari_pending = svc_diag.and_then(|d| d["hikaricp_pending_peak"].as_f64());
+    let hikari_active_ratio = svc_diag.and_then(|d| d["hikaricp_active_ratio_peak"].as_f64());
+    let gc_pause_peak = svc_diag.and_then(|d| d["jvm_gc_pause_peak"].as_f64());
+    let threads_blocked = svc_diag.and_then(|d| d["jvm_threads_blocked_peak"].as_f64());
+    let threads_waiting = svc_diag.and_then(|d| d["jvm_threads_waiting_peak"].as_f64());
+    let server_http_avg_ms = svc_diag.and_then(|d| d["server_http_avg_ms_peak"].as_f64());
+    let mut missing_caps: Vec<String> = svc_diag
+        .and_then(|d| d["capability_coverage"].as_object())
+        .map(|m| {
+            m.iter()
+                .filter(|(_, v)| !v.as_bool().unwrap_or(false))
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    missing_caps.sort();
+
+    let service_cpu_ratio = service_facts["metrics"]
+        .get("cpu")
+        .and_then(|v| v["peak_ratio_of_limit"].as_f64());
+    let service_mem_ratio = service_facts["metrics"]
+        .get("memory")
+        .and_then(|v| v["peak_ratio_of_limit"].as_f64());
+    let max_svc_cpu = criteria["max_service_cpu_limit_ratio"].as_f64().unwrap();
+    let max_svc_mem = criteria["max_service_memory_limit_ratio"].as_f64().unwrap();
+    let oom_detected = service_facts["oom_detected"].as_bool().unwrap_or(false);
+
+    let service_saturated = service_cpu_ratio.is_some_and(|r| r >= max_svc_cpu)
+        || service_mem_ratio.is_some_and(|r| r >= max_svc_mem)
+        || oom_detected;
+    let pod_throttled = throttle_peak.is_some_and(|v| v >= 0.25);
+    let pod_restarted = restarts_delta.is_some_and(|v| v > 0.0);
+    let pod_net_dropped = net_drops_peak.is_some_and(|v| v > 0.0);
+    let node_saturated = node_cpu_peak.is_some_and(|v| v >= 0.85);
+    let hikari_blocked = hikari_pending.is_some_and(|v| v > 0.0);
+    let gc_stalled = gc_pause_peak.is_some_and(|v| v >= 0.10);
+    let jvm_locked = threads_blocked.is_some_and(|v| v > 0.0);
+    let min_fast_step_ttfb_p50 = if by_step.len() >= 2 {
+        by_step
+            .iter()
+            .filter(|s| s["requests"].as_i64().unwrap_or(0) >= 5)
+            .filter_map(|s| s.pointer("/ttfb_ms/p50").and_then(|v| v.as_f64()))
+            .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.min(x))))
+    } else {
+        None
+    };
+    let fast_sibling_rules_out_ingress = matches!(
+        (min_fast_step_ttfb_p50, server_http_avg_ms),
+        (Some(fast_p50), Some(srv)) if fast_p50 < 100.0 && fast_p50 <= srv * 1.5
+    );
+    let ingress_queued = !fast_sibling_rules_out_ingress
+        && match (server_http_avg_ms, ttfb_p50_ms, ttfb_p95_ms) {
+            (Some(srv), Some(p50), _) => p50 > 200.0 && srv < p50 * 0.25,
+            (Some(srv), None, Some(p95)) => p95 > 400.0 && srv < p95 * 0.15,
+            _ => false,
+        };
+    let timing_shares = json!({
+        "connect_tls_p95_ms": connect_tls_p95_ms,
+        "ttfb_p50_ms": ttfb_p50_ms,
+        "ttfb_p95_ms": ttfb_p95_ms,
+        "receiving_p95_ms": receiving_p95_ms,
+        "connect_tls_share": connect_tls_share,
+        "ttfb_share": ttfb_share,
+        "receiving_share": receiving_share,
+        "ingress_queued": ingress_queued,
+    });
+    let hikari_healthy =
+        hikari_pending == Some(0.0) && hikari_active_ratio.is_some_and(|r| r < 0.6);
+    let runtime_ruled_out =
+        hikari_healthy && gc_pause_peak.is_some() && !gc_stalled && threads_blocked == Some(0.0);
+    let conn_tls_heavy = connect_tls_share.is_some_and(|s| s >= 0.30);
+    let transfer_heavy = receiving_share.is_some_and(|s| s >= 0.30);
+    let ttfb_dominant = ttfb_share.is_some_and(|s| s >= 0.65);
+
+    let mut degraded_deps = Vec::new();
+    if let Some(items) = deps_facts["items"].as_array() {
+        for dep in items {
+            let err_peak = dep["metrics"]
+                .get("error_rate")
+                .and_then(|v| v["peak"].as_f64());
+            let sat_peak = dep["metrics"]
+                .get("saturation")
+                .and_then(|v| v["peak"].as_f64());
+            let lat_peak = dep["metrics"]
+                .get("latency_p95_ms")
+                .and_then(|v| v["peak"].as_f64());
+            let lat_pre = dep["pre_window"]
+                .get("latency_p95_ms")
+                .and_then(|v| v["mean"].as_f64());
+            let lat_spike = matches!((lat_peak, lat_pre), (Some(lp), Some(pre)) if pre > 0.0 && lp >= pre * 2.0);
+            if err_peak.is_some_and(|e| e > 0.0) || sat_peak.is_some_and(|s| s >= 0.85) || lat_spike
+            {
+                degraded_deps.push(json!({
+                    "name": dep["name"],
+                    "kind": dep["kind"],
+                    "error_rate_peak": err_peak,
+                    "saturation_peak": sat_peak,
+                    "latency_p95_ms_peak": lat_peak,
+                }));
+            }
+        }
+    }
+
+    // 6-layer elimination audit
+    let gen_status = if generator_saturated || concurrency_capped {
+        "suspect"
+    } else if !hr_samples.is_empty() || vu_utilization.is_some_and(|u| u < 0.85) {
+        "cleared"
+    } else {
+        "unknown"
+    };
+    let net_status = if pod_net_dropped || conn_tls_heavy {
+        "suspect"
+    } else if connect_tls_share.is_some() {
+        "cleared"
+    } else {
+        "unknown"
+    };
+    let transfer_status = if transfer_heavy {
+        "suspect"
+    } else if receiving_share.is_some() {
+        "cleared"
+    } else {
+        "unknown"
+    };
+    let pod_status = if service_saturated || pod_throttled || pod_restarted {
+        "suspect"
+    } else if service_facts["status"].as_str() == Some("aligned") {
+        "cleared"
+    } else {
+        "unknown"
+    };
+    let node_status = if node_saturated {
+        "suspect"
+    } else if node_cpu_peak.is_some() {
+        "cleared"
+    } else {
+        "unknown"
+    };
+    let app_dep_status =
+        if !degraded_deps.is_empty() || hikari_blocked || gc_stalled || (breached && ttfb_dominant)
+        {
+            "suspect"
+        } else if !missing_caps.is_empty() || deps_doc.is_none() {
+            "blind_spot"
+        } else {
+            "cleared"
+        };
+
+    let has_partial_pod = service_cpu_ratio.is_some() || service_mem_ratio.is_some();
+    let peak_vus_txt = peak_vus.map_or_else(|| "None".into(), |v| v.to_string());
+    let gen_cpu_s = fmt_pct(gen_cpu_peak, lang);
+    let conn_ms_s = fmt_ms(connect_tls_p95_ms, lang);
+    let conn_sh_s = fmt_pct(connect_tls_share, lang);
+    let net_drops_s = fmt_cnt(net_drops_peak, lang);
+    let recv_ms_s = fmt_ms(receiving_p95_ms, lang);
+    let recv_sh_s = fmt_pct(receiving_share, lang);
+    let cpu_rat_s = fmt_pct(service_cpu_ratio, lang);
+    let mem_rat_s = fmt_pct(service_mem_ratio, lang);
+    let thr_s = fmt_pct(throttle_peak, lang);
+    let rst_s = fmt_cnt(restarts_delta, lang);
+    let node_cpu_s = fmt_pct(node_cpu_peak, lang);
+    let ttfb_ms_s = fmt_ms(ttfb_p95_ms, lang);
+    let ttfb_sh_s = fmt_pct(ttfb_share, lang);
+    let srv_avg_s = fmt_ms(server_http_avg_ms, lang);
+    let hik_act_s = fmt_pct(hikari_active_ratio, lang);
+    let hik_pnd_s = fmt_cnt(hikari_pending, lang);
+    let gc_s = fmt_pct(gc_pause_peak, lang);
+    let blk_s = fmt_cnt(threads_blocked, lang);
+    let wait_s = fmt_cnt(threads_waiting, lang);
+
+    let make_layer = |layer: &str, status: &str| -> Value {
+        json!({
+            "layer": layer,
+            "status": status,
+            "evidence": i18n::layer_evidence(
+                layer, lang, &peak_vus_txt, max_concurrency, dropped_iterations,
+                &gen_cpu_s, hr_source, &conn_ms_s, &conn_sh_s, &net_drops_s,
+                &recv_ms_s, &recv_sh_s, &cpu_rat_s, &mem_rat_s, &thr_s, &rst_s,
+                &node_cpu_s, host_node_count, &ttfb_ms_s, &ttfb_sh_s, &srv_avg_s,
+                &hik_act_s, &hik_pnd_s, &gc_s, &blk_s, &wait_s, &missing_caps,
+            ),
+            "summary": i18n::layer_summary(layer, status, has_partial_pod, &missing_caps, lang),
+        })
+    };
+
+    let layer_audit = vec![
+        make_layer("generator", gen_status),
+        make_layer("network_tls", net_status),
+        make_layer("payload_transfer", transfer_status),
+        make_layer("pod_resources", pod_status),
+        make_layer("host_node", node_status),
+        make_layer("app_runtime_and_dependencies", app_dep_status),
+    ];
+
+    // Hypotheses
+    if generator_saturated || concurrency_capped {
+        hypotheses.push(json!({
+            "code": "GENERATOR_BOTTLENECK",
+            "confidence": "high",
+            "summary": i18n::hyp_summary("GENERATOR_BOTTLENECK", lang),
+            "supporting_evidence": [
+                format!("peak_vus={peak_vus_txt}/{max_concurrency}"),
+                format!("dropped_iterations={dropped_iterations}"),
+                format!("generator_cpu_peak={}", fmt_opt_str(&round_val(gen_cpu_peak, 4))),
+            ],
+            "missing_evidence": if hr_samples.is_empty() { vec![i18n::hyp_missing_evidence("gen_headroom", lang)] } else { vec![] },
+        }));
+    }
+    if pod_throttled {
+        hypotheses.push(json!({
+            "code": "CONTAINER_CPU_THROTTLING",
+            "confidence": "high",
+            "summary": i18n::hyp_summary("CONTAINER_CPU_THROTTLING", lang),
+            "supporting_evidence": [format!("cpu_throttling_peak={}", throttle_peak.unwrap())],
+            "missing_evidence": [i18n::hyp_missing_evidence("cpu_limit_threads", lang)],
+        }));
+    }
+    if node_saturated {
+        hypotheses.push(json!({
+            "code": "NODE_NOISY_NEIGHBOR",
+            "confidence": "high",
+            "summary": i18n::hyp_summary("NODE_NOISY_NEIGHBOR", lang),
+            "supporting_evidence": [format!("host_node_cpu_peak={}", node_cpu_peak.unwrap())],
+            "missing_evidence": [i18n::hyp_missing_evidence("node_steal", lang)],
+        }));
+    }
+    if hikari_blocked {
+        hypotheses.push(json!({
+            "code": "CONNECTION_POOL_EXHAUSTION",
+            "confidence": "high",
+            "summary": i18n::hyp_summary("CONNECTION_POOL_EXHAUSTION", lang),
+            "supporting_evidence": [format!("hikaricp_pending_peak={}", hikari_pending.unwrap())],
+            "missing_evidence": [i18n::hyp_missing_evidence("db_slow_query", lang)],
+        }));
+    }
+    if gc_stalled {
+        hypotheses.push(json!({
+            "code": "JVM_GC_STALL",
+            "confidence": "high",
+            "summary": i18n::hyp_summary("JVM_GC_STALL", lang),
+            "supporting_evidence": [format!("jvm_gc_pause_peak={}", gc_pause_peak.unwrap())],
+            "missing_evidence": [i18n::hyp_missing_evidence("gc_logs", lang)],
+        }));
+    }
+    if jvm_locked {
+        hypotheses.push(json!({
+            "code": "JVM_LOCK_CONTENTION",
+            "confidence": "high",
+            "summary": i18n::hyp_summary("JVM_LOCK_CONTENTION", lang),
+            "supporting_evidence": [format!("jvm_threads_blocked_peak={}", threads_blocked.unwrap())],
+            "missing_evidence": [i18n::hyp_missing_evidence("jstack", lang)],
+        }));
+    }
+    if ingress_queued {
+        let ingress_conf = if missing_caps.iter().any(|c| c == "ingress") {
+            "medium"
+        } else {
+            "high"
+        };
+        let mut ev = Vec::new();
+        if let Some(p50) = ttfb_p50_ms {
+            ev.push(format!("ttfb_p50_ms={p50}"));
+        }
+        if let Some(p95) = ttfb_p95_ms {
+            ev.push(format!("ttfb_p95_ms={p95}"));
+        }
+        ev.push(format!(
+            "server_http_avg_ms={}",
+            server_http_avg_ms.unwrap()
+        ));
+        hypotheses.push(json!({
+            "code": "INGRESS_OR_GATEWAY_QUEUEING",
+            "confidence": ingress_conf,
+            "summary": i18n::hyp_summary("INGRESS_OR_GATEWAY_QUEUEING", lang),
+            "supporting_evidence": ev,
+            "missing_evidence": [i18n::hyp_missing_evidence("ingress_upstream", lang)],
+        }));
+    }
+    if pod_net_dropped || conn_tls_heavy {
+        hypotheses.push(json!({
+            "code": "NETWORK_OR_TLS_BOTTLENECK",
+            "confidence": "medium",
+            "summary": i18n::hyp_summary("NETWORK_OR_TLS_BOTTLENECK", lang),
+            "supporting_evidence": [
+                format!("connect_tls_share={}", fmt_opt_str(&json!(connect_tls_share))),
+                format!("network_drops_peak={}", fmt_opt_str(&json!(net_drops_peak))),
+            ],
+            "missing_evidence": [i18n::hyp_missing_evidence("keepalive_cfg", lang)],
+        }));
+    }
+    if !degraded_deps.is_empty() {
+        let ev: Vec<String> = degraded_deps
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}({}): err={}, sat={}, p95={}ms",
+                    d["name"].as_str().unwrap_or(""),
+                    d["kind"].as_str().unwrap_or(""),
+                    fmt_opt_str(&d["error_rate_peak"]),
+                    fmt_opt_str(&d["saturation_peak"]),
+                    fmt_opt_str(&d["latency_p95_ms_peak"]),
+                )
+            })
+            .collect();
+        hypotheses.push(json!({
+            "code": "DEPENDENCY_BOTTLENECK",
+            "confidence": if business_breached || http_breached || latency_breached { "high" } else { "medium" },
+            "summary": i18n::hyp_summary("DEPENDENCY_BOTTLENECK", lang),
+            "supporting_evidence": ev,
+            "missing_evidence": [i18n::hyp_missing_evidence("dep_logs", lang)],
+        }));
+    }
+    if service_saturated {
+        hypotheses.push(json!({
+            "code": "SERVICE_RESOURCE_SATURATION",
+            "confidence": "high",
+            "summary": i18n::hyp_summary("SERVICE_RESOURCE_SATURATION", lang),
+            "supporting_evidence": [
+                format!("service_cpu_peak_ratio={}", fmt_opt_str(&json!(service_cpu_ratio))),
+                format!("service_memory_peak_ratio={}", fmt_opt_str(&json!(service_mem_ratio))),
+                format!("oom_detected={oom_detected}"),
+            ],
+            "missing_evidence": [i18n::hyp_missing_evidence("cpu_mem_profile", lang)],
+        }));
+    }
+    if misrouting_failed || late_cb_failed || cleanup_failed || residue_detected {
+        hypotheses.push(json!({
+            "code": "L2_ISOLATION_OR_CLEANUP_DEFECT",
+            "confidence": "high",
+            "summary": i18n::hyp_summary("L2_ISOLATION_OR_CLEANUP_DEFECT", lang),
+            "supporting_evidence": [
+                format!("misrouting_failed={misrouting_failed}"),
+                format!("late_cb_failed={late_cb_failed}"),
+                format!("cleanup_failed={cleanup_failed}"),
+                format!("residue_detected={residue_detected}"),
+            ],
+            "missing_evidence": [],
+        }));
+    }
+    if let Some(ca) = chain_analysis.as_ref() {
+        if let Some(bh) = ca.get("bottleneck_hop").filter(|v| v.is_object()) {
+            let sh = bh["share_of_e2e"].as_f64();
+            let share_pct = match sh {
+                Some(v) => format!("{:.1}%", v * 100.0),
+                None => i18n::unknown_label(lang).into(),
+            };
+            let retries_cnt = ca["resilience"]["total_retries"].as_i64().unwrap_or(0);
+            if breached || sh.is_some_and(|v| v >= 0.45) {
+                let svc_n = bh["service"].as_str().unwrap_or("");
+                let kind_n = bh["kind"].as_str().unwrap_or("");
+                let mode_n = bh["mode"].as_str().unwrap_or("");
+                let missing = if mode_n == "mock" {
+                    vec![i18n::hyp_mock_svc_missing(svc_n, lang)]
+                } else {
+                    vec![]
+                };
+                hypotheses.push(json!({
+                    "code": "CHAIN_HOP_BOTTLENECK",
+                    "confidence": "high",
+                    "summary": i18n::hyp_chain_hop_summary(
+                        svc_n,
+                        kind_n,
+                        &fmt_opt_str(&bh["p95_ms"]),
+                        &share_pct,
+                        bh["error_count"].as_i64().unwrap_or(0),
+                        retries_cnt,
+                        lang,
+                    ),
+                    "supporting_evidence": [
+                        format!("service={svc_n}, kind={kind_n}, mode={mode_n}"),
+                        format!("p95_ms={}, share_of_e2e={}", fmt_opt_str(&bh["p95_ms"]), fmt_opt_str(&bh["share_of_e2e"])),
+                        format!("retries={retries_cnt}, consumer_restarts={}", ca["resilience"]["consumer_restarts"].as_i64().unwrap_or(0)),
+                    ],
+                    "missing_evidence": missing,
+                }));
+            }
+        }
+    }
+    if terminal_breached || drain_incomplete {
+        hypotheses.push(json!({
+            "code": "ASYNC_TERMINAL_OR_BACKLOG_BOTTLENECK",
+            "confidence": "high",
+            "summary": i18n::hyp_summary("ASYNC_TERMINAL_OR_BACKLOG_BOTTLENECK", lang),
+            "supporting_evidence": [
+                format!("terminal_breached={terminal_breached}"),
+                format!("drain_incomplete={drain_incomplete}"),
+            ],
+            "missing_evidence": [i18n::hyp_missing_evidence("worker_logs", lang)],
+        }));
+    }
+    let slow_traces: Vec<Value> = execution
+        .pointer("/summary/slow_traces")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let trace_breakdown: Option<Value> = if let Some(td) = traces_doc.as_ref() {
+        Some(json!({
+            "available": td["found_traces"].as_u64().unwrap_or(0) > 0,
+            "backend": td.get("backend").cloned().unwrap_or(Value::Null),
+            "queried_traces": td.get("queried_traces").cloned().unwrap_or(json!(0)),
+            "found_traces": td.get("found_traces").cloned().unwrap_or(json!(0)),
+            "total_spans": td.get("total_spans").cloned().unwrap_or(json!(0)),
+            "top_spans": td.get("top_spans").cloned().unwrap_or_else(|| json!([])),
+            "by_step": td.get("by_step").cloned().unwrap_or_else(|| json!({})),
+            "n_plus_one_suspects": td.get("n_plus_one_suspects").cloned().unwrap_or_else(|| json!([])),
+            "traces": td.get("traces").cloned().unwrap_or_else(|| json!([])),
+            "slow_traces": slow_traces,
+        }))
+    } else if !slow_traces.is_empty() {
+        Some(json!({
+            "available": false,
+            "backend": Value::Null,
+            "queried_traces": 0,
+            "found_traces": 0,
+            "total_spans": 0,
+            "top_spans": [],
+            "by_step": {},
+            "n_plus_one_suspects": [],
+            "traces": [],
+            "slow_traces": slow_traces,
+        }))
+    } else {
+        None
+    };
+
+    let mut trace_span_dominant = false;
+    let mut dominant_trace_span: Option<(String, String, f64, f64, f64, bool)> = None;
+    if let Some(tb) = trace_breakdown.as_ref() {
+        let found_tr = tb["found_traces"].as_u64().unwrap_or(0);
+        if found_tr >= 1 {
+            if let Some(top) = tb["top_spans"].as_array().and_then(|a| a.first()) {
+                let share = top["share_of_trace_avg"].as_f64().unwrap_or(0.0);
+                let tot_ms = top["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0);
+                let n_plus_one = top["n_plus_one_suspect"].as_bool().unwrap_or(false);
+                if (share >= 0.30 && tot_ms >= 50.0) || (n_plus_one && tot_ms >= 30.0) {
+                    trace_span_dominant = true;
+                    let op = top["operation"].as_str().unwrap_or("span");
+                    let kind = top["kind"].as_str().unwrap_or("internal");
+                    let avg_calls = top["avg_calls_per_trace"].as_f64().unwrap_or(1.0);
+                    let p95_span = top["p95_ms"].as_f64().unwrap_or(tot_ms);
+                    dominant_trace_span = Some((
+                        op.to_string(),
+                        kind.to_string(),
+                        avg_calls,
+                        tot_ms,
+                        share,
+                        n_plus_one,
+                    ));
+                    let share_pct = format!("{:.1}%", share * 100.0);
+                    let conf = if found_tr >= 2 { "high" } else { "medium" };
+                    hypotheses.push(json!({
+                        "code": "TRACE_SPAN_BOTTLENECK",
+                        "confidence": conf,
+                        "summary": i18n::hyp_trace_span_summary(
+                            op,
+                            kind,
+                            avg_calls,
+                            p95_span,
+                            tot_ms,
+                            &share_pct,
+                            n_plus_one,
+                            found_tr,
+                            lang,
+                        ),
+                        "supporting_evidence": [
+                            format!("operation={op}, kind={kind}"),
+                            format!("avg_calls_per_trace={avg_calls:.2}, p95_ms={p95_span:.1}, total_ms_per_trace_avg={tot_ms:.1}"),
+                            format!("share_of_trace_avg={share:.4}, found_traces={found_tr}, n_plus_one_suspect={n_plus_one}"),
+                        ],
+                        "missing_evidence": [],
+                    }));
+                }
+            }
+        }
+    }
+
+    if breached
+        && !trace_span_dominant
+        && degraded_deps.is_empty()
+        && !service_saturated
+        && !pod_throttled
+        && !node_saturated
+        && !hikari_blocked
+        && !gc_stalled
+        && !jvm_locked
+        && !ingress_queued
+        && !generator_saturated
+        && !misrouting_failed
+        && !cleanup_failed
+        && !residue_detected
+        && !terminal_breached
+        && !drain_incomplete
+    {
+        if ttfb_dominant && runtime_ruled_out && pod_status != "suspect" {
+            hypotheses.push(json!({
+                "code": "EXTERNAL_IO_OR_DOWNSTREAM_RPC_BOTTLENECK",
+                "confidence": "high",
+                "summary": i18n::hyp_summary("EXTERNAL_IO_OR_DOWNSTREAM_RPC_BOTTLENECK", lang),
+                "supporting_evidence": [
+                    format!("ttfb_p95_ms={} (server_avg_ms={})", fmt_opt_str(&json!(ttfb_p95_ms)), fmt_opt_str(&json!(server_http_avg_ms))),
+                    format!("hikaricp_active_ratio={}, pending={}", fmt_opt_str(&json!(hikari_active_ratio)), fmt_opt_str(&json!(hikari_pending))),
+                    format!("jvm_gc_pause={}, blocked={}, waiting={}", fmt_opt_str(&json!(gc_pause_peak)), fmt_opt_str(&json!(threads_blocked)), fmt_opt_str(&json!(threads_waiting))),
+                ],
+                "missing_evidence": [i18n::hyp_missing_evidence("downstream_tracing", lang)],
+            }));
+        } else if ttfb_dominant && pod_status == "cleared" {
+            let conf = if net_status == "cleared" && node_status == "cleared" {
+                "high"
+            } else {
+                "medium"
+            };
+            hypotheses.push(json!({
+                "code": "NON_CPU_TTFB_BOTTLENECK",
+                "confidence": conf,
+                "summary": i18n::hyp_summary("NON_CPU_TTFB_BOTTLENECK", lang),
+                "supporting_evidence": [
+                    format!("ttfb_p95_ms={} (share={})", fmt_opt_str(&json!(ttfb_p95_ms)), fmt_opt_str(&json!(ttfb_share))),
+                    format!("service_cpu_peak_ratio={}", fmt_opt_str(&json!(service_cpu_ratio))),
+                    format!("cpu_throttling_peak={}", fmt_opt_str(&json!(throttle_peak))),
+                    format!("host_node_cpu_peak={}", fmt_opt_str(&json!(node_cpu_peak))),
+                ],
+                "missing_evidence": if !missing_caps.is_empty() {
+                    vec![i18n::hyp_missing_caps(&missing_caps, lang)]
+                } else {
+                    vec![i18n::hyp_missing_evidence("app_slow_logs", lang).to_string()]
+                },
+            }));
+        } else {
+            let missing_ev = if !missing_caps.is_empty() {
+                vec![i18n::hyp_missing_caps(&missing_caps, lang)]
+            } else if deps_doc.is_none() {
+                vec![
+                    i18n::hyp_missing_evidence("dep_window", lang).to_string(),
+                    i18n::hyp_missing_evidence("app_err_queue", lang).to_string(),
+                ]
+            } else {
+                vec![i18n::hyp_missing_evidence("app_err_lock", lang).to_string()]
+            };
+            hypotheses.push(json!({
+                "code": "INTERNAL_CONTENTION_OR_LOGIC_DEFECT",
+                "confidence": if deps_doc.is_none() { "low" } else { "medium" },
+                "summary": i18n::hyp_summary("INTERNAL_CONTENTION_OR_LOGIC_DEFECT", lang),
+                "supporting_evidence": [
+                    format!("http_error_rate={}", fmt_opt_str(&round_val(http_error_rate, 4))),
+                    format!("business_request_success_rate={}", fmt_opt_str(&round_val(biz_req_rate, 4))),
+                    format!("p95_latency_ms={}", fmt_opt_str(&json!(p95_ms))),
+                ],
+                "missing_evidence": missing_ev,
+            }));
+        }
+    }
+
+    // Retest plan
+    if let Some((op, kind, avg_calls, tot_ms, share, n_plus_one)) = dominant_trace_span.as_ref() {
+        retest_plan.push(json!({
+            "action": "optimize_dominant_trace_span",
+            "reason": i18n::retest_trace_span_reason(
+                op,
+                kind,
+                *avg_calls,
+                *tot_ms,
+                *share,
+                *n_plus_one,
+                lang,
+            ),
+            "parameters": {
+                "operation": op,
+                "kind": kind,
+                "avg_calls_per_trace": round_val(Some(*avg_calls), 2),
+                "total_ms_per_trace_avg": round_val(Some(*tot_ms), 1),
+            },
+        }));
+    }
+    if concurrency_capped {
+        retest_plan.push(json!({
+            "action": "raise_max_concurrency_and_replan",
+            "reason": i18n::retest_reason("raise_max_concurrency_and_replan", lang),
+            "parameters": {
+                "keep_iterations_per_second": planned_ips,
+                "current_max_concurrency": max_concurrency,
+                "requires_l1_1_review": true,
+            },
+        }));
+    }
+    if generator_saturated {
+        retest_plan.push(json!({
+            "action": "relieve_load_generator_headroom",
+            "reason": i18n::retest_reason("relieve_load_generator_headroom", lang),
+            "parameters": {
+                "observed_cpu_ratio": round_val(gen_cpu_peak, 4),
+                "observed_memory_ratio": round_val(gen_mem_peak, 4),
+            },
+        }));
+    }
+    if arrival_shortfall || arrival_unstable {
+        retest_plan.push(json!({
+            "action": "verify_steady_arrival_pacing",
+            "reason": i18n::retest_reason("verify_steady_arrival_pacing", lang),
+            "parameters": {
+                "planned_rps": planned_rps,
+                "steady_rps": round_val(steady_rps, 3),
+            },
+        }));
+    }
+    if gaps.contains("service_unobserved") || gaps.contains("service_snapshot_only") {
+        retest_plan.push(json!({
+            "action": "collect_service_range_metrics",
+            "reason": i18n::retest_reason("collect_service_range_metrics", lang),
+            "parameters": {
+                "target": execution["target"],
+                "min_service_points": criteria["min_service_points"],
+            },
+        }));
+    }
+    if gaps.contains("service_coarse_sampling") || gaps.contains("service_metrics_gap") {
+        retest_plan.push(json!({
+            "action": "increase_service_sampling_coverage",
+            "reason": i18n::retest_reason("increase_service_sampling_coverage", lang),
+            "parameters": {"min_service_points": criteria["min_service_points"]},
+        }));
+    }
+    if gaps.contains("dependencies_unobserved") && !trace_span_dominant {
+        retest_plan.push(json!({
+            "action": "attach_dependency_series",
+            "reason": i18n::retest_reason("attach_dependency_series", lang),
+            "parameters": {"required_fields": ["name", "kind", "mode", "series"]},
+        }));
+    }
+    if business_breached {
+        retest_plan.push(json!({
+            "action": "inspect_business_assertion_failures",
+            "reason": i18n::retest_reason("inspect_business_assertion_failures", lang),
+            "parameters": {
+                "business_failed_requests": biz_fail_reqs,
+                "business_failed_iterations": biz_fail_iters,
+            },
+        }));
+    }
+    if verdict == "verified_lower_bound" {
+        retest_plan.push(json!({
+            "action": "step_up_next_load_tier",
+            "reason": i18n::retest_reason("step_up_next_load_tier", lang),
+            "parameters": {
+                "verified_rps": round_val(steady_rps, 3),
+                "fixed_conditions": {
+                    "target": execution["target"],
+                    "scenario": execution["scenario"],
+                    "replicas": service_facts.get("replica_count").cloned().unwrap_or(Value::Null),
+                },
+            },
+        }));
+    }
+    if retest_plan.is_empty() {
+        retest_plan.push(json!({
+            "action": "rerun_complete_steady_window",
+            "reason": i18n::retest_reason("rerun_complete_steady_window", lang),
+            "parameters": {"min_steady_seconds": criteria["min_steady_seconds"]},
+        }));
+    }
+
+    // Capacity lower bound
+    let scenario_str = execution["scenario"].as_str().unwrap_or("");
+    let capacity_lower_bound = if verdict == "verified_lower_bound" {
+        let mut boundaries = vec![i18n::bound_scope_msg(is_l3, is_l2, scenario_str, lang)];
+        if !l2_mock_domains.is_empty() {
+            boundaries.push(i18n::bound_boundary(
+                "l2_mock",
+                &l2_mock_domains.join(", "),
+                lang,
+            ));
+        }
+        if !l3_mock_services.is_empty() {
+            boundaries.push(i18n::bound_boundary(
+                "l3_mock",
+                &l3_mock_services.join(", "),
+                lang,
+            ));
+        }
+        if !l3_env_diffs.is_empty() {
+            boundaries.push(i18n::bound_boundary(
+                "l3_diffs",
+                &l3_env_diffs.join(i18n::clause_sep(lang)),
+                lang,
+            ));
+        }
+        if criteria["max_p95_latency_ms"].is_null() {
+            boundaries.push(i18n::bound_boundary("no_p95_cap", "", lang));
+        }
+        if gaps.contains("dependencies_unobserved") {
+            boundaries.push(i18n::bound_boundary("deps_unobs", "", lang));
+        }
+        if gaps.contains("dependency_mocked") {
+            boundaries.push(i18n::bound_boundary("deps_mocked", "", lang));
+        }
+        if gaps.contains("recovery_window_unobserved") {
+            boundaries.push(i18n::bound_boundary("no_recovery", "", lang));
+        }
+        json!({
+            "iterations_per_second": round_val(steady_ips, 3),
+            "requests_per_second": round_val(steady_rps, 3),
+            "business_ok_requests_per_second": round_val(steady_biz_ok_rps, 3),
+            "p95_latency_ms": p95_ms,
+            "scenario": execution["scenario"],
+            "target": execution["target"],
+            "conditions": {
+                "planned_rps": planned_rps,
+                "max_concurrency": max_concurrency,
+                "steady_duration_seconds": steady_window["duration_seconds"],
+                "replica_count": service_facts.get("replica_count").cloned().unwrap_or(Value::Null),
+                "service_step_seconds": service_facts.get("range").and_then(|r| r.get("step_seconds")).cloned().unwrap_or(Value::Null),
+            },
+            "boundaries": boundaries,
+        })
+    } else {
+        Value::Null
+    };
+
+    // Assemble planned block
+    let mut planned_obj = Map::new();
+    planned_obj.insert("iterations_per_second".into(), json!(planned_ips));
+    planned_obj.insert("requests_per_iteration".into(), json!(reqs_per_iter));
+    planned_obj.insert("requests_per_second".into(), json!(planned_rps));
+    planned_obj.insert("duration_seconds".into(), json!(planned_duration));
+    planned_obj.insert("iterations".into(), json!(planned_iterations));
+    planned_obj.insert("requests".into(), json!(planned_requests));
+    planned_obj.insert("max_concurrency".into(), json!(max_concurrency));
+    if is_l2 {
+        planned_obj.insert("level".into(), json!(exec_level));
+    }
+    if is_l3 {
+        if let Some(ca) = chain_analysis.as_ref() {
+            let cs: Vec<Value> = ca["services"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|s| json!({"name": s["name"], "mode": s["mode"]}))
+                        .collect()
+                })
+                .unwrap_or_default();
+            planned_obj.insert("chain_services".into(), Value::Array(cs));
+        }
+    }
+    if execution.get("selection").and_then(|v| v.as_str()) == Some("weighted") {
+        planned_obj.insert("selection".into(), json!("weighted"));
+        let mut sw = Map::new();
+        if let Some(steps) = execution.get("steps").and_then(|v| v.as_array()) {
+            for s in steps {
+                if let (Some(n), Some(w)) =
+                    (s.get("name").and_then(|v| v.as_str()), s.get("weight"))
+                {
+                    sw.insert(n.to_string(), w.clone());
+                }
+            }
+        }
+        planned_obj.insert("step_weights".into(), Value::Object(sw));
+    }
+
+    let mut facts = Map::new();
+    facts.insert("execution_status".into(), json!(exec_status));
+    facts.insert(
+        "execution_reason".into(),
+        execution.get("reason").cloned().unwrap_or(Value::Null),
+    );
+    facts.insert("planned".into(), Value::Object(planned_obj));
+    facts.insert(
+        "arrival".into(),
+        json!({
+            "actual_requests": actual_requests,
+            "completed_iterations": completed_iterations,
+            "dropped_iterations": dropped_iterations,
+            "dropped_iteration_ratio": round_val(Some(dropped_ratio), 4),
+            "steady_requests": steady_requests,
+            "steady_iterations": steady_iterations,
+            "steady_rps": round_val(steady_rps, 3),
+            "steady_ips": round_val(steady_ips, 3),
+            "arrival_ratio": round_val(arrival_ratio, 4),
+            "severe_under_bucket_ratio": round_val(severe_under_bucket_ratio, 4),
+            "peak_vus": peak_vus,
+            "vu_utilization": round_val(vu_utilization, 4),
+        }),
+    );
+    facts.insert(
+        "http".into(),
+        json!({
+            "observed_requests": actual_requests,
+            "failed_requests": http_failed,
+            "error_rate": round_val(http_error_rate, 4),
+            "success_rate": round_val(http_success_rate, 4),
+        }),
+    );
+    facts.insert(
+        "business".into(),
+        json!({
+            "ok_requests": biz_ok_reqs,
+            "failed_requests": biz_fail_reqs,
+            "request_success_rate": round_val(biz_req_rate, 4),
+            "ok_iterations": biz_ok_iters,
+            "failed_iterations": biz_fail_iters,
+            "iteration_success_rate": round_val(biz_iter_rate, 4),
+            "steady_ok_rps": round_val(steady_biz_ok_rps, 3),
+        }),
+    );
+    facts.insert("latency_ms".into(), latency_ms);
+    facts.insert(
+        "timing_breakdown_ms".into(),
+        timing_breakdown.unwrap_or(Value::Null),
+    );
+    facts.insert("timing_shares".into(), timing_shares);
+    facts.insert("by_step".into(), Value::Array(by_step));
+    facts.insert(
+        "generator".into(),
+        json!({
+            "headroom_source": hr_source,
+            "headroom_samples": hr_samples.len(),
+            "cpu_ratio_peak": round_val(gen_cpu_peak, 4),
+            "memory_ratio_peak": round_val(gen_mem_peak, 4),
+        }),
+    );
+    facts.insert("service".into(), service_facts);
+    facts.insert("dependencies".into(), deps_facts);
+    facts.insert("recovery".into(), recovery_facts);
+    if let Some(wl) = write_lifecycle {
+        facts.insert("write_lifecycle".into(), wl);
+    }
+    if let Some(ca) = chain_analysis {
+        facts.insert("chain_analysis".into(), ca);
+    }
+    if let Some(tb) = trace_breakdown {
+        facts.insert("trace_breakdown".into(), tb);
+    }
+
+    let sorted_gaps: Vec<String> = gaps.into_iter().collect();
+
+    Ok(json!({
+        "schema": 1,
+        "level": exec_level,
+        "run": execution.get("run").cloned().unwrap_or(Value::Null),
+        "target": execution["target"],
+        "scenario": execution["scenario"],
+        "verdict": verdict,
+        "criteria": criteria,
+        "windows": {
+            "load": {
+                "started_unix": load_start,
+                "ended_unix": load_end,
+                "started_at": utc_iso(load_start),
+                "ended_at": utc_iso(load_end),
+                "actual_duration_seconds": round_val(actual_duration, 3),
+            },
+            "steady": steady_window,
+            "service_range": service_doc.as_ref().and_then(|s| s.get("range")).cloned().unwrap_or(Value::Null),
+            "dependencies_range": deps_doc.as_ref().and_then(|d| d.get("range")).cloned().unwrap_or(Value::Null),
+            "clock_skew_tolerance_seconds": criteria["clock_skew_tolerance_seconds"],
+        },
+        "facts": Value::Object(facts),
+        "gaps": sorted_gaps,
+        "layer_audit": layer_audit,
+        "counterexamples": counterexamples,
+        "hypotheses": hypotheses,
+        "capacity_lower_bound": capacity_lower_bound,
+        "retest_plan": retest_plan,
+    }))
+}
+
+pub fn diagnosis_markdown(result: &Value) -> String {
+    diagnosis_markdown_lang(result, Lang::En)
+}
+
+pub fn diagnosis_markdown_lang(result: &Value, lang: Lang) -> String {
+    let target = &result["target"];
+    let facts = &result["facts"];
+    let planned = &facts["planned"];
+    let arrival = &facts["arrival"];
+    let http = &facts["http"];
+    let business = &facts["business"];
+    let latency = &facts["latency_ms"];
+    let bound = &result["capacity_lower_bound"];
+
+    let biz_ok = business["ok_requests"].as_i64().unwrap_or(0);
+    let biz_tot = biz_ok + business["failed_requests"].as_i64().unwrap_or(0);
+
+    let diag_level = planned
+        .get("level")
+        .and_then(|v| v.as_str())
+        .or_else(|| result.get("level").and_then(|v| v.as_str()))
+        .map(|s| {
+            if matches!(s, "L1" | "L2" | "L3") {
+                s
+            } else {
+                "L1"
+            }
+        })
+        .unwrap_or("L1");
+
+    let mut lines = vec![
+        i18n::diag_md_title(diag_level, lang),
+        String::new(),
+        format!("- verdict: `{}`", result["verdict"].as_str().unwrap_or("")),
+        format!("- run: `{}`", result["run"].as_str().unwrap_or("unknown")),
+        format!(
+            "- target: `{} / {} / {}`",
+            target["service"].as_str().unwrap_or(""),
+            target["environment"].as_str().unwrap_or(""),
+            target["revision"].as_str().unwrap_or(""),
+        ),
+        format!(
+            "- scenario: `{}`",
+            result["scenario"].as_str().unwrap_or("")
+        ),
+        String::new(),
+        i18n::diag_md_str("h_accounting", lang).to_string(),
+        String::new(),
+        i18n::diag_md_lines(
+            "planned",
+            &fmt_opt_str(&planned["requests_per_second"]),
+            &fmt_opt_str(&planned["iterations_per_second"]),
+            &fmt_opt_str(&planned["duration_seconds"]),
+            &fmt_opt_str(&planned["max_concurrency"]),
+            "",
+            "",
+            lang,
+        ),
+        i18n::diag_md_lines(
+            "arrival",
+            &fmt_opt_str(&arrival["steady_rps"]),
+            &fmt_opt_str(&arrival["arrival_ratio"]),
+            &fmt_opt_str(&arrival["actual_requests"]),
+            &fmt_opt_str(&arrival["dropped_iterations"]),
+            &fmt_opt_str(&arrival["peak_vus"]),
+            "",
+            lang,
+        ),
+        i18n::diag_md_lines(
+            "http",
+            &fmt_opt_str(&http["success_rate"]),
+            &fmt_opt_str(&http["failed_requests"]),
+            "",
+            "",
+            "",
+            "",
+            lang,
+        ),
+        i18n::diag_md_lines(
+            "biz",
+            &fmt_opt_str(&business["request_success_rate"]),
+            &biz_ok.to_string(),
+            &biz_tot.to_string(),
+            &fmt_opt_str(&business["iteration_success_rate"]),
+            "",
+            "",
+            lang,
+        ),
+        i18n::diag_md_lines(
+            "lat",
+            &fmt_opt_str(&latency["p50"]),
+            &fmt_opt_str(&latency["p95"]),
+            &fmt_opt_str(&latency["p99"]),
+            &fmt_opt_str(&latency["max"]),
+            &fmt_opt_str(&latency["observed"]),
+            "",
+            lang,
+        ),
+        String::new(),
+        i18n::diag_md_str("h_bound", lang).to_string(),
+        String::new(),
+    ];
+
+    if bound.is_null() {
+        lines.push(i18n::diag_md_str("bound_none", lang).into());
+    } else {
+        lines.push(i18n::diag_md_lines(
+            "bound",
+            &fmt_opt_str(&bound["requests_per_second"]),
+            &fmt_opt_str(&bound["business_ok_requests_per_second"]),
+            &fmt_opt_str(&bound["p95_latency_ms"]),
+            "",
+            "",
+            "",
+            lang,
+        ));
+        if let Some(bs) = bound["boundaries"].as_array() {
+            for b in bs {
+                if let Some(s) = b.as_str() {
+                    lines.push(i18n::diag_md_lines("boundary", s, "", "", "", "", "", lang));
+                }
+            }
+        }
+    }
+
+    if let Some(wl) = facts.get("write_lifecycle").filter(|v| v.is_object()) {
+        lines.push(String::new());
+        lines.push(i18n::diag_md_str("h_l2", lang).into());
+        lines.push(String::new());
+        let sub_ok = wl["submit_ok"].as_i64().unwrap_or(0);
+        let sub_fl = wl["submit_failed"].as_i64().unwrap_or(0);
+        let trm_ok = wl["terminal_ok"].as_i64().unwrap_or(0);
+        let trm_fl = wl["terminal_failed"].as_i64().unwrap_or(0);
+        lines.push(i18n::diag_md_lines(
+            "l2_sub",
+            &fmt_opt_str(&wl["submit_success_rate"]),
+            &sub_ok.to_string(),
+            &(sub_ok + sub_fl).to_string(),
+            &fmt_opt_str(&wl["submit_latency_ms"]["p95"]),
+            "",
+            "",
+            lang,
+        ));
+        lines.push(i18n::diag_md_lines(
+            "l2_term",
+            &fmt_opt_str(&wl["terminal_success_rate"]),
+            &trm_ok.to_string(),
+            &(trm_ok + trm_fl).to_string(),
+            &fmt_opt_str(&wl["completion_latency_ms"]["p95"]),
+            "",
+            "",
+            lang,
+        ));
+        let probe = &wl["misrouting_probe"];
+        let drain = &wl["drain"];
+        let cln = &wl["cleanup"];
+        let res = &wl["residue_check"];
+        let res_str = format!(
+            "passed={} (remaining={})",
+            fmt_opt_str(&res["passed"]),
+            fmt_opt_str(&res["remaining"]),
+        );
+        lines.push(i18n::diag_md_lines(
+            "l2_gates",
+            &fmt_opt_str(&probe["passed"]),
+            &fmt_opt_str(&probe["status"]),
+            &fmt_opt_str(&drain["drained_cleanly"]),
+            &fmt_opt_str(&cln["passed"]),
+            &fmt_opt_str(&cln["status"]),
+            &res_str,
+            lang,
+        ));
+        if let Some(iso) = wl.get("isolation_dependencies").and_then(|v| v.as_object()) {
+            if !iso.is_empty() {
+                let mut pairs: Vec<String> = iso
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+                    .collect();
+                pairs.sort();
+                lines.push(i18n::diag_md_lines(
+                    "l2_iso",
+                    &pairs.join(", "),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    lang,
+                ));
+            }
+        }
+    }
+
+    if let Some(ca) = facts.get("chain_analysis").filter(|v| v.is_object()) {
+        lines.push(String::new());
+        lines.push(i18n::diag_md_str("h_l3", lang).into());
+        lines.push(String::new());
+        let resil = &ca["resilience"];
+        lines.push(i18n::diag_md_lines(
+            "l3_tr",
+            &ca["total_traces"].as_i64().unwrap_or(0).to_string(),
+            &ca["completed_traces"].as_i64().unwrap_or(0).to_string(),
+            &ca["failed_traces"].as_i64().unwrap_or(0).to_string(),
+            &fmt_opt_str(&ca["e2e_latency_ms"]["p95"]),
+            "",
+            "",
+            lang,
+        ));
+        lines.push(i18n::diag_md_lines(
+            "l3_resil",
+            &resil["total_retries"].as_i64().unwrap_or(0).to_string(),
+            &resil["duplicate_deliveries"]
+                .as_i64()
+                .unwrap_or(0)
+                .to_string(),
+            &resil["consumer_restarts"].as_i64().unwrap_or(0).to_string(),
+            &resil["late_callbacks_rejected"]
+                .as_i64()
+                .unwrap_or(0)
+                .to_string(),
+            &resil["marker_missing_rejected"]
+                .as_i64()
+                .unwrap_or(0)
+                .to_string(),
+            "",
+            lang,
+        ));
+        if let Some(hops) = ca["hops"].as_array() {
+            for hop in hops {
+                let sh = match hop["share_of_e2e"].as_f64() {
+                    Some(v) => format!("{:.1}%", v * 100.0),
+                    None => "—".into(),
+                };
+                let tail = format!(
+                    "{}ms ({sh}), errors {}",
+                    fmt_opt_str(&hop["p95_ms"]),
+                    hop["error_count"].as_i64().unwrap_or(0),
+                );
+                lines.push(i18n::diag_md_lines(
+                    "l3_hop",
+                    hop["service"].as_str().unwrap_or(""),
+                    hop["kind"].as_str().unwrap_or(""),
+                    hop["mode"].as_str().unwrap_or(""),
+                    &hop["observed_hops"].as_i64().unwrap_or(0).to_string(),
+                    &fmt_opt_str(&hop["p50_ms"]),
+                    &tail,
+                    lang,
+                ));
+            }
+        }
+        if let Some(diffs) = ca["environment_diffs"].as_array() {
+            let ds: Vec<&str> = diffs.iter().filter_map(|v| v.as_str()).collect();
+            if !ds.is_empty() {
+                lines.push(i18n::diag_md_lines(
+                    "l3_diffs",
+                    &ds.join(i18n::clause_sep(lang)),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    lang,
+                ));
+            }
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(i18n::diag_md_str("h_layers", lang).into());
+    lines.push(String::new());
+    if let Some(la) = result["layer_audit"].as_array() {
+        for item in la {
+            lines.push(format!(
+                "- `{}` (`{}`): {} [{}]",
+                item["layer"].as_str().unwrap_or(""),
+                item["status"].as_str().unwrap_or(""),
+                item["summary"].as_str().unwrap_or(""),
+                item["evidence"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+
+    if let Some(by_step) = facts.get("by_step").and_then(|v| v.as_array()) {
+        if by_step.len() >= 2 {
+            lines.push(String::new());
+            lines.push(i18n::diag_md_str("h_steps", lang).into());
+            lines.push(String::new());
+            for st in by_step {
+                let share_txt = match st["request_share"].as_f64() {
+                    Some(v) => format!("{:.1}%", v * 100.0),
+                    None => "—".into(),
+                };
+                let biz_txt = match st["business_request_success_rate"].as_f64() {
+                    Some(v) => format!("{:.1}%", v * 100.0),
+                    None => "—".into(),
+                };
+                let st_lat = &st["latency_ms"];
+                let lat_tail = format!(
+                    "P50={}ms, P95={}ms, P99={}ms",
+                    fmt_opt_str(&st_lat["p50"]),
+                    fmt_opt_str(&st_lat["p95"]),
+                    fmt_opt_str(&st_lat["p99"]),
+                );
+                lines.push(i18n::diag_md_lines(
+                    "step",
+                    st["name"].as_str().unwrap_or(""),
+                    &st["requests"].as_i64().unwrap_or(0).to_string(),
+                    &share_txt,
+                    &biz_txt,
+                    &st["http_failed"].as_i64().unwrap_or(0).to_string(),
+                    &lat_tail,
+                    lang,
+                ));
+            }
+        }
+    }
+
+    if let Some(tb) = facts.get("trace_breakdown").filter(|v| v.is_object()) {
+        let top_spans = tb["top_spans"].as_array();
+        let slow_trs = tb["slow_traces"].as_array();
+        let has_spans = top_spans.is_some_and(|a| !a.is_empty());
+        let has_slow = slow_trs.is_some_and(|a| !a.is_empty());
+        if has_spans || has_slow {
+            lines.push(String::new());
+            lines.push(i18n::diag_md_str("h_traces", lang).into());
+            lines.push(String::new());
+            if has_spans {
+                for sp in top_spans.unwrap().iter().take(10) {
+                    let sh = sp["share_of_trace_avg"]
+                        .as_f64()
+                        .map(|v| format!("{:.1}%", v * 100.0))
+                        .unwrap_or_else(|| "—".into());
+                    let n1 = sp["n_plus_one_suspect"].as_bool().unwrap_or(false);
+                    lines.push(i18n::diag_md_trace_span_line(
+                        sp["operation"].as_str().unwrap_or(""),
+                        i18n::trace_kind_label(sp["kind"].as_str().unwrap_or("internal"), lang),
+                        &fmt_opt_str(&sp["avg_calls_per_trace"]),
+                        &fmt_opt_str(&sp["p95_ms"]),
+                        &fmt_opt_str(&sp["total_ms_per_trace_avg"]),
+                        &sh,
+                        n1,
+                        lang,
+                    ));
+                }
+            } else if has_slow {
+                for tr in slow_trs.unwrap().iter().take(5) {
+                    lines.push(i18n::diag_md_slow_trace_line(
+                        tr["trace_id"].as_str().unwrap_or(""),
+                        tr["step"].as_str().unwrap_or(""),
+                        &fmt_opt_str(&tr["duration_ms"]),
+                        &fmt_opt_str(&tr["ttfb_ms"]),
+                        lang,
+                    ));
+                }
+            }
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(i18n::diag_md_str("h_ce", lang).into());
+    lines.push(String::new());
+    if let Some(ces) = result["counterexamples"].as_array() {
+        if ces.is_empty() {
+            lines.push(i18n::diag_md_str("ce_none", lang).into());
+        } else {
+            for item in ces {
+                lines.push(format!(
+                    "- `{}` ({}): {}",
+                    item["code"].as_str().unwrap_or(""),
+                    item["severity"].as_str().unwrap_or(""),
+                    item["message"].as_str().unwrap_or(""),
+                ));
+            }
+        }
+    }
+    if let Some(gs) = result["gaps"].as_array() {
+        let g_strs: Vec<&str> = gs.iter().filter_map(|v| v.as_str()).collect();
+        if !g_strs.is_empty() {
+            lines.push(format!("- gaps: {}", g_strs.join(", ")));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(i18n::diag_md_str("h_hyps", lang).into());
+    lines.push(String::new());
+    if let Some(hyps) = result["hypotheses"].as_array() {
+        if hyps.is_empty() {
+            lines.push(i18n::diag_md_str("hyps_none", lang).into());
+        } else {
+            for item in hyps {
+                lines.push(i18n::diag_md_lines(
+                    "hyp",
+                    item["code"].as_str().unwrap_or(""),
+                    item["confidence"].as_str().unwrap_or(""),
+                    item["summary"].as_str().unwrap_or(""),
+                    "",
+                    "",
+                    "",
+                    lang,
+                ));
+            }
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(i18n::diag_md_str("h_retest", lang).into());
+    lines.push(String::new());
+    if let Some(rp) = result["retest_plan"].as_array() {
+        for item in rp {
+            lines.push(format!(
+                "- `{}`: {}",
+                item["action"].as_str().unwrap_or(""),
+                item["reason"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}

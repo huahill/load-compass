@@ -1,0 +1,2531 @@
+//! Bilingual (English default / Simplified Chinese) localization tables for
+//! LoadCompass reports, Markdown summaries, and diagnostic explanations.
+//! All Chinese UI/report strings are centralized in this module so the core
+//! engine and business logic remain 100% English.
+
+use clap::ValueEnum;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum Lang {
+    /// English (default)
+    #[default]
+    En,
+    /// Simplified Chinese
+    Zh,
+}
+
+impl Lang {
+    pub fn html_lang(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Zh => "zh-CN",
+        }
+    }
+
+    pub fn is_zh(self) -> bool {
+        matches!(self, Lang::Zh)
+    }
+
+    #[inline]
+    pub fn t(self, en: &'static str, zh: &'static str) -> &'static str {
+        match self {
+            Lang::En => en,
+            Lang::Zh => zh,
+        }
+    }
+}
+
+/// Parse a locale tag (e.g. `zh_CN.UTF-8`, `zh-Hans-CN`, `en_US.UTF-8`, `C`, `POSIX`) into `Lang`.
+///
+/// Bare encodings like `UTF-8` return `None`. When `c_is_decisive` is false (used for `LANG`),
+/// neutral `C`/`POSIX` values also return `None` so OS-native locale detection can still run on
+/// platforms like macOS where terminals often default `LANG` to `UTF-8` or `C.UTF-8`.
+pub fn parse_locale_tag(raw: &str, c_is_decisive: bool) -> Option<Lang> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() || base == "utf-8" || base == "utf8" {
+        return None;
+    }
+    if base == "zh" || base.starts_with("zh_") || base.starts_with("zh-") {
+        return Some(Lang::Zh);
+    }
+    if base == "c" || base == "posix" {
+        return if c_is_decisive { Some(Lang::En) } else { None };
+    }
+    Some(Lang::En)
+}
+
+fn resolve_env_lang(
+    lc_lang: Option<&str>,
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    language: Option<&str>,
+    lang_env: Option<&str>,
+) -> Option<Lang> {
+    if let Some(l) = lc_lang.and_then(|s| parse_locale_tag(s, true)) {
+        return Some(l);
+    }
+    if let Some(l) = lc_all.and_then(|s| parse_locale_tag(s, true)) {
+        return Some(l);
+    }
+    if let Some(l) = lc_messages.and_then(|s| parse_locale_tag(s, true)) {
+        return Some(l);
+    }
+    if let Some(v) = language {
+        for part in v.split(':') {
+            if let Some(l) = parse_locale_tag(part, true) {
+                return Some(l);
+            }
+        }
+    }
+    if let Some(l) = lang_env.and_then(|s| parse_locale_tag(s, false)) {
+        return Some(l);
+    }
+    None
+}
+
+/// Pure language resolution helper for deterministic testing.
+///
+/// Precedence:
+/// `--lang` > `LC_LANG` > `LC_ALL` > `LC_MESSAGES` > `LANGUAGE` > `LANG` > OS locale > `en`.
+pub fn resolve_lang_from(
+    cli_lang: Option<Lang>,
+    lc_lang: Option<&str>,
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    language: Option<&str>,
+    lang_env: Option<&str>,
+    os_locale: Option<&str>,
+) -> Lang {
+    if let Some(l) = cli_lang {
+        return l;
+    }
+    if let Some(l) = resolve_env_lang(lc_lang, lc_all, lc_messages, language, lang_env) {
+        return l;
+    }
+    if let Some(l) = os_locale.and_then(|s| parse_locale_tag(s, true)) {
+        return l;
+    }
+    Lang::En
+}
+
+/// Resolve output language from CLI flag, environment locale variables, and OS locale.
+pub fn resolve_lang(cli_lang: Option<Lang>) -> Lang {
+    if let Some(l) = cli_lang {
+        return l;
+    }
+    let lc_lang = std::env::var("LC_LANG").ok();
+    let lc_all = std::env::var("LC_ALL").ok();
+    let lc_messages = std::env::var("LC_MESSAGES").ok();
+    let language = std::env::var("LANGUAGE").ok();
+    let lang_env = std::env::var("LANG").ok();
+    if let Some(l) = resolve_env_lang(
+        lc_lang.as_deref(),
+        lc_all.as_deref(),
+        lc_messages.as_deref(),
+        language.as_deref(),
+        lang_env.as_deref(),
+    ) {
+        return l;
+    }
+    if let Some(l) = sys_locale::get_locale().and_then(|s| parse_locale_tag(&s, true)) {
+        return l;
+    }
+    Lang::En
+}
+
+// ---------------------------------------------------------------------------
+// Generic / Shared labels
+// ---------------------------------------------------------------------------
+
+pub fn na_label(lang: Lang) -> &'static str {
+    lang.t("N/A", "未采集")
+}
+
+pub fn none_found_label(lang: Lang) -> &'static str {
+    lang.t("none", "未发现")
+}
+
+pub fn unknown_label(lang: Lang) -> &'static str {
+    lang.t("unknown", "未知")
+}
+
+pub fn list_sep(lang: Lang) -> &'static str {
+    lang.t(", ", "、")
+}
+
+pub fn clause_sep(lang: Lang) -> &'static str {
+    lang.t("; ", "；")
+}
+
+// ---------------------------------------------------------------------------
+// L0 Labels, Units & Sources
+// ---------------------------------------------------------------------------
+
+pub fn metric_label(metric: &str, lang: Lang) -> &'static str {
+    match metric {
+        "cpu" => "CPU",
+        "memory" => lang.t("Memory Working Set", "内存工作集"),
+        "qps" => lang.t("Request Rate", "请求速率"),
+        "backlog" => lang.t("Backlog", "待处理任务"),
+        _ => lang.t("Metric", "指标"),
+    }
+}
+
+pub fn metric_unit(metric: &str, lang: Lang) -> &'static str {
+    match metric {
+        "cpu" => lang.t("cores", "核"),
+        "memory" => "MiB",
+        "qps" => lang.t("req/s", "次/秒"),
+        "backlog" => lang.t("jobs", "个"),
+        _ => "",
+    }
+}
+
+pub fn source_label(src: &str, lang: Lang) -> String {
+    match src {
+        "synthetic" => lang
+            .t("Synthetic Demo · Non-Live", "合成演示 · 非实测")
+            .into(),
+        "kubernetes-snapshot" => lang
+            .t("Kubernetes · Snapshot", "Kubernetes · 单次快照")
+            .into(),
+        "prometheus-range" => lang
+            .t("Prometheus · Range Export", "Prometheus · 区间导出")
+            .into(),
+        "prometheus-live" => lang
+            .t(
+                "Prometheus · Read-Only History",
+                "Prometheus · 只读历史查询",
+            )
+            .into(),
+        "kubernetes-live" => lang
+            .t("Kubernetes · Read-Only Snapshot", "Kubernetes · 只读快照")
+            .into(),
+        other => other.into(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Planning Markdown
+// ---------------------------------------------------------------------------
+
+pub fn plan_review_title(level: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("# LoadCompass {level} Plan Review"),
+        Lang::Zh => format!("# LoadCompass {level} 计划审查"),
+    }
+}
+
+pub fn plan_load_heading(lang: Lang) -> &'static str {
+    lang.t("## Load Model", "## 负载模型")
+}
+
+pub fn plan_isolation_heading(level: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("## {level} Isolation Boundary"),
+        Lang::Zh => format!("## {level} 隔离边界"),
+    }
+}
+
+pub fn plan_chain_heading(lang: Lang) -> &'static str {
+    lang.t("## L3 Multi-Service Chain Topology", "## L3 多服务链路拓扑")
+}
+
+pub fn plan_scenarios_heading(lang: Lang) -> &'static str {
+    lang.t("## Scenarios", "## 场景")
+}
+
+// ---------------------------------------------------------------------------
+// Diagnosis Verdicts, Labels & Messages
+// ---------------------------------------------------------------------------
+
+pub fn diag_verdict_meta(v: &str, lang: Lang) -> (&str, &'static str) {
+    match v {
+        "verified_lower_bound" => (lang.t("Verified Lower Bound", "已验证容量下界"), "ok"),
+        "threshold_breached" => (lang.t("Threshold Breached", "未达标 · 突破阈值"), "bad"),
+        "invalid_measurement" => (lang.t("Invalid Measurement", "测量失真 · 结论无效"), "bad"),
+        "inconclusive" => (lang.t("Inconclusive", "证据不足 · 无法确立下界"), "warn"),
+        other => (other, ""),
+    }
+}
+
+pub fn compare_verdict_meta(v: &str, lang: Lang) -> (&str, &'static str) {
+    match v {
+        "no_regression" => (
+            lang.t("Comparable · No Regression", "可比 · 未检测到回归"),
+            "ok",
+        ),
+        "regressed" => (
+            lang.t("Comparable · Regression Detected", "可比 · 检测到性能退化"),
+            "bad",
+        ),
+        "not_comparable" => (
+            lang.t(
+                "Not Comparable · Verdict Blocked",
+                "条件不可比 · 拒绝判定回归",
+            ),
+            "warn",
+        ),
+        other => (other, ""),
+    }
+}
+
+pub fn dim_label(d: &str, lang: Lang) -> &str {
+    match d {
+        "scenario_and_load" => lang.t("Scenario & Load", "场景与负载"),
+        "revision" => lang.t("Revision", "版本"),
+        "quota_and_replicas" => lang.t("Quota & Replicas", "配额与副本"),
+        "data_scale" => lang.t("Data Scale", "数据规模"),
+        "sampling" => lang.t("Sampling", "采样口径"),
+        "dependencies" => lang.t("Dependencies", "依赖边界"),
+        other => other,
+    }
+}
+
+pub fn delta_label(k: &str, lang: Lang) -> &str {
+    match k {
+        "steady_rps" => lang.t("Steady Arrival Rate", "稳态到达速率"),
+        "business_request_success_rate" => lang.t("Business Request Success", "请求级业务成功率"),
+        "business_iteration_success_rate" => {
+            lang.t("Business Iteration Success", "迭代级业务成功率")
+        }
+        "http_error_rate" => lang.t("HTTP Error Rate", "HTTP 错误率"),
+        "p95_latency_ms" => lang.t("P95 Latency", "P95 延迟"),
+        "p99_latency_ms" => lang.t("P99 Latency", "P99 延迟"),
+        "service_cpu_peak_cores" => lang.t("Service CPU Peak", "服务端 CPU 峰值"),
+        "service_memory_peak_mib" => lang.t("Service Memory Peak", "服务端内存峰值"),
+        other => other,
+    }
+}
+
+pub fn action_label(a: &str, lang: Lang) -> &str {
+    match a {
+        "optimize_dominant_trace_span" => lang.t(
+            "Optimize Dominant Bottleneck Span & Retest",
+            "优化链路热点瓶颈并同条件复测",
+        ),
+        "raise_max_concurrency_and_replan" => lang.t(
+            "Raise max_concurrency & Re-review Plan",
+            "调高并发上限并重审计划",
+        ),
+        "relieve_load_generator_headroom" => {
+            lang.t("Relieve Load Generator Headroom", "释放压测机资源余量")
+        }
+        "verify_steady_arrival_pacing" => lang.t(
+            "Inspect Arrival Drops & Latency Spikes",
+            "核查掉速与延迟尖峰时间桶",
+        ),
+        "collect_service_range_metrics" => lang.t(
+            "Collect Aligned Service Range Metrics",
+            "补齐服务端区间时序观测",
+        ),
+        "increase_service_sampling_coverage" => lang.t(
+            "Increase Service Sampling Coverage",
+            "提高服务端采样点覆盖度",
+        ),
+        "attach_dependency_series" => {
+            lang.t("Attach Dependency Time-Series", "补充下游依赖时间窗观测")
+        }
+        "inspect_business_assertion_failures" => lang.t(
+            "Inspect Business Assertion Failures",
+            "排查业务断言失败响应",
+        ),
+        "step_up_next_load_tier" => lang.t(
+            "Step Up to Next Load Tier Under Same Conditions",
+            "保持同条件进入下一压测档位",
+        ),
+        "rerun_complete_steady_window" => {
+            lang.t("Rerun With Complete Steady Window", "补齐完整稳态窗后重测")
+        }
+        other => other,
+    }
+}
+
+pub fn hyp_label(c: &str, lang: Lang) -> &str {
+    match c {
+        "GENERATOR_BOTTLENECK" => lang.t("Load Generator Bottleneck", "发压端受限"),
+        "CONTAINER_CPU_THROTTLING" => lang.t("Container CPU CFS Throttling", "容器 CPU CFS 限流"),
+        "NODE_NOISY_NEIGHBOR" => lang.t("Host Node Noisy Neighbor", "宿主机节点邻居抢占"),
+        "CONNECTION_POOL_EXHAUSTION" => {
+            lang.t("DB Connection Pool Exhaustion", "数据库连接池排队耗尽")
+        }
+        "JVM_GC_STALL" => lang.t("High JVM GC Pause Ratio", "JVM GC 停顿过高"),
+        "JVM_LOCK_CONTENTION" => lang.t(
+            "JVM Lock Contention (BLOCKED Threads)",
+            "JVM 同步锁竞争（BLOCKED 线程）",
+        ),
+        "INGRESS_OR_GATEWAY_QUEUEING" => lang.t(
+            "Ingress / Gateway Queueing or Rate-Limiting",
+            "Ingress / 网关层排队或限流",
+        ),
+        "EXTERNAL_IO_OR_DOWNSTREAM_RPC_BOTTLENECK" => lang.t(
+            "Downstream External RPC / HTTP Blocking",
+            "下游外部 RPC / HTTP 调用阻塞",
+        ),
+        "NETWORK_OR_TLS_BOTTLENECK" => lang.t(
+            "Connect/TLS Overhead or Pod Packet Drops",
+            "建连/TLS 或网络丢包",
+        ),
+        "DEPENDENCY_BOTTLENECK" => {
+            lang.t("Downstream Dependency Degradation", "下游依赖异常/慢响应")
+        }
+        "SERVICE_RESOURCE_SATURATION" => {
+            lang.t("Service Container Resource Saturation", "服务容器资源触顶")
+        }
+        "NON_CPU_TTFB_BOTTLENECK" => lang.t(
+            "Non-CPU TTFB Bottleneck (App / Downstream)",
+            "非容器 CPU 瓶颈（服务端/下游 TTFB 阻塞）",
+        ),
+        "INTERNAL_CONTENTION_OR_LOGIC_DEFECT" => lang.t(
+            "Internal Contention or Unobserved Dependency",
+            "应用内部阻塞或未观测依赖",
+        ),
+        "ASYNC_TERMINAL_OR_BACKLOG_BOTTLENECK" => lang.t(
+            "Async Worker Consumption or Write-Lock Backlog",
+            "后台异步消费或写锁积压瓶颈",
+        ),
+        "L2_ISOLATION_OR_CLEANUP_DEFECT" => lang.t(
+            "L2/L3 Isolation Probe or Cleanup Verification Defect",
+            "L2/L3 隔离防误路由或清理核验缺陷",
+        ),
+        "CHAIN_HOP_BOTTLENECK" => {
+            lang.t("Multi-Service Chain Hop Bottleneck", "多服务全链路瓶颈定位")
+        }
+        "TRACE_SPAN_BOTTLENECK" => lang.t(
+            "Internal Trace Span Bottleneck (SQL / Downstream RPC)",
+            "链路内部 Span 热点瓶颈（慢 SQL / 下游 RPC）",
+        ),
+        other => other,
+    }
+}
+
+pub fn hyp_next_step(c: &str, lang: Lang) -> Option<&'static str> {
+    match c {
+        "EXTERNAL_IO_OR_DOWNSTREAM_RPC_BOTTLENECK" => Some(lang.t(
+            "Inspect slow or sequential downstream HTTP/RPC calls inside the app; if downstream cannot be changed immediately, add parallel fan-out, short-TTL caching, and timeout/circuit-breaker protection upstream.",
+            "排查应用内部发起的下游 HTTP/RPC 串行或慢调用；若下游短期不可改，优先在上游落地并行调用、短 TTL 缓存及超时降级/限流保护。",
+        )),
+        "NON_CPU_TTFB_BOTTLENECK" => Some(lang.t(
+            "Do not blindly scale Pods; attach runtime/tracing telemetry and inspect slow SQL, connection pool waiting, or downstream calls first.",
+            "先不扩 Pod；接入应用运行时/链路观测，优先排查慢 SQL、连接池排队或下游远程调用。",
+        )),
+        "CONTAINER_CPU_THROTTLING" => Some(lang.t(
+            "Review container CPU limits vs. application thread pools, eliminate CFS throttling, and retest under identical conditions.",
+            "核对容器 CPU Limit 与应用并发/线程池配置，消除 CFS CPU 限流后同条件复测。",
+        )),
+        "NODE_NOISY_NEIGHBOR" => Some(lang.t(
+            "Inspect high-load neighbor Pods on the same host node or isolate scheduling before retesting.",
+            "排查同宿主机高负载邻居 Pod 或尝试调度隔离后复测。",
+        )),
+        "CONNECTION_POOL_EXHAUSTION" => Some(lang.t(
+            "Inspect slow queries, long transactions, and DB pool max size to eliminate pending queue waits.",
+            "排查数据库慢查询、长事务与连接池上限配置，消除连接排队。",
+        )),
+        "JVM_GC_STALL" => Some(lang.t(
+            "Review heap sizing, allocation hotspots, and GC logs to reduce GC pause overhead.",
+            "检查堆内存配置、对象分配热点与 GC 日志，降低 GC 停顿占比。",
+        )),
+        "JVM_LOCK_CONTENTION" => Some(lang.t(
+            "Capture thread dumps (jstack) during load to pinpoint lock holders and contention hotspots.",
+            "采集压测期间线程堆栈（jstack）定位同步锁持有点与争用热点。",
+        )),
+        "INGRESS_OR_GATEWAY_QUEUEING" => Some(lang.t(
+            "Inspect Ingress/gateway connection pools, rate-limit rules, and upstream forwarding timeouts.",
+            "检查 Ingress/网关连接池、限流规则与上游超时转发配置。",
+        )),
+        "NETWORK_OR_TLS_BOTTLENECK" => Some(lang.t(
+            "Inspect Keep-Alive connection reuse, TLS handshake overhead, and container packet drops.",
+            "排查网关 Keep-Alive 连接复用、TLS 握手开销与容器网络丢包。",
+        )),
+        "DEPENDENCY_BOTTLENECK" => Some(lang.t(
+            "Correlate dependency logs, slow queries, and saturation during latency/error spike buckets.",
+            "按延迟/错误尖峰时间桶核对下游依赖日志、慢查询与资源饱和度。",
+        )),
+        "SERVICE_RESOURCE_SATURATION" => Some(lang.t(
+            "Profile CPU/memory hotspots before adjusting algorithms, replica counts, or resource limits.",
+            "剖析热点 CPU/内存占用，评估算法优化或按需调整副本/资源配额。",
+        )),
+        "GENERATOR_BOTTLENECK" => Some(lang.t(
+            "Resolve load generator concurrency limits or host saturation before re-measuring service capacity.",
+            "先解决发压机并发上限或宿主余量不足，再重新验证服务真实承载力。",
+        )),
+        "INTERNAL_CONTENTION_OR_LOGIC_DEFECT" => Some(lang.t(
+            "Inspect application error logs, internal locks, and unobserved downstream calls during failing buckets.",
+            "按失败或慢响应时间桶排查应用错误日志、内部锁及未观测下游。",
+        )),
+        "ASYNC_TERMINAL_OR_BACKLOG_BOTTLENECK" => Some(lang.t(
+            "Inspect async worker throughput, queue backlog, DB write-lock contention, and retry/DLQ logs.",
+            "排查后台异步 Worker 消费速率、任务队列积压、数据库写锁争用及失败重试日志。",
+        )),
+        "L2_ISOLATION_OR_CLEANUP_DEFECT" => Some(lang.t(
+            "Fix unmarked-write rejection, late-callback rejection, or cleanup endpoints before re-running.",
+            "先修复目标服务的无标记写入拒绝逻辑、晚到回调拦截或清理路径，再重新执行验证。",
+        )),
+        "CHAIN_HOP_BOTTLENECK" => Some(lang.t(
+            "Profile the dominant service/stage in the chain (resources, queue consumption, retries), optimize it, and retest under the same topology.",
+            "优先剖析全链路占比最高的服务/阶段，结合该服务的容器资源、队列消费速率与重试日志做针对性优化，再以相同拓扑复测对比。",
+        )),
+        "TRACE_SPAN_BOTTLENECK" => Some(lang.t(
+            "Optimize the dominant SQL statement or downstream RPC span shown in the Distributed Trace Breakdown below (eliminate N+1 loops, add indexes/batching, or parallelize/cache slow external calls), then retest under identical conditions.",
+            "优先优化下方「分布式链路 Span 拆解」中占比最高的慢 SQL 或下游 RPC（消除 N+1 循环查询、补充索引/批量查询，或对慢下游做并行化/短 TTL 缓存），随后同条件复测验证。",
+        )),
+        _ => None,
+    }
+}
+
+pub fn layer_label(l: &str, lang: Lang) -> &str {
+    match l {
+        "generator" => lang.t("Load Generator & Concurrency", "发压机与并发"),
+        "network_tls" => lang.t("Network Connect & TLS", "网络建连与 TLS"),
+        "payload_transfer" => lang.t("Payload Transfer", "响应体传输"),
+        "pod_resources" => lang.t("Pod Resources & CFS Throttling", "Pod 资源与 CFS 限流"),
+        "host_node" => lang.t("Host Node", "宿主机节点"),
+        "app_runtime_and_dependencies" => {
+            lang.t("App Runtime & Dependencies", "应用运行时与下游依赖")
+        }
+        other => other,
+    }
+}
+
+pub fn layer_status_meta(s: &str, lang: Lang) -> (&str, &'static str) {
+    match s {
+        "cleared" => (lang.t("✓ Cleared", "✓ 已排除"), "ok"),
+        "suspect" => (lang.t("● Suspect", "● 瓶颈聚焦"), "bad"),
+        "blind_spot" => (lang.t("○ Blind Spot", "○ 观测盲区"), "warn"),
+        "unknown" => (lang.t("○ Incomplete", "○ 采样不完整"), "warn"),
+        other => (other, ""),
+    }
+}
+
+pub fn conf_label(c: &str, lang: Lang) -> &str {
+    match c {
+        "high" => lang.t("High Confidence", "高置信度"),
+        "medium" => lang.t("Medium Confidence", "中置信度"),
+        "low" => lang.t("Low Confidence", "低置信度"),
+        other => other,
+    }
+}
+
+pub fn cap_label(c: &str, lang: Lang) -> &str {
+    match c {
+        "ingress" => lang.t("Ingress Gateway Metrics", "Ingress 网关指标"),
+        "jvm_runtime" => lang.t("JVM Runtime Metrics", "JVM 运行时指标"),
+        "http_app_metrics" => lang.t("App HTTP Duration Metrics", "应用内部 HTTP 耗时"),
+        "database_exporter" => lang.t("Database Exporter", "数据库 Exporter"),
+        "cache_exporter" => lang.t("Cache Exporter", "缓存 Exporter"),
+        other => other,
+    }
+}
+
+pub fn severity_meta(s: &str, lang: Lang) -> (&str, &'static str) {
+    match s {
+        "invalidates_bound" => (lang.t("Invalidates Bound", "阻断下界"), "bad"),
+        "limits_conclusion" => (lang.t("Caveat", "边界提示"), "warn"),
+        other => (other, "warn"),
+    }
+}
+
+pub fn iso_domain_label(d: &str, lang: Lang) -> &str {
+    match d {
+        "credentials" => lang.t("Credentials", "凭据"),
+        "database" => lang.t("Database", "数据库"),
+        "cache" => lang.t("Cache", "缓存"),
+        "queue" => lang.t("Queue", "消息队列"),
+        "scheduler" => lang.t("Scheduler", "定时任务"),
+        "external_calls" => lang.t("External Calls", "外部调用"),
+        other => other,
+    }
+}
+
+pub fn iso_mode_meta(m: &str, lang: Lang) -> (&str, &'static str) {
+    match m {
+        "isolated" => (lang.t("Isolated", "独立隔离"), "ok"),
+        "mock" => (lang.t("Mock Boundary", "模拟边界"), "warn"),
+        "blocked" => (lang.t("Blocked", "已阻断"), "ok"),
+        "shared" => (lang.t("Shared Risk", "共享风险"), "bad"),
+        "unknown" => (lang.t("Unknown", "未知"), "bad"),
+        other => (other, ""),
+    }
+}
+
+pub fn chain_mode_meta(m: &str, lang: Lang) -> (&str, &'static str) {
+    match m {
+        "real_isolated" => (lang.t("Real Isolated", "真实隔离服务"), "ok"),
+        "mock" => (lang.t("Mock Boundary", "模拟边界"), "warn"),
+        "shared" => (lang.t("Shared Risk", "共享风险"), "bad"),
+        "unknown" => (lang.t("Unknown", "未知"), "bad"),
+        other => (other, ""),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnosis Counterexample, Layer Audit, Hypothesis, Boundary & Retest Texts
+// ---------------------------------------------------------------------------
+
+pub fn ce_msg(code: &str, lang: Lang) -> &'static str {
+    match code {
+        "SERVICE_UNOBSERVED" => lang.t(
+            "No service resource time-series provided; client metrics alone cannot establish a complete capacity lower bound.",
+            "未提供服务端资源时序观测，不能仅凭客户端结果确立完整容量下界。",
+        ),
+        "SERVICE_SNAPSHOT_ONLY" => lang.t(
+            "Service input is a single snapshot only and cannot reflect peaks or fluctuations during load.",
+            "服务端输入仅为单次资源快照，无法反映压测期间的峰值与波动。",
+        ),
+        "SERVICE_REPLICA_CHANGED" => lang.t(
+            "Desired replica count changed during the load window; cannot establish a stable-replica capacity lower bound.",
+            "压测主窗内服务端期望副本数发生变化，无法确立稳定副本条件下的容量下界。",
+        ),
+        "SERVICE_WINDOW_MISMATCH" => lang.t(
+            "Service observation range has no overlapping points with the load window.",
+            "服务端观测时间窗与压测主窗无有效重叠点。",
+        ),
+        "SERVICE_METRICS_GAP" => lang.t(
+            "Service CPU or memory has missing samples in the load window; gaps are never zero-filled and true peaks cannot be extrapolated.",
+            "压测主窗内服务端 CPU 或内存存在缺测，空缺不补零且不可外推真实峰值。",
+        ),
+        "NO_RECOVERY_UNOBSERVED" => lang.t(
+            "No post-load service recovery samples provided; cannot confirm resource or backlog drop.",
+            "未提供停压后的服务端恢复窗样本，无法确认积压与资源是否回落。",
+        ),
+        "NO_RECOVERY_INCOMPLETE" => lang.t(
+            "Service resources or backlog did not fully return to baseline after load stopped.",
+            "停压后服务端资源或积压未观察到完全回落。",
+        ),
+        "DEPENDENCY_UNOBSERVED" => lang.t(
+            "No downstream dependency telemetry provided; hidden DB, cache, or downstream bottlenecks cannot be ruled out.",
+            "未提供下游依赖观测，无法排除隐藏的数据库、缓存或下游放大瓶颈。",
+        ),
+        "DEPENDENCY_MOCKED" => lang.t(
+            "Mocked dependencies present; results cannot be extrapolated to real downstream capacity.",
+            "存在模拟依赖，结果不可外推到真实下游承载能力。",
+        ),
+        "EXECUTION_TIMESERIES_MISSING" => lang.t(
+            "Execution window or bucketed time-series metrics are missing (e.g., dry-run or legacy execution.json).",
+            "缺少执行时间窗或分桶时序指标（例如 dry-run 或旧版 execution.json）。",
+        ),
+        "NO_STEADY_WINDOW" => lang.t(
+            "Steady window duration after trimming boundaries is too short to establish a stable capacity lower bound.",
+            "剔除首尾边界后的稳态窗时长不足，无法据此确立稳定容量下界。",
+        ),
+        "GENERATOR_SATURATED_COARSE" => lang.t(
+            "Host 1-minute load average (posix-loadavg) is elevated and may reflect unrelated local processes; verify generator headroom.",
+            "本机 1 分钟系统平均负载（posix-loadavg）偏高，可能包含其他本机进程干扰，请注意核对发压机余量。",
+        ),
+        "GENERATOR_SATURATED_CPU" => lang.t(
+            "Load generator CPU utilization reached saturation threshold; results may be client-limited.",
+            "压测机 CPU 占比达到过载阈值，结果可能受发压端能力限制。",
+        ),
+        "GENERATOR_SATURATED_MEM" => lang.t(
+            "Load generator memory utilization reached saturation threshold; results may be client-limited.",
+            "压测机内存占比达到过载阈值，结果可能受发压端能力限制。",
+        ),
+        "CONCURRENCY_CAPPED" => lang.t(
+            "Active concurrency hit max_concurrency alongside dropped iterations or arrival shortfall; capped traffic must not be reported as service capacity.",
+            "活跃并发触及 max_concurrency 上限并伴随掉迭代或到达率不足，禁止将受限流量误判为服务容量。",
+        ),
+        "ARRIVAL_RATE_SHORTFALL_RATIO" => lang.t(
+            "Steady-window arrival rate fell below the planned minimum; capacity cannot be claimed at the planned rate.",
+            "稳态窗实际到达速率低于计划下限，不能按计划速率宣称容量。",
+        ),
+        "ARRIVAL_RATE_SHORTFALL_DROPPED" => lang.t(
+            "Dropped iteration ratio exceeded threshold; target load profile was not sustained.",
+            "压测调度器丢弃迭代比例超过阈值，未按目标负载模型持续发压。",
+        ),
+        "ARRIVAL_RATE_UNSTABLE" => lang.t(
+            "More than 20% of 1-second buckets in the steady window dropped severely below target rate, distorting load pacing.",
+            "尽管总量接近计划，但稳态窗内超过 20% 的秒级时间桶显著掉速，负载节奏失真。",
+        ),
+        "MISROUTING_PROBE_FAILED" => lang.t(
+            "Pre-flight misrouting probe was not rejected as expected; write load was aborted to protect shared resources.",
+            "发压前防误路由探针未按预期拒绝无标记写入，已阻断写入压测以防污染共享资源。",
+        ),
+        "SUBMIT_OK_TERMINAL_FAILED" => lang.t(
+            "Write/async submission appeared to succeed (e.g., HTTP 200/202), but background tasks failed or timed out; acceptance must not be mistaken for completion.",
+            "写入/异步受理看似成功（如 HTTP 200/202），但后台任务终态失败或超时，禁止将受理成功误判为业务完成。",
+        ),
+        "DRAIN_INCOMPLETE" => lang.t(
+            "In-flight async tasks did not all reach terminal state within the post-load drain window.",
+            "停压后在途异步任务未在排空窗口内全部到达终态，存在积压或超时滞留。",
+        ),
+        "CLEANUP_FAILED" => lang.t(
+            "Post-run cleanup endpoint failed; cannot confirm isolated test data was removed.",
+            "隔离写入压测后的清理接口执行失败，无法确认测试数据已清除。",
+        ),
+        "RESIDUE_DETECTED" => lang.t(
+            "Post-cleanup residue check was non-zero; leftover records or orphan tasks remain in the isolated environment.",
+            "清理后残留核验未归零，隔离环境中仍存在未清理记录或孤儿任务。",
+        ),
+        "LATE_CALLBACK_PROBE_FAILED" => lang.t(
+            "Pre-flight late/unmarked callback probe was not rejected as expected; cross-isolation callback contamination risk exists.",
+            "发压前晚到/无标记回调探针未被预期拒绝，存在跨隔离域晚到回调污染风险。",
+        ),
+        "CHAIN_TRACE_UNAVAILABLE" => lang.t(
+            "Failed to collect correlated multi-hop traces; multi-service bottleneck attribution unavailable.",
+            "未能采集到有效的全链路逐跳关联记录，无法定位多服务瓶颈。",
+        ),
+        "HTTP_OK_BUSINESS_FAILED" => lang.t(
+            "HTTP transport succeeded, but request-level or iteration-level business assertions failed; HTTP 200 must not be reported as business success.",
+            "HTTP 传输看似正常，但请求级或迭代级业务断言失败，禁止将 HTTP 200 误判为业务达标。",
+        ),
+        _ => "",
+    }
+}
+
+pub fn ce_coarse_sampling_msg(min_obs: usize, step: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Service load window covered only {min_obs} valid points (step {step}s), below the minimum required points."
+        ),
+        Lang::Zh => format!(
+            "服务端主窗仅覆盖 {min_obs} 个有效点（步长 {step}s），低于最小采样点要求。"
+        ),
+    }
+}
+
+pub fn ce_early_stop_msg(status: &str, reason: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Run ended early (status={status}, reason={reason})."),
+        Lang::Zh => format!("本次运行提前结束（status={status}, reason={reason}）。"),
+    }
+}
+
+pub fn ce_iso_mock_msg(domains: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Isolation contract includes mocked dependencies ({domains}); mocked downstream capacity cannot be extrapolated to production."
+        ),
+        Lang::Zh => format!(
+            "隔离声明包含模拟依赖（{domains}），模拟下游的容量不能外推到真实生产。"
+        ),
+    }
+}
+
+pub fn ce_chain_retry_msg(traces: usize, retries: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Significant retry amplification observed across chain ({retries} retries across {traces} traces); inspect downstream jitter or timeout settings."
+        ),
+        Lang::Zh => format!(
+            "全链路观测到明显重试放大（{traces} 条链路累计重试 {retries} 次），需核查下游抖动或超时阈值。"
+        ),
+    }
+}
+
+pub fn ce_chain_mock_boundary_msg(mocks: &[String], diffs_len: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            let mut parts = Vec::new();
+            if !mocks.is_empty() {
+                parts.push(format!("mock services: {}", mocks.join(", ")));
+            }
+            if diffs_len > 0 {
+                parts.push(format!("environment diffs: {diffs_len}"));
+            }
+            format!(
+                "Chain still includes mocked boundaries or environment differences ({}); conclusions must carry these caveats.",
+                parts.join("; ")
+            )
+        }
+        Lang::Zh => {
+            let mut parts = Vec::new();
+            if !mocks.is_empty() {
+                parts.push(format!("模拟服务：{}", mocks.join(", ")));
+            }
+            if diffs_len > 0 {
+                parts.push(format!("环境差异：{diffs_len} 项"));
+            }
+            format!(
+                "全链路仍含模拟边界或与生产存在环境差异（{}），结论须附带该边界说明。",
+                parts.join("；")
+            )
+        }
+    }
+}
+
+pub fn recovery_backlog_detail(val: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Non-zero backlog remaining at end of recovery window (backlog={val})"),
+        Lang::Zh => format!("停压恢复窗末尾仍有积压 backlog={val}"),
+    }
+}
+
+pub fn recovery_cpu_detail(lang: Lang) -> String {
+    lang.t(
+        "CPU did not clearly drop back toward baseline by end of recovery window",
+        "停压恢复窗末尾 CPU 未明显回落",
+    )
+    .into()
+}
+
+pub fn layer_summary(
+    layer: &str,
+    status: &str,
+    has_partial_pod: bool,
+    missing_caps: &[String],
+    lang: Lang,
+) -> String {
+    match (layer, status) {
+        ("generator", "suspect") => lang.t(
+            "Load generator hit concurrency cap or resource saturation; client-side bottleneck.",
+            "压测机并发触顶或资源过载，发压端受限。",
+        ).into(),
+        ("generator", "cleared") => lang.t(
+            "Load generator headroom and concurrency are healthy; client bottleneck ruled out.",
+            "压测机余量与并发正常，已排除发压端瓶颈。",
+        ).into(),
+        ("generator", _) => lang.t("Generator headroom samples unavailable.", "缺少压测机余量采样。").into(),
+
+        ("network_tls", "suspect") => lang.t(
+            "High connect/TLS latency share or Pod network packet drops observed.",
+            "建连/TLS 耗时占比高或出现 Pod 网络丢包。",
+        ).into(),
+        ("network_tls", "cleared") => lang.t(
+            "Low connect/TLS overhead and zero packet drops; network handshake bottleneck ruled out.",
+            "建连与 TLS 开销低且无丢包，已排除客户端建连瓶颈。",
+        ).into(),
+        ("network_tls", _) => lang.t("HTTP phase timing breakdown unavailable.", "无阶段耗时拆解数据。").into(),
+
+        ("payload_transfer", "suspect") => lang.t(
+            "Response transfer share is high; inspect payload size or network bandwidth.",
+            "响应体传输耗时占比偏高，需排查大报文或带宽。",
+        ).into(),
+        ("payload_transfer", "cleared") => lang.t(
+            "Response transfer overhead is minimal; payload/bandwidth bottleneck ruled out.",
+            "响应体传输开销低，已排除大报文传输瓶颈。",
+        ).into(),
+        ("payload_transfer", _) => lang.t("Response transfer timing unavailable.", "无传输阶段耗时数据。").into(),
+
+        ("pod_resources", "suspect") => lang.t(
+            "Container resources approached limits, experienced CFS CPU throttling, or restarted in window.",
+            "容器资源接近限额、发生 CFS CPU 限流或主窗内重启。",
+        ).into(),
+        ("pod_resources", "cleared") => lang.t(
+            "Container CPU, memory, CFS throttling, and restarts are all healthy; do not blindly scale Pods.",
+            "容器 CPU、内存、CFS 限流与重启均正常，不建议盲目扩容 Pod。",
+        ).into(),
+        ("pod_resources", _) => {
+            if has_partial_pod {
+                lang.t(
+                    "Too few service samples in load window; observed points show no CPU/memory/CFS saturation.",
+                    "主窗内服务端采样点偏少，已测点位 CPU/内存/CFS 均未见饱和。",
+                ).into()
+            } else {
+                lang.t("Aligned service container time-series unavailable.", "缺少对齐的服务端容器时序观测。").into()
+            }
+        }
+
+        ("host_node", "suspect") => lang.t(
+            "Host node CPU is near saturation; noisy-neighbor contention risk.",
+            "宿主机节点 CPU 接近饱和，存在邻居资源抢占风险。",
+        ).into(),
+        ("host_node", "cleared") => lang.t(
+            "Host node CPU has ample headroom; noisy-neighbor contention ruled out.",
+            "宿主机节点 CPU 充裕，已排除节点邻居抢占。",
+        ).into(),
+        ("host_node", _) => lang.t("Host node CPU metrics unavailable.", "未采集到宿主机节点 CPU 指标。").into(),
+
+        ("app_runtime_and_dependencies", "suspect") => lang.t(
+            "TTFB dominates or DB pool/GC/dependency anomalies observed; bottleneck centers on app runtime or downstream.",
+            "TTFB 主导或已观测到连接池/GC/下游异常，瓶颈聚焦在应用运行时或下游依赖。",
+        ).into(),
+        ("app_runtime_and_dependencies", "blind_spot") => match lang {
+            Lang::En => {
+                let what = if missing_caps.is_empty() {
+                    "dependency".to_string()
+                } else {
+                    missing_caps.join(", ")
+                };
+                format!("Cluster Prometheus lacks {what} metrics; observability blind spot exists.")
+            }
+            Lang::Zh => {
+                let what = if missing_caps.is_empty() {
+                    "依赖".to_string()
+                } else {
+                    missing_caps.join(", ")
+                };
+                format!("集群 Prometheus 尚未接入 {what} 指标，存在可观测性盲区。")
+            }
+        },
+        ("app_runtime_and_dependencies", _) => lang.t(
+            "Application runtime and downstream dependencies are healthy.",
+            "应用运行时与下游依赖均正常。",
+        ).into(),
+        _ => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layer_evidence(
+    layer: &str,
+    lang: Lang,
+    peak_vus_txt: &str,
+    max_concurrency: i64,
+    dropped: i64,
+    gen_cpu: &str,
+    hr_source: &str,
+    conn_ms: &str,
+    conn_sh: &str,
+    net_drops: &str,
+    recv_ms: &str,
+    recv_sh: &str,
+    cpu_rat: &str,
+    mem_rat: &str,
+    thr: &str,
+    rst: &str,
+    node_cpu: &str,
+    node_cnt: i64,
+    ttfb_ms: &str,
+    ttfb_sh: &str,
+    srv_avg: &str,
+    hik_act: &str,
+    hik_pnd: &str,
+    gc: &str,
+    blk: &str,
+    wait: &str,
+    missing_caps: &[String],
+) -> String {
+    match (layer, lang) {
+        ("generator", Lang::En) => format!(
+            "VU {peak_vus_txt}/{max_concurrency} · dropped {dropped} · generator load {gen_cpu} ({hr_source})"
+        ),
+        ("generator", Lang::Zh) => format!(
+            "VU {peak_vus_txt}/{max_concurrency} · 掉迭代 {dropped} · 发压机负载 {gen_cpu} ({hr_source})"
+        ),
+        ("network_tls", Lang::En) => format!(
+            "Connect+TLS P95 {conn_ms} ({conn_sh} of total) · Pod packet drops {net_drops}/s"
+        ),
+        ("network_tls", Lang::Zh) => format!(
+            "建连+TLS P95 {conn_ms} (占总耗时 {conn_sh}) · Pod 丢包 {net_drops}/s"
+        ),
+        ("payload_transfer", Lang::En) => format!("Receiving P95 {recv_ms} ({recv_sh} of total)"),
+        ("payload_transfer", Lang::Zh) => format!("响应传输 P95 {recv_ms} (占总耗时 {recv_sh})"),
+        ("pod_resources", Lang::En) => format!(
+            "CPU {cpu_rat} of limit · Mem {mem_rat} of limit · CFS throttled {thr} · restarts {rst}"
+        ),
+        ("pod_resources", Lang::Zh) => format!(
+            "CPU 占限额 {cpu_rat} · 内存占限额 {mem_rat} · CFS 限流 {thr} · 窗内重启 {rst}"
+        ),
+        ("host_node", Lang::En) => format!("Host CPU peak {node_cpu} ({node_cnt} node(s))"),
+        ("host_node", Lang::Zh) => format!("宿主机 CPU 峰值 {node_cpu} (关联节点 {node_cnt} 台)"),
+        ("app_runtime_and_dependencies", Lang::En) => {
+            let suffix = if missing_caps.is_empty() {
+                String::new()
+            } else {
+                format!(" · missing {}", missing_caps.join(", "))
+            };
+            format!(
+                "TTFB P95 {ttfb_ms} ({ttfb_sh} of total) · server avg {srv_avg} · Hikari active {hik_act}/pending {hik_pnd} · GC pause {gc} · threads blocked {blk}/waiting {wait}{suffix}"
+            )
+        }
+        ("app_runtime_and_dependencies", Lang::Zh) => {
+            let suffix = if missing_caps.is_empty() {
+                String::new()
+            } else {
+                format!(" · 未接入 {}", missing_caps.join(", "))
+            };
+            format!(
+                "TTFB P95 {ttfb_ms} (占总耗时 {ttfb_sh}) · 服务端均耗时 {srv_avg} · Hikari 活跃 {hik_act}/排队 {hik_pnd} · GC 停顿 {gc} · 线程 阻塞 {blk}/等待 {wait}{suffix}"
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+pub fn hyp_summary(code: &str, lang: Lang) -> &'static str {
+    match code {
+        "GENERATOR_BOTTLENECK" => lang.t(
+            "Load generator resources or concurrency limit capped the applied arrival rate.",
+            "发压端资源或并发上限受限，导致目标到达率未能稳定施加到被测服务。",
+        ),
+        "CONTAINER_CPU_THROTTLING" => lang.t(
+            "Significant container CFS CPU throttling occurred in the load window, which can inflate tail latency even at modest average CPU.",
+            "容器在主窗内出现明显 CFS CPU 限流，即使平均 CPU 不高也可能导致尾延迟飙升。",
+        ),
+        "NODE_NOISY_NEIGHBOR" => lang.t(
+            "Host node CPU is near saturation, indicating potential noisy-neighbor contention.",
+            "Pod 所在宿主机节点 CPU 接近饱和，可能存在同节点邻居抢占。",
+        ),
+        "CONNECTION_POOL_EXHAUSTION" => lang.t(
+            "Database connection pool waiting detected (hikaricp_connections_pending > 0).",
+            "主窗内观测到数据库连接池排队等待（hikaricp_connections_pending > 0）。",
+        ),
+        "JVM_GC_STALL" => lang.t(
+            "Elevated JVM GC pause ratio during the load window may directly amplify tail latency.",
+            "主窗内 JVM GC 停顿占比偏高，可能直接放大接口尾延迟。",
+        ),
+        "JVM_LOCK_CONTENTION" => lang.t(
+            "JVM BLOCKED threads observed during the load window, indicating synchronized lock contention.",
+            "主窗内观测到 JVM BLOCKED 状态线程，存在同步锁竞争。",
+        ),
+        "INGRESS_OR_GATEWAY_QUEUEING" => lang.t(
+            "Client TTFB far exceeds internal server processing time; bottleneck lies in Ingress/gateway queueing or rate-limiting.",
+            "客户端 TTFB 远高于服务端内部处理耗时，瓶颈位于 Ingress/网关层排队或限流。",
+        ),
+        "NETWORK_OR_TLS_BOTTLENECK" => lang.t(
+            "High connect/TLS latency share or Pod network packet drops observed.",
+            "建连/TLS 耗时占比偏高或观测到 Pod 网络丢包。",
+        ),
+        "DEPENDENCY_BOTTLENECK" => lang.t(
+            "Downstream dependencies showed elevated errors, latency spikes, or saturation during load.",
+            "下游依赖在同步压测窗内出现错误率抬升、延迟激增或高饱和，可能引发业务降级或响应变慢。",
+        ),
+        "SERVICE_RESOURCE_SATURATION" => lang.t(
+            "Target service approached container resource limits or had OOM events in window.",
+            "被测服务在主窗内接近资源上限或出现 OOM 记录，存在计算/内存瓶颈。",
+        ),
+        "L2_ISOLATION_OR_CLEANUP_DEFECT" => lang.t(
+            "Pre-flight misrouting probe, late-callback probe, cleanup, or residue verification failed; fix isolation/cleanup paths before retesting.",
+            "隔离写入/全链路的防误路由拦截、晚到回调拒绝、自动清理或残留核验未通过；需先修复隔离边界与清理路径，再重新验证。",
+        ),
+        "ASYNC_TERMINAL_OR_BACKLOG_BOTTLENECK" => lang.t(
+            "Async tasks failed/timed out or did not drain to zero; bottleneck lies in background workers, write-lock contention, or queue backlog.",
+            "异步任务终态失败、超时或停压后未能在排空窗口内归零，瓶颈位于后台消费处理能力、写锁争用或任务队列积压。",
+        ),
+        "EXTERNAL_IO_OR_DOWNSTREAM_RPC_BOTTLENECK" => lang.t(
+            "Container CPU/throttling, host node, JVM GC, locks, and HikariCP DB pool are all healthy while threads wait; strongly points to blocking external RPC/HTTP calls.",
+            "已排除容器 CPU/限流、宿主机、JVM GC、线程锁与 HikariCP 数据库连接池排队，且线程处于 waiting/timed-waiting；强烈指向应用内部发起的下游外部 RPC/HTTP 调用阻塞。",
+        ),
+        "NON_CPU_TTFB_BOTTLENECK" => lang.t(
+            "Generator, connect/TLS, Pod CPU/memory/CFS, and host node are all cleared while TTFB dominates; do not blindly scale Pods—inspect DB pools, threads, or downstream queries first.",
+            "已排除发压端、建连/TLS、容器 CPU/内存/限流与宿主机抢占，TTFB 占主导；不建议盲目扩容 Pod，优先排查应用连接池/线程阻塞或数据库/下游慢查询。",
+        ),
+        "INTERNAL_CONTENTION_OR_LOGIC_DEFECT" => lang.t(
+            "Generator is healthy and container resources are not saturated, yet business or latency thresholds breached; likely internal contention, logic defect, or unobserved dependency.",
+            "发压端未见失真且服务端资源未触顶，但业务或延迟未达标，可能源于应用内锁/连接池争用、业务缺陷或未观测依赖。",
+        ),
+        _ => "",
+    }
+}
+
+pub fn hyp_chain_hop_summary(
+    svc: &str,
+    kind: &str,
+    p95_txt: &str,
+    share_pct: &str,
+    errors: i64,
+    retries: i64,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!(
+            "Multi-service chain bottleneck centers on {svc} ({kind} stage, P95 {p95_txt} ms, {share_pct} of E2E, {errors} errors, {retries} total chain retries)."
+        ),
+        Lang::Zh => format!(
+            "多服务全链路瓶颈聚焦在 {svc}（{kind} 阶段，P95 {p95_txt} ms，占端到端耗时 {share_pct}，错误 {errors} 次，全链路重试 {retries} 次）。"
+        ),
+    }
+}
+
+pub fn hyp_missing_evidence(key: &str, lang: Lang) -> &'static str {
+    match key {
+        "gen_headroom" => lang.t(
+            "Load generator CPU/memory headroom samples",
+            "压测机 CPU/内存余量样本",
+        ),
+        "cpu_limit_threads" => lang.t(
+            "CPU limit vs. application thread pool configuration",
+            "CPU limit 与应用线程数配置核对",
+        ),
+        "node_steal" => lang.t(
+            "Node CPU steal & co-located high-load Pods",
+            "节点级 CPU steal 与同节点高负载 Pod 清单",
+        ),
+        "db_slow_query" => lang.t(
+            "Database slow queries & max pool size config",
+            "数据库慢查询与连接池最大连接数配置",
+        ),
+        "gc_logs" => lang.t("Heap allocation rate & GC logs", "堆内存分配速率与 GC 日志"),
+        "jstack" => lang.t(
+            "Thread dumps (jstack) to identify lock holders",
+            "线程堆栈（jstack）定位锁持有点",
+        ),
+        "ingress_upstream" => lang.t(
+            "Ingress upstream timing & connection queue metrics",
+            "Ingress 控制器上游耗时与连接排队指标",
+        ),
+        "keepalive_cfg" => lang.t(
+            "Ingress/gateway Keep-Alive connection reuse settings",
+            "Ingress 与网关连接复用配置",
+        ),
+        "dep_logs" => lang.t(
+            "Downstream call logs or traces during error buckets",
+            "按错误时间桶核对下游调用日志或链路追踪",
+        ),
+        "cpu_mem_profile" => lang.t(
+            "CPU/memory flamegraph profiling data",
+            "热点 CPU/内存剖析数据",
+        ),
+        "worker_logs" => lang.t(
+            "Async worker logs, DLQ, and DB write-lock metrics",
+            "后台 Worker 消费日志、死信队列与数据库写锁指标",
+        ),
+        "downstream_tracing" => lang.t(
+            "External downstream call latency logs or distributed tracing",
+            "下游外部服务的调用耗时日志或链路追踪（Tracing）",
+        ),
+        "app_slow_logs" => lang.t(
+            "Application slow-query logs, pool metrics, and tracing",
+            "应用慢查询日志、连接池指标与链路追踪",
+        ),
+        "dep_window" => lang.t(
+            "Aligned downstream dependency time-series",
+            "下游依赖同一时间窗观测数据",
+        ),
+        "app_err_queue" => lang.t(
+            "Application error logs and internal queue/pool metrics",
+            "应用错误日志与内部队列/连接池指标",
+        ),
+        "app_err_lock" => lang.t(
+            "Application error logs and internal lock/pool metrics",
+            "应用错误日志与内部锁/连接池指标",
+        ),
+        _ => "",
+    }
+}
+
+pub fn hyp_missing_caps(caps: &[String], lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Cluster Prometheus missing: {}", caps.join(", ")),
+        Lang::Zh => format!("集群 Prometheus 尚未接入: {}", caps.join(", ")),
+    }
+}
+
+pub fn hyp_mock_svc_missing(svc: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Service is currently mocked ({svc})"),
+        Lang::Zh => format!("该服务当前为模拟边界 ({svc})"),
+    }
+}
+
+pub fn retest_reason(action: &str, lang: Lang) -> &'static str {
+    match action {
+        "raise_max_concurrency_and_replan" => lang.t(
+            "Eliminate dropped iterations and arrival distortion caused by hitting max_concurrency.",
+            "排除并发上限卡死导致的掉迭代与到达率失真。",
+        ),
+        "relieve_load_generator_headroom" => lang.t(
+            "Generator overload distorted sampling; reduce host interference or use a higher-headroom generator and retest.",
+            "压测机过载导致采样失真，需降低宿主干扰或更换余量充足的发压机后重测。",
+        ),
+        "verify_steady_arrival_pacing" => lang.t(
+            "Inspect latency spikes or generator pauses in slow buckets and confirm steady arrival pacing before claiming capacity.",
+            "核查掉速时间桶对应的延迟尖峰或发压机暂停，确认稳态到达率稳定后再评估容量。",
+        ),
+        "collect_service_range_metrics" => lang.t(
+            "Collect an L0 range time-series (e.g. Prometheus range) aligned with this load window; never substitute a snapshot.",
+            "补齐与本次压测主窗对齐的 L0 区间时序（如 Prometheus range），不可用单次快照替代。",
+        ),
+        "increase_service_sampling_coverage" => lang.t(
+            "Use a finer scrape/query step or longer steady duration so the load window has complete coverage above the minimum point threshold.",
+            "缩短服务端采集步长或延长稳态压测时长，确保主窗内覆盖完整且不少于最小有效点数。",
+        ),
+        "attach_dependency_series" => lang.t(
+            "Attach sanitized time-series for key downstream dependencies on the next run to rule out hidden bottlenecks.",
+            "在下次复测时补齐关键下游依赖的脱敏时间窗观测，以排除隐藏瓶颈。",
+        ),
+        "inspect_business_assertion_failures" => lang.t(
+            "Inspect failing responses in the highest business-failure buckets, fix root causes, and retest with identical assertions.",
+            "按业务失败最密集的秒级时间桶核对业务响应退化与依赖错误，修复后用相同断言集复测。",
+        ),
+        "step_up_next_load_tier" => lang.t(
+            "Current tier established a stable lower bound; keep revision, replicas, assertions, and sampling step fixed and step up arrival rate after plan review.",
+            "当前档位已确立稳定下界，可固定修订版本、副本数、断言与采集步长，经计划审查后逐级提高到达率复测。",
+        ),
+        "rerun_complete_steady_window" => lang.t(
+            "Rerun with complete execution time-series and steady window before diagnosing.",
+            "补齐完整执行时序与稳态窗后重新诊断。",
+        ),
+        _ => "",
+    }
+}
+
+pub fn bound_scope_msg(is_l3: bool, is_l2: bool, scenario: &str, lang: Lang) -> String {
+    match (is_l3, is_l2, lang) {
+        (true, _, Lang::En) => format!(
+            "Covers tested multi-service chain scenario '{scenario}' only; does not guarantee uncovered paths or production-scale parity."
+        ),
+        (true, _, Lang::Zh) => format!(
+            "仅覆盖受测多服务全链路场景 {scenario}，不承诺未覆盖分支或生产规模等价达标。"
+        ),
+        (false, true, Lang::En) => format!(
+            "Covers tested isolated write scenario '{scenario}' only; does not guarantee higher load or untested paths."
+        ),
+        (false, true, Lang::Zh) => format!(
+            "仅覆盖受测隔离写入场景 {scenario}，不承诺更高负载或未验证路径达标。"
+        ),
+        (false, false, Lang::En) => format!(
+            "Covers tested read-only scenario '{scenario}' only; does not guarantee higher load or write/mixed traffic."
+        ),
+        (false, false, Lang::Zh) => format!(
+            "仅覆盖受测只读场景 {scenario}，不承诺更高负载或写入/混合场景达标。"
+        ),
+    }
+}
+
+pub fn bound_boundary(key: &str, arg: &str, lang: Lang) -> String {
+    match (key, lang) {
+        ("l2_mock", Lang::En) => format!("Isolation contract includes mocked downstream ({arg}); mocked capacity cannot be extrapolated to production."),
+        ("l2_mock", Lang::Zh) => format!("隔离声明包含模拟下游（{arg}），模拟下游的容量不能外推到真实生产。"),
+        ("l3_mock", Lang::En) => format!("Chain still includes mocked services ({arg}); those hops cannot be extrapolated."),
+        ("l3_mock", Lang::Zh) => format!("全链路仍含模拟服务（{arg}），该段承载力不可外推。"),
+        ("l3_diffs", Lang::En) => format!("Environment differences vs. production: {arg}"),
+        ("l3_diffs", Lang::Zh) => format!("与生产环境差异：{arg}"),
+        ("no_p95_cap", Lang::En) => "Criteria did not constrain a P95 latency ceiling.".into(),
+        ("no_p95_cap", Lang::Zh) => "本次验收标准未约束 P95 延迟上限。".into(),
+        ("deps_unobs", Lang::En) => "Downstream dependencies were unobserved; hidden dependency bottlenecks are not ruled out.".into(),
+        ("deps_unobs", Lang::Zh) => "未观测下游依赖，未排除依赖侧隐藏瓶颈。".into(),
+        ("deps_mocked", Lang::En) => "Mocked dependencies present; conclusions cannot be extrapolated to real downstream capacity.".into(),
+        ("deps_mocked", Lang::Zh) => "包含模拟依赖，结论不可外推到真实下游容量。".into(),
+        ("no_recovery", Lang::En) => "Post-load recovery window was not observed.".into(),
+        ("no_recovery", Lang::Zh) => "未观测停压后恢复窗。".into(),
+        _ => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression Comparability & Verdict Texts
+// ---------------------------------------------------------------------------
+
+pub fn reg_finding_msg(code: &str, extra: &str, lang: Lang) -> String {
+    match code {
+        "SERVICE_MISMATCH" => lang.t("Baseline and candidate service names differ; not directly comparable.", "基线与候选服务名不一致，不可直接对比。").into(),
+        "ENVIRONMENT_MISMATCH" => lang.t("Baseline and candidate environments differ; not directly comparable.", "基线与候选环境不一致，不可直接对比。").into(),
+        "SCENARIO_MISMATCH" => lang.t("Baseline and candidate scenarios differ; not directly comparable.", "基线与候选测试场景不一致，不可直接对比。").into(),
+        "LOAD_MODEL_MISMATCH" => lang.t("Planned load models (rate, steps, duration, concurrency, weights, or topology) differ.", "计划负载模型（速率、步数、时长或并发上限）不一致。").into(),
+        "MEASUREMENT_NOT_COMPARABLE" => lang.t("At least one run is invalid_measurement or inconclusive; regression verdict refused.", "至少一方为测量失真或证据不足，拒绝直接判定回归。").into(),
+        "ARRIVAL_RATE_DRIFT" => lang.t("Actual steady arrival rate drifted beyond tolerance; load conditions are not comparable.", "两侧实际稳态到达速率偏差超过容忍上限，负载条件不可比。").into(),
+        "CRITERIA_LATENCY_ASYMMETRIC" => lang.t("Only one side configured a P95 latency acceptance cap.", "仅单侧设置了 P95 延迟验收上限。").into(),
+        "SAME_REVISION" => lang.t("Baseline and candidate share the same revision; reflects repeatability/variance rather than a release change.", "基线与候选为同一修订版本，本次对比反映重复性或环境波动而非跨版本发布变化。").into(),
+        "REPLICA_COUNT_MISMATCH" => lang.t("Replica counts differ between baseline and candidate; not comparable.", "基线与候选副本数不一致，不可直接判定性能回归。").into(),
+        "QUOTA_ASYMMETRIC" => match lang {
+            Lang::En => format!("Only one side provided a service {extra} limit; quota parity unverified."),
+            Lang::Zh => format!("仅单侧提供了服务端 {extra} 限额，配额可比性未证实。"),
+        },
+        "QUOTA_MISMATCH" => match lang {
+            Lang::En => format!("Service total {extra} limit differs between baseline and candidate."),
+            Lang::Zh => format!("服务端 {extra} 总限额不一致，不可直接对比。"),
+        },
+        "QUOTA_UNKNOWN" => lang.t("Neither side declared container resource limits; quota parity unverified.", "两侧均未声明容器资源限额，无法核实配额是否一致。").into(),
+        "DATA_SCALE_UNVERIFIED_CAVEAT" => lang.t("Neither side declared data_scale (blocking waived via --allow-unverified-scale).", "双方均未声明数据规模（已由 --allow-unverified-scale 显式豁免阻断）。").into(),
+        "DATA_SCALE_UNVERIFIED_BLOCK" => lang.t("Neither side declared data_scale; regression verdict blocked by default (provide run metadata or pass --allow-unverified-scale).", "双方均未声明数据规模，默认拒绝直接判定回归（可补充 meta 或显式传入 --allow-unverified-scale）。").into(),
+        "DATA_SCALE_ASYMMETRIC" => lang.t("Only one side declared data_scale; dataset parity cannot be verified.", "仅单侧声明了数据规模，无法确认数据集一致。").into(),
+        "DATA_SCALE_DATASET_MISMATCH" => lang.t("Baseline and candidate dataset identifiers differ.", "基线与候选数据集标识不一致。").into(),
+        "DATA_SCALE_RECORDS_MISMATCH" => lang.t("Baseline and candidate record counts drifted beyond tolerance.", "基线与候选数据记录数差异超过容忍阈值。").into(),
+        "SAMPLING_SOURCE_MISMATCH" => lang.t("Service observation sources differ; sampling semantics are not comparable.", "基线与候选服务端观测来源不同，采样口径不可比。").into(),
+        "SAMPLING_STEP_MISMATCH" => lang.t("Service sampling step sizes differ; peaks are not directly comparable.", "基线与候选服务端采样步长不同，峰值不可直接对比。").into(),
+        "STEADY_TRIM_MISMATCH" => lang.t("Steady-window trim seconds differ between runs.", "稳态窗首尾剔除秒数不一致。").into(),
+        "SAMPLING_INCOMPLETE" => lang.t("At least one side has service sampling gaps or overly coarse sampling.", "至少一方存在服务端采样缺口或步长过粗。").into(),
+        "RECOVERY_ASYMMETRIC" => lang.t("Only one side observed the post-load recovery window.", "仅单侧观测了停压后恢复窗。").into(),
+        "DEPENDENCY_OBSERVATION_ASYMMETRIC" => lang.t("Only one side provided dependency telemetry; dependency parity unverified.", "仅单侧提供了依赖观测，无法确认依赖条件一致。").into(),
+        "DEPENDENCIES_UNOBSERVED" => lang.t("Neither side provided downstream dependency telemetry; downstream shifts are not ruled out.", "两侧均未提供下游依赖观测，未排除下游变化影响。").into(),
+        "DEPENDENCY_SET_MISMATCH" => lang.t("Observed dependency sets differ between baseline and candidate.", "基线与候选观测的依赖清单不一致。").into(),
+        "DEPENDENCY_MODE_MISMATCH" => lang.t("Dependency mode changed (e.g., real vs. mock); regression verdict refused.", "依赖运行模式发生变化（例如 real 与 mock 切换），禁止直接判定回归。").into(),
+        "DEPENDENCIES_MOCKED" => lang.t("Both sides include mocked dependencies; comparison does not extrapolate to real downstreams.", "两侧均包含模拟依赖，对比结果不外推至真实下游。").into(),
+        "VERDICT_REGRESSED" => lang.t("Baseline verified a capacity lower bound, while candidate breached thresholds.", "基线已确立容量下界，但候选版本突破验收阈值。").into(),
+        "VERDICT_IMPROVED" => lang.t("Candidate recovered from threshold_breached to verified_lower_bound.", "候选版本从阈值超标恢复为已验证容量下界。").into(),
+        "ALIGN_RETEST" => lang.t("Resolve blocking comparability differences and re-sample before claiming regression or sign-off.", "消除下方阻断性条件差异后重新采样并对比，当前不得据此判定回归或放行。").into(),
+        "VERIFY_REG_RETEST" => lang.t("Re-run the candidate under identical 6-dimension conditions to confirm reproducibility and pinpoint the regressing commit.", "保持当前六维条件不变重复执行一次候选版本，排除瞬时抖动并定位退化提交。").into(),
+        "NO_REG_RETEST" => lang.t("No regression detected at this tier; archive as version evidence or test the next load tier under identical conditions.", "当前档位未检测到性能回归，可保留本对比作为该版本证据或在同条件下测试更高档位。").into(),
+        _ => String::new(),
+    }
+}
+
+pub fn reg_biz_drop_msg(key: &str, delta_abs: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{key} dropped by {delta_abs:.4} vs. baseline."),
+        Lang::Zh => format!("{key} 相对基线下降 {delta_abs:.4}。"),
+    }
+}
+
+pub fn reg_biz_imp_msg(key: &str, delta: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{key} improved by {delta:.4} vs. baseline."),
+        Lang::Zh => format!("{key} 相对基线提升 {delta:.4}。"),
+    }
+}
+
+pub fn reg_http_err_msg(delta: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("HTTP error rate increased by {delta:.4} vs. baseline."),
+        Lang::Zh => format!("HTTP 错误率相对基线上升 {delta:.4}。"),
+    }
+}
+
+pub fn reg_metric_reg_msg(key: &str, rc: f64, delta: f64, unit: &str, lang: Lang) -> String {
+    let lbl = delta_label(key, lang);
+    match lang {
+        Lang::En => format!(
+            "{lbl} increased by {:.1}% (+{delta} {unit}), exceeding regression threshold.",
+            rc * 100.0
+        ),
+        Lang::Zh => format!(
+            "{lbl}上升 {:.1}% (+{delta} {unit})，超过回归阈值。",
+            rc * 100.0
+        ),
+    }
+}
+
+pub fn reg_metric_imp_msg(key: &str, rc: f64, lang: Lang) -> String {
+    let lbl = delta_label(key, lang);
+    match lang {
+        Lang::En => format!("{lbl} decreased by {:.1}%.", rc.abs() * 100.0),
+        Lang::Zh => format!("{lbl}下降 {:.1}%。", rc.abs() * 100.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnosis & Comparison Markdown Labels
+// ---------------------------------------------------------------------------
+
+pub fn diag_level_label(level: &str, lang: Lang) -> &'static str {
+    match level {
+        "L2" => lang.t(
+            "L2 Isolated Write & Async Diagnosis",
+            "L2 隔离写入与异步诊断",
+        ),
+        "L3" => lang.t("L3 Full-Chain Diagnosis", "L3 全链路性能诊断"),
+        _ => lang.t("L1 Performance Diagnosis", "L1 性能诊断"),
+    }
+}
+
+pub fn diag_title_mid(level: &str, lang: Lang) -> &'static str {
+    match level {
+        "L2" => lang.t("L2 Diagnosis", "L2 诊断"),
+        "L3" => lang.t("L3 Diagnosis", "L3 诊断"),
+        _ => lang.t("L1 Diagnosis", "L1 诊断"),
+    }
+}
+
+pub fn diag_md_title(level: &str, lang: Lang) -> String {
+    format!("# LoadCompass {}", diag_level_label(level, lang))
+}
+
+pub fn cmp_md_title(level: &str, lang: Lang) -> String {
+    format!(
+        "# LoadCompass {} {}",
+        level,
+        lang.t("Regression Comparison", "性能回归对比")
+    )
+}
+
+pub fn diag_md_str(key: &str, lang: Lang) -> &'static str {
+    match key {
+        "title" => lang.t(
+            "# LoadCompass L1 Performance Diagnosis",
+            "# LoadCompass L1 性能诊断",
+        ),
+        "h_accounting" => lang.t(
+            "## Four-Layer Traffic & Success Accounting",
+            "## 四层流量与成功口径",
+        ),
+        "h_bound" => lang.t("## Verified Capacity Lower Bound", "## 已验证容量下界"),
+        "bound_none" => lang.t(
+            "- Not established (see counterexamples and gaps below).",
+            "- 未确立（见下方反例与缺口说明）。",
+        ),
+        "h_l2" => lang.t(
+            "## L2 Isolated Write & Async Lifecycle",
+            "## L2 隔离写入与异步生命周期",
+        ),
+        "h_l3" => lang.t(
+            "## L3 Multi-Service Chain Attribution",
+            "## L3 多服务全链路瓶颈拆解",
+        ),
+        "h_layers" => lang.t("## 6-Layer Elimination Matrix", "## 分层排障矩阵"),
+        "h_steps" => lang.t(
+            "## Per-Endpoint Traffic & Latency Breakdown",
+            "## 分接口流量与延迟拆解",
+        ),
+        "h_traces" => lang.t(
+            "## Distributed Trace Span Breakdown",
+            "## 分布式链路 Span 拆解",
+        ),
+        "h_ce" => lang.t("## Counterexamples & Gaps", "## 反例与缺口"),
+        "ce_none" => lang.t("- None.", "- 无反例。"),
+        "h_hyps" => lang.t("## Attribution Hypotheses", "## 归因假设"),
+        "hyps_none" => lang.t(
+            "- No bottleneck hypotheses raised.",
+            "- 当前无异常瓶颈假设。",
+        ),
+        "h_retest" => lang.t("## Retest Plan", "## 复测方法"),
+        _ => "",
+    }
+}
+
+pub fn cmp_md_str(key: &str, lang: Lang) -> &'static str {
+    match key {
+        "title" => lang.t(
+            "# LoadCompass Regression Comparison",
+            "# LoadCompass 性能回归对比",
+        ),
+        "h_dims" => lang.t("## 6-Dimension Comparability Gate", "## 六维可比性审查"),
+        "h_blocking" => lang.t("### Blocking Differences (Regression Verdict Refused)", "### 阻断项（拒绝直接判定回归）"),
+        "h_caveats" => lang.t("### Caveats", "### 边界提示"),
+        "h_deltas" => lang.t("## Key Metric Deltas", "## 关键指标变化"),
+        "not_comp_quote" => lang.t(
+            "> Conditions are not comparable; the objective deltas below are informational only and must not be used for regression verdicts.",
+            "> 条件不可比，以下客观数值差值仅供参考，不得用于回归判定。",
+        ),
+        "table_hdr" => lang.t(
+            "| Metric | Baseline | Candidate | Delta | Relative | Status |",
+            "| 指标 | 基线 | 候选 | 差值 | 相对变化 | 状态 |",
+        ),
+        "h_regs" => lang.t("## Regressions & Improvements", "## 回归与改善"),
+        "no_reg" => lang.t("- No performance regression detected.", "- 未检测到性能回归。"),
+        "not_eval" => lang.t("- Conditions not comparable; regression evaluation skipped.", "- 条件不可比，未执行回归判定。"),
+        "h_retest" => lang.t("## Recommended Next Steps", "## 下一步复测建议"),
+        "reg_prefix" => lang.t("Regression", "回归"),
+        "imp_prefix" => lang.t("Improvement", "改善"),
+        _ => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTML Report Localized UI Strings (L0, L1.4-L3 Diagnosis, L1.5 Comparison)
+// ---------------------------------------------------------------------------
+
+pub fn rpt(key: &str, lang: Lang) -> &'static str {
+    match key {
+        // L0
+        "l0_title_suffix" => lang.t("Performance Baseline", "性能基线"),
+        "l0_no_complete" => lang.t("No complete samples", "无完整样本"),
+        "l0_peak_lbl" => lang.t("sampled peak", "采样峰值"),
+        "l0_first_peak" => lang.t("First peak", "首次峰值"),
+        "l0_valid_pts" => lang.t("Valid pts", "有效点"),
+        "l0_dep_heading" => lang.t("Current Deployment · Rev", "当前 Deployment · 修订"),
+        "l0_dep_template_col" => lang.t("Container Template", "单容器模板"),
+        "l0_dep_hist_note" => lang.t(
+            "Current template specs shown for reference; rollouts or scaling may have occurred during the historical window.",
+            "当前模板配置仅供对照，历史期间可能发生过发布或扩缩容。",
+        ),
+        "l0_ep_heading" => lang.t(
+            "Read-Only Endpoint Traffic Shares <small>Useful for configuring L1 weighted mixes</small>",
+            "只读接口流量占比参考 <small>可用于配置 L1 混合权重</small>",
+        ),
+        "l0_ep_cols" => lang.t(
+            "<tr><th>Method</th><th>Route Template</th><th class=\"num\">Observed Requests</th><th class=\"num\">Share</th><th class=\"num\">Suggested Weight</th></tr>",
+            "<tr><th>方法</th><th>接口路径模板</th><th class=\"num\">窗内观测请求</th><th class=\"num\">流量占比</th><th class=\"num\">建议权重</th></tr>",
+        ),
+        "l0_ep_note" => lang.t(
+            "Derived from Prometheus HTTP metrics with health/Actuator routes filtered out, for configuring multi-endpoint mix weights.",
+            "来自 Prometheus 应用 HTTP 指标，已过滤健康检查与 Actuator 路径，供配置多接口混合权重参考。",
+        ),
+        "l0_snap_caption" => lang.t(
+            "Snapshots are shown per replica without historical peaks, percentiles, or cross-time totals.",
+            "快照按副本展示，不计算历史峰值、分位数或跨时间的总量。",
+        ),
+        "l0_service_heading" => lang.t("Service Aggregate", "服务整体"),
+        "l0_cov_hist" => lang.t("all running target replicas matching desired count", "当时运行中且数量与期望吻合的全部目标副本"),
+        "l0_cov_range" => lang.t("all specified replicas at the same timestamp", "同一时刻全部指定副本"),
+        "l0_hist_note" => lang.t(
+            "CPU is 5-minute average cores. Per-replica valid point denominators cover only observed running intervals. Historical limits unknown.",
+            "CPU 为 5 分钟平均核数。各副本有效点分母仅含其被观测到运行的时段。历史资源上限未知。",
+        ),
+        "l0_replicas_heading" => lang.t("Replica Resources", "副本资源"),
+        "l0_col_replica" => lang.t("Replica", "副本"),
+        "l0_col_time" => lang.t("Time UTC", "时间 UTC"),
+        "l0_col_window" => lang.t("Window", "窗口"),
+        "l0_col_peak" => lang.t(" Peak", " 峰值"),
+        "l0_col_pct_limit" => lang.t("% of Limit", "占上限"),
+        "l0_col_valid" => lang.t("Valid Pts", "有效点"),
+        "l0_order_pod" => lang.t("sorted by Pod name", "按Pod 名排序"),
+        "l0_order_cfg" => lang.t("in config order", "按配置顺序"),
+        "l0_footer_note" => lang.t(
+            "This report describes observed load only and cannot determine maximum capacity, future replica needs, or quota recommendations.",
+            "本报告仅描述已观测负载，无法确定最大容量、未来所需副本数或建议配额。",
+        ),
+        "run_id_lbl" => lang.t("Run ID", "运行编号"),
+
+        // Diagnosis Hero & Panels
+        "diag_hdr_sub" => lang.t("L1 Performance Diagnosis", "L1 性能诊断"),
+        "diag_title_mid" => lang.t("L1 Diagnosis", "L1 诊断"),
+        "diag_no_win" => lang.t("No complete execution window", "无完整执行时间窗"),
+        "diag_q1" => lang.t("1. Can it hold this load?", "1. 当前能不能扛住？"),
+        "diag_q2" => lang.t("2. Should we scale Pods?", "2. 要不要扩容 Pod？"),
+        "diag_q3" => lang.t("3. What to inspect next?", "3. 下一步先查什么？"),
+        "diag_next_bn" => lang.t("Investigate primary bottleneck", "优先排查瓶颈"),
+        "diag_next_gap" => lang.t("Collect gaps & retest", "补齐并复测"),
+        "diag_hero_ok_kicker" => lang.t("Key Verdict · No Bottleneck Detected", "核心结论 · 未检出性能瓶颈"),
+        "diag_hero_ok_hold" => lang.t("Sustained cleanly at this tier", "当前档位可稳定承压"),
+        "diag_hero_ok_next" => lang.t("Keep conditions fixed and step up load tier.", "可固定同条件逐步提升压测档位。"),
+        "diag_bound_scope" => lang.t("Boundaries:", "适用边界："),
+        "diag_inv_kicker" => lang.t("Measurement Validity Blocked", "测量有效性阻断"),
+        "diag_inv_title" => lang.t("Load generation distorted; capacity cannot be established", "发压过程失真，无法确立服务容量"),
+        "diag_inv_desc" => lang.t("Load generator was saturated/capped or arrival rate fell short; fix client conditions first.", "压测机受限或到达速率未稳定达到计划负载，需先修复发压条件。"),
+        "diag_inv_next" => lang.t("Check generator concurrency cap and host headroom before retesting.", "检查发压机并发上限与宿主余量后重测。"),
+        "diag_inc_kicker" => lang.t("Observability Evidence Incomplete", "观测证据待补齐"),
+        "diag_inc_title" => lang.t("Insufficient evidence to establish capacity lower bound", "当前证据不足，暂无法确立容量下界"),
+        "diag_inc_desc" => lang.t("Aligned service time-series or steady window coverage is incomplete.", "关键服务端时序或稳态窗数据不完整，需补齐观测后再判定。"),
+        "diag_inc_next" => lang.t("Collect complete aligned service range telemetry and retest.", "补齐服务端完整区间时序后重测。"),
+        "diag_breached_val" => lang.t("Breached · Threshold Exceeded", "未达标 · 已突破验收阈值"),
+        "diag_inv_hold_val" => lang.t("Unverified · Load Generation Capped", "未确立 · 本次发压受限"),
+        "diag_inc_hold_val" => lang.t("Inconclusive · Lower Bound Unverified", "证据不足 · 未确立下界"),
+
+        // Scaling verdict
+        "scale_bad_title" => lang.t("Evaluate container resources / limits", "需评估容器资源/配额"),
+        "scale_ok_title" => lang.t("Do not blindly scale Pods", "不建议盲目扩容 Pod"),
+        "scale_part_title" => lang.t("Do not scale Pods yet", "暂不建议盲目扩容 Pod"),
+        "scale_gen_title" => lang.t("Hold scaling decision", "暂不判断扩容"),
+        "scale_gen_desc" => lang.t("Generator was limited and service telemetry is incomplete; fix load generator first.", "发压端受限且缺少完整服务端观测，请先修正发压端。"),
+        "scale_unk_title" => lang.t("Insufficient evidence to scale", "证据不足，暂不建议扩容"),
+        "scale_unk_desc" => lang.t("Aligned Pod resource time-series missing; cannot judge scaling need.", "缺少对齐的 Pod 资源时序数据，无法判断是否需要扩容。"),
+
+        // Breakdown / L2 / L3 / By-step / Layers / KPI / Appendix
+        "lat_where_heading" => lang.t("Where Did Latency Go?", "请求耗时去哪了？"),
+        "lat_conn_lbl" => lang.t("Connect + TLS", "建连 + TLS"),
+        "lat_ttfb_lbl" => lang.t("Server Wait TTFB", "服务端等待 TTFB"),
+        "lat_recv_lbl" => lang.t("Transfer", "响应传输"),
+        "l3_heading" => lang.t("L3 Multi-Service Chain Attribution", "L3 多服务全链路瓶颈拆解"),
+        "l3_bn_badge" => lang.t("● Chain Bottleneck", "● 链路瓶颈"),
+        "l3_hop_cols" => lang.t(
+            "<tr><th>Service</th><th>Stage</th><th>Mode</th><th class=\"num\">Hops</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">E2E Share</th><th class=\"num\">Errors</th></tr>",
+            "<tr><th>服务</th><th>阶段</th><th>模式</th><th class=\"num\">跳数</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">端到端占比</th><th class=\"num\">错误</th></tr>",
+        ),
+        "l3_empty_hops" => lang.t("<tr><td colspan=\"8\">No hop records collected.</td></tr>", "<tr><td colspan=\"8\">未采集到逐跳记录。</td></tr>"),
+        "l3_resil_title" => lang.t("Isolation Resilience & Events", "隔离韧性与事件统计"),
+        "l3_disclosure_title" => lang.t("Mock Boundaries & Production Environment Differences:", "模拟边界与生产环境差异披露："),
+        "l2_heading" => lang.t("L2 Isolated Write &amp; Async Lifecycle Verification", "L2 隔离写入与异步生命周期核验"),
+        "l2_s1" => lang.t("Misrouting Probe", "防误路由探针"),
+        "l2_s2" => lang.t("Submit vs. Terminal", "受理 vs 终态完成"),
+        "l2_s3" => lang.t("Post-Load Drain", "停压排空（Drain）"),
+        "l2_s4" => lang.t("Cleanup & Residue Check", "自动清理与残留核验"),
+        "l2_pass" => lang.t("✓ Passed", "✓ 通过"),
+        "l2_fail" => lang.t("✗ Failed", "✗ 未通过"),
+        "l2_skip" => lang.t("○ Skipped", "○ 未执行"),
+        "l2_iso_cols" => lang.t("<tr><th>Isolation Domain</th><th>Mode</th></tr>", "<tr><th>隔离依赖域</th><th>隔离模式</th></tr>"),
+        "step_sel_weighted" => lang.t("Weighted mix", "按权重混合发压"),
+        "step_sel_seq" => lang.t("Sequential multi-step", "按多步顺序发压"),
+        "step_cols" => lang.t(
+            "<tr><th>Endpoint Step</th><th class=\"num\">Requests (Share)</th><th class=\"num\">Biz Success</th><th class=\"num\">HTTP Failed</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">TTFB P95 / ms</th></tr>",
+            "<tr><th>接口步骤</th><th class=\"num\">请求数（占比）</th><th class=\"num\">业务成功率</th><th class=\"num\">HTTP 失败</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">TTFB P95 / ms</th></tr>",
+        ),
+        "step_breach" => lang.t("Latency Breached", "延迟超限"),
+        "step_slowest" => lang.t("Slowest Step", "最慢接口"),
+        "step_biz_bad" => lang.t("Biz Failure", "业务异常"),
+        "trace_heading" => lang.t(
+            "Distributed Trace Internal Span Breakdown",
+            "分布式链路内部 Span 拆解",
+        ),
+        "trace_cols" => lang.t(
+            "<tr><th>Operation / Span</th><th>Kind</th><th class=\"num\">Calls / Trace</th><th class=\"num\">Single P50 / ms</th><th class=\"num\">Single P95 / ms</th><th class=\"num\">Avg Total / Trace</th><th class=\"num\">Share</th></tr>",
+            "<tr><th>操作 / Span 名称</th><th>类型</th><th class=\"num\">单请求调用次数</th><th class=\"num\">单次 P50 / ms</th><th class=\"num\">单次 P95 / ms</th><th class=\"num\">单请求累计耗时</th><th class=\"num\">占比</th></tr>",
+        ),
+        "trace_n1_badge" => lang.t("N+1 Suspect", "疑似 N+1"),
+        "trace_samples_heading" => lang.t("Slow Request Trace Samples (W3C trace_id)", "慢请求链路样本（W3C trace_id）"),
+        "trace_samples_cols" => lang.t(
+            "<tr><th>Trace ID</th><th>Step</th><th class=\"num\">HTTP</th><th class=\"num\">Total / ms</th><th class=\"num\">TTFB / ms</th><th class=\"num\">Spans</th><th>Dominant Span</th></tr>",
+            "<tr><th>Trace ID</th><th>接口步骤</th><th class=\"num\">状态码</th><th class=\"num\">总耗时 / ms</th><th class=\"num\">TTFB / ms</th><th class=\"num\">Span 数</th><th>最慢内部 Span</th></tr>",
+        ),
+        "trace_uncollected_note" => lang.t(
+            "W3C traceparent headers were injected automatically during load generation. Run `lc traces --execution execution.json ...` and pass `--traces traces.json` to `lc diagnose` to pull SQL and downstream RPC span breakdowns from Tempo, Jaeger, or Zipkin.",
+            "发压期间已自动注入 W3C traceparent 请求头并记录慢请求 trace_id。可运行 `lc traces --execution execution.json ...` 拉取 Tempo / Jaeger / Zipkin 链路，并在 `lc diagnose` 中传入 `--traces traces.json` 解锁慢 SQL 与下游 RPC 逐 Span 拆解。",
+        ),
+        "kpi_heading" => lang.t("Core Measured Metrics", "核心实测指标"),
+        "kpi_deps_obs" => lang.t("Observed", "已观测"),
+        "kpi_deps_unobs" => lang.t("Unobserved", "未接入"),
+        "kpi_rec_yes" => lang.t("Recovered", "已回落"),
+        "kpi_rec_no" => lang.t("Not Recovered", "未完全回落"),
+        "kpi_rec_unobs" => lang.t("Unobserved", "未观测"),
+        "charts_heading" => lang.t(
+            "Load Trend (Per-Second QPS & P95 Latency)",
+            "压测过程趋势（每秒请求数与 P95 延迟）",
+        ),
+        "charts_rps" => lang.t("Requests / sec", "每秒请求数"),
+        "charts_p95" => lang.t("P95 Latency / sec", "每秒 P95 延迟"),
+        "charts_p95_note" => lang.t("Gaps are broken, never zero-filled", "缺样处断开，不补零"),
+        "retest_heading" => lang.t("Recommended Actions & Retest Plan", "优化行动与复测建议"),
+        "act_badge_priority" => lang.t("Priority", "优先处理"),
+        "act_badge_next" => lang.t("Next Step", "建议推进"),
+        "act_badge_followup" => lang.t("Follow-up", "复测补齐"),
+        "lat_norm_note" => lang.t(
+            "Each phase P95 is measured independently; segment percentages are normalized to 100%.",
+            "各阶段 P95 独立统计，色条与图例占比已归一化至 100%。",
+        ),
+        "app_toggle" => lang.t("Click to expand / collapse", "点击展开 / 收起"),
+        "app_ce_h" => lang.t("Counterexamples & Gaps", "反例与缺口"),
+        "app_ce_cols" => lang.t("<tr><th>Code</th><th>Severity</th><th>Description</th></tr>", "<tr><th>编码</th><th>级别</th><th>说明</th></tr>"),
+        "app_ce_empty" => lang.t("<tr><td colspan=\"3\">No distortion counterexamples or blocking gaps detected.</td></tr>", "<tr><td colspan=\"3\">未检出失真反例或阻断缺口。</td></tr>"),
+        "app_hyp_h" => lang.t("All Attribution Hypotheses (Non-Conclusive)", "全部归因假设（非定论）"),
+        "app_hyp_empty" => lang.t("<li>No anomaly bottleneck hypotheses raised.</li>", "<li>当前无异常瓶颈假设。</li>"),
+        "app_gaps_none" => lang.t("<small>No recorded gaps.</small>", "<small>无记录缺口项。</small>"),
+        "diag_footer" => lang.t(
+            "Rendered offline from diagnosis.json with zero JavaScript and zero external assets; does not imply scaling multipliers or resource quotas.",
+            "本报告由 diagnosis.json 离线渲染，零脚本、零外链，不代表扩容倍数或资源配额建议。",
+        ),
+
+        // Comparison HTML
+        "cmp_kind_repeat" => lang.t("Same-Revision Repeatability Check", "同版本重复对比"),
+        "cmp_kind_cross" => lang.t("Cross-Revision Regression Comparison", "跨版本回归对比"),
+        "cmp_title_mid" => lang.t("Regression Comparison", "性能回归对比"),
+        "cmp_banner_nc" => lang.t("Conditions are not comparable; regression verdict refused.", "条件不可比，拒绝直接判定性能回归。"),
+        "cmp_banner_reg" => lang.t("Performance regression detected under comparable conditions:", "可比条件下检测到性能退化："),
+        "cmp_banner_ok" => lang.t("All 6 comparability dimensions passed; no performance regression detected.", "六维可比性核验通过，未检测到性能回归。"),
+        "cmp_caveat_hdr" => lang.t("Conclusion Caveats:", "结论边界提示："),
+        "cmp_dim_h" => lang.t("6-Dimension Comparability Gate", "六维可比性审查"),
+        "cmp_dim_cols" => lang.t("<tr><th>Dimension</th><th>Status</th><th>Baseline</th><th>Candidate</th><th>Notes</th></tr>", "<tr><th>维度</th><th>状态</th><th>基线</th><th>候选</th><th>核验说明</th></tr>"),
+        "cmp_dim_match" => lang.t("Match", "一致"),
+        "cmp_delta_h" => lang.t("Key Metric Deltas", "关键指标对比"),
+        "cmp_delta_cols" => lang.t(
+            "<tr><th>Metric</th><th class=\"num\">Baseline</th><th class=\"num\">Candidate</th><th class=\"num\">Delta</th><th class=\"num\">Relative</th><th>Status</th></tr>",
+            "<tr><th>指标</th><th class=\"num\">基线</th><th class=\"num\">候选</th><th class=\"num\">差值</th><th class=\"num\">相对变化</th><th>状态</th></tr>",
+        ),
+        "cmp_ref_nc" => lang.t("<small>Not comparable; objective deltas below are informational only.</small>", "<small>条件不可比，下表客观差值仅供参考，不得用于回归判定。</small>"),
+        "cmp_ref_ok" => lang.t("<small>Regression thresholds are evaluated only when all 6 dimensions are comparable.</small>", "<small>仅在六维条件可比时执行阈值判定。</small>"),
+        "cmp_imp_h" => lang.t("Improvements", "改善项"),
+        "cmp_imp_empty" => lang.t("<li>No significant improvements detected.</li>", "<li>无显著改善项。</li>"),
+        "cmp_retest_h" => lang.t("Retest Recommendations", "复测建议"),
+        "cmp_footer" => lang.t(
+            "Rendered offline from comparison.json with zero external assets or scripts.",
+            "本报告由 comparison.json 离线渲染，无外部依赖或脚本。",
+        ),
+        _ => "",
+    }
+}
+
+pub fn rpt_l0_dep_summary(ready: i64, desired: i64, avail: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Ready {ready} / Desired {desired} · Available {avail}"),
+        Lang::Zh => format!("就绪 {ready} / 期望 {desired}　可用 {avail}"),
+    }
+}
+
+pub fn rpt_l0_restarts_detail(n: &str, oom_txt: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Total container restarts across selected running replicas: {n}. Replicas with last termination OOMKilled: {oom_txt}."),
+        Lang::Zh => format!("所选运行中容器累计重启 {n} 次。最近一次终止记录为 OOMKilled 的副本　{oom_txt}。"),
+    }
+}
+
+pub fn rpt_l0_range_caption(start_s: &str, end_s: &str, step: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{start_s} — {end_s} UTC · {step}s step"),
+        Lang::Zh => format!("{start_s} — {end_s} UTC　·　每 {step} 秒一个采样点"),
+    }
+}
+
+pub fn rpt_l0_agg_note(coverage: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("X-axis spans the full window; Y-axis runs from 0 to peak. Gaps break the line. CPU & memory sum {coverage}. P95 uses valid points (omitted if &lt; 20)."),
+        Lang::Zh => format!("横轴为完整观测时段，纵轴从零到各指标采样峰值。缺样处断开，长序列按区间缩绘。CPU 和内存仅合计{coverage}。P95 按有效时间点计算，少于 20 点不展示。"),
+    }
+}
+
+pub fn rpt_l0_gaps_notice(gaps: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("<aside>Missing or incomplete metrics: {gaps}. Gaps are never zero-filled; true peaks may be higher.</aside>"),
+        Lang::Zh => format!("<aside>缺测或不完整的指标　{gaps}。空缺不计为零，实际峰值可能更高。</aside>"),
+    }
+}
+
+pub fn rpt_l0_replicas_sub(env: &str, rev: &str, count: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{env} / {rev} / {count} replica(s)"),
+        Lang::Zh => format!("{env}　/　{rev}　/　{count} 个指定副本"),
+    }
+}
+
+pub fn rpt_l0_limits_note(order: &str, cpu: &str, mem: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Numbered {order}; counts only the target container per Pod. Per-container limits: CPU {cpu} cores, Memory {mem} MiB (percentages omitted if unknown)."),
+        Lang::Zh => format!("{order}编号，每个 Pod 仅统计指定容器。每容器 CPU 上限 {cpu} 核，内存上限 {mem} MiB。未提供上限时不计算占比。"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rpt_subchecks(
+    gc: Option<f64>,
+    blk: Option<f64>,
+    wait: Option<f64>,
+    h_act: Option<f64>,
+    h_pnd: Option<f64>,
+    srv_avg: Option<f64>,
+    app_layer_suspect: bool,
+    ingress_queued: bool,
+    missing: &[&str],
+    fmt_pct: fn(Option<f64>) -> String,
+    fmt_num: fn(Option<f64>) -> String,
+    esc: fn(&str) -> String,
+    lang: Lang,
+) -> Vec<String> {
+    let mut items = Vec::new();
+    if let Some(g) = gc {
+        if g >= 0.10 {
+            items.push(match lang {
+                Lang::En => format!(
+                    r#"<li class="sub-bad">● High JVM GC pause ratio: {}</li>"#,
+                    fmt_pct(Some(g))
+                ),
+                Lang::Zh => format!(
+                    r#"<li class="sub-bad">● JVM GC 停顿偏高：{}</li>"#,
+                    fmt_pct(Some(g))
+                ),
+            });
+        } else {
+            items.push(match lang {
+                Lang::En => format!(
+                    r#"<li class="sub-ok">✓ JVM GC pause healthy ({})</li>"#,
+                    fmt_pct(Some(g))
+                ),
+                Lang::Zh => format!(
+                    r#"<li class="sub-ok">✓ JVM GC 停顿正常（{}）</li>"#,
+                    fmt_pct(Some(g))
+                ),
+            });
+        }
+    }
+    if let Some(b) = blk {
+        if b > 0.0 {
+            items.push(match lang {
+                Lang::En => format!(
+                    r#"<li class="sub-bad">● JVM lock contention: {} BLOCKED thread(s)</li>"#,
+                    fmt_num(Some(b))
+                ),
+                Lang::Zh => format!(
+                    r#"<li class="sub-bad">● JVM 线程锁竞争：{} 个 BLOCKED 线程</li>"#,
+                    fmt_num(Some(b))
+                ),
+            });
+        } else {
+            items.push(match lang {
+                Lang::En => r#"<li class="sub-ok">✓ JVM synchronized locks healthy (0 BLOCKED threads)</li>"#.into(),
+                Lang::Zh => r#"<li class="sub-ok">✓ JVM 同步锁正常（0 个 BLOCKED 线程）</li>"#.into(),
+            });
+        }
+    }
+    if h_pnd.is_some() || h_act.is_some() {
+        if h_pnd.is_some_and(|p| p > 0.0) {
+            items.push(match lang {
+                Lang::En => format!(
+                    r#"<li class="sub-bad">● HikariCP pool queueing: {} pending thread(s)</li>"#,
+                    fmt_num(h_pnd)
+                ),
+                Lang::Zh => format!(
+                    r#"<li class="sub-bad">● HikariCP 连接池排队：{} 个等待线程</li>"#,
+                    fmt_num(h_pnd)
+                ),
+            });
+        } else {
+            items.push(match lang {
+                Lang::En => format!(r#"<li class="sub-ok">✓ HikariCP DB pool healthy (active {} · pending {})</li>"#, fmt_pct(h_act), fmt_num(h_pnd)),
+                Lang::Zh => format!(r#"<li class="sub-ok">✓ HikariCP 数据库连接池充裕（活跃 {} · 排队 {}）</li>"#, fmt_pct(h_act), fmt_num(h_pnd)),
+            });
+        }
+    }
+    if let Some(w) = wait {
+        let srv_tail = srv_avg.map_or_else(String::new, |v| match lang {
+            Lang::En => format!(" · server avg {} ms", fmt_num(Some(v))),
+            Lang::Zh => format!(" · 服务端均耗时 {} ms", fmt_num(Some(v))),
+        });
+        if ingress_queued {
+            items.push(match lang {
+                Lang::En => format!(
+                    r#"<li class="sub-warn">○ Peak waiting threads: {} (pool idle + I/O){srv_tail}; client TTFB is far above server avg — inspect Ingress/gateway first</li>"#,
+                    fmt_num(Some(w))
+                ),
+                Lang::Zh => format!(
+                    r#"<li class="sub-warn">○ 等待状态线程峰值：{} 个（含线程池空闲与 I/O）{srv_tail}；服务端均值远低于客户端 TTFB，优先排查 Ingress/网关层</li>"#,
+                    fmt_num(Some(w))
+                ),
+            });
+        } else if app_layer_suspect && w > 0.0 && blk == Some(0.0) && h_pnd == Some(0.0) {
+            items.push(match lang {
+                Lang::En => format!(
+                    r#"<li class="sub-bad">● Focus external downstream I/O: {} waiting thread(s){srv_tail}</li>"#,
+                    fmt_num(Some(w))
+                ),
+                Lang::Zh => format!(
+                    r#"<li class="sub-bad">● 聚焦下游外部 I/O：{} 个线程处于等待状态{srv_tail}</li>"#,
+                    fmt_num(Some(w))
+                ),
+            });
+        } else {
+            items.push(match lang {
+                Lang::En => format!(
+                    r#"<li class="sub-warn">○ Peak waiting threads: {} (includes idle pool threads &amp; I/O){srv_tail}</li>"#,
+                    fmt_num(Some(w))
+                ),
+                Lang::Zh => format!(
+                    r#"<li class="sub-warn">○ 等待状态线程峰值：{} 个（含线程池空闲与 I/O 等待）{srv_tail}</li>"#,
+                    fmt_num(Some(w))
+                ),
+            });
+        }
+    }
+    if !missing.is_empty() {
+        let joined = esc(&missing.join(list_sep(lang)));
+        items.push(match lang {
+            Lang::En => {
+                format!(r#"<li class="sub-warn">○ Not instrumented in cluster: {joined}</li>"#)
+            }
+            Lang::Zh => format!(r#"<li class="sub-warn">○ 集群尚未接入：{joined}</li>"#),
+        });
+    }
+    items
+}
+
+// ---------------------------------------------------------------------------
+// Parameterized Report & Markdown Builders (zero Chinese outside i18n.rs)
+// ---------------------------------------------------------------------------
+
+pub fn rpt_scale_desc(kind: &str, cpu: &str, mem: &str, thr: &str, lang: Lang) -> String {
+    match (kind, lang) {
+        ("bad", Lang::En) => format!("Pod shows saturation or throttling (CPU {cpu} · Mem {mem} · CFS {thr})."),
+        ("bad", Lang::Zh) => format!("Pod 存在饱和或限流（CPU {cpu} · 内存 {mem} · CFS 限流 {thr}）。"),
+        ("ok", Lang::En) => format!("Pod resources are ample (CPU {cpu} · Mem {mem} · CFS {thr}); adding replicas will not remove the primary wait."),
+        ("ok", Lang::Zh) => format!("Pod 资源充裕（CPU 仅 {cpu} · 内存 {mem} · CFS 限流 {thr}），扩容无法消除核心等待。"),
+        ("part", Lang::En) => format!("Observed Pod points are low (CPU {cpu} · Mem {mem}); inspect app/downstream and collect denser samples first."),
+        ("part", Lang::Zh) => format!("已测点位 Pod 负载较低（CPU {cpu} · 内存 {mem}），建议先排查应用/下游并补齐采样点。"),
+        _ => String::new(),
+    }
+}
+
+pub fn rpt_lat_bar_hdr(p95: &str, p50: &str, p99: &str, max: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            r#"<div class="line"><strong>P95 Total Latency {p95} ms Phase Breakdown</strong><small>P50 {p50} ms · P99 {p99} ms · Max {max} ms</small></div>"#
+        ),
+        Lang::Zh => format!(
+            r#"<div class="line"><strong>P95 总延迟 {p95} ms 阶段拆解</strong><small>P50 {p50} ms · P99 {p99} ms · Max {max} ms</small></div>"#
+        ),
+    }
+}
+
+pub fn rpt_lat_seg_lbl(kind: &str, pct_val: f64, lang: Lang) -> String {
+    match (kind, lang) {
+        ("conn", Lang::En) if pct_val >= 14.0 => format!("Connect+TLS {pct_val:.0}%"),
+        ("conn", Lang::Zh) if pct_val >= 14.0 => format!("建连+TLS {pct_val:.0}%"),
+        ("ttfb", Lang::En) if pct_val >= 18.0 => format!("Server Wait TTFB {pct_val:.1}%"),
+        ("ttfb", Lang::Zh) if pct_val >= 18.0 => format!("服务端等待 TTFB {pct_val:.1}%"),
+        ("recv", Lang::En) if pct_val >= 12.0 => format!("Transfer {pct_val:.0}%"),
+        ("recv", Lang::Zh) if pct_val >= 12.0 => format!("传输 {pct_val:.0}%"),
+        _ => String::new(),
+    }
+}
+
+pub fn rpt_server_cmp_note(
+    queued: bool,
+    srv_avg: &str,
+    ttfb_p50: &str,
+    ttfb_p95: &str,
+    lang: Lang,
+) -> String {
+    let client_txt = if !ttfb_p50.is_empty() {
+        match lang {
+            Lang::En => format!("P50 {ttfb_p50} ms / P95 {ttfb_p95} ms"),
+            Lang::Zh => format!("P50 {ttfb_p50} ms / P95 {ttfb_p95} ms"),
+        }
+    } else {
+        format!("P95 {ttfb_p95} ms")
+    };
+    match (queued, lang) {
+        (true, Lang::En) => format!(
+            r#"<div class="server-cmp">Internal server average is only <strong>{srv_avg} ms</strong>, far below client TTFB ({client_txt}) → likely <strong>Ingress / gateway queueing</strong>.</div>"#
+        ),
+        (true, Lang::Zh) => format!(
+            r#"<div class="server-cmp">服务端应用内部平均耗时仅 <strong>{srv_avg} ms</strong>，远低于客户端 TTFB（{client_txt}），耗时主要卡在 <strong>Ingress / 网关排队</strong>。</div>"#
+        ),
+        (false, Lang::En) => format!(
+            r#"<div class="server-cmp">Internal server average <strong>{srv_avg} ms</strong> vs. client TTFB ({client_txt}) → <strong>global Ingress/gateway queueing ruled out; delay occurs inside the app/downstream</strong>.</div>"#
+        ),
+        (false, Lang::Zh) => format!(
+            r#"<div class="server-cmp">服务端应用内部平均耗时 <strong>{srv_avg} ms</strong>，对比客户端 TTFB（{client_txt}）→ <strong>已排除全局 Ingress/网关排队，延迟发生在应用内部或慢接口下游</strong>。</div>"#
+        ),
+    }
+}
+
+pub fn rpt_l3_bar_hdr(e2e_p95: &str, total: i64, ok: i64, fail: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            r#"<div class="line"><strong>Multi-Service E2E P95 Latency Breakdown (E2E P95 {e2e_p95} ms)</strong><small>{total} correlated traces · {ok} completed · {fail} failed</small></div>"#
+        ),
+        Lang::Zh => format!(
+            r#"<div class="line"><strong>多服务端到端 P95 耗时分布（E2E P95 {e2e_p95} ms）</strong><small>关联链路 {total} 条 · 完成 {ok} · 失败 {fail}</small></div>"#
+        ),
+    }
+}
+
+pub fn rpt_l3_late_probe_txt(
+    passed: Option<bool>,
+    attempted: bool,
+    status: &str,
+    lang: Lang,
+) -> String {
+    match (passed, attempted, lang) {
+        (Some(true), _, Lang::En) => format!("Passed (HTTP {status})"),
+        (Some(true), _, Lang::Zh) => format!("通过（HTTP {status}）"),
+        (_, true, Lang::En) => format!("Failed (HTTP {status})"),
+        (_, true, Lang::Zh) => format!("未通过（HTTP {status}）"),
+        (_, false, Lang::En) => "Not configured".into(),
+        (_, false, Lang::Zh) => "未配置".into(),
+    }
+}
+
+pub fn rpt_l3_resil_bar(
+    late_esc: &str,
+    retries: i64,
+    dups: i64,
+    restarts: i64,
+    late_rej: i64,
+    marker_rej: i64,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!(
+            r#"<div class="bar-card" style="margin-top:12px"><div class="line"><strong>Isolation Resilience &amp; Events</strong><small>Late-callback probe: {late_esc}</small></div><div class="bar-legend"><span>Retries: <strong>{retries}</strong></span><span>Duplicate deliveries: <strong>{dups}</strong></span><span>Consumer restarts: <strong>{restarts}</strong></span><span>Late callbacks rejected: <strong>{late_rej}</strong></span><span>Unmarked rejected: <strong>{marker_rej}</strong></span></div></div>"#
+        ),
+        Lang::Zh => format!(
+            r#"<div class="bar-card" style="margin-top:12px"><div class="line"><strong>隔离韧性与事件统计</strong><small>晚到回调探针：{late_esc}</small></div><div class="bar-legend"><span>累计重试：<strong>{retries}</strong></span><span>重复投递：<strong>{dups}</strong></span><span>消费者重启：<strong>{restarts}</strong></span><span>晚到回调拒绝：<strong>{late_rej}</strong></span><span>无标记拒绝：<strong>{marker_rej}</strong></span></div></div>"#
+        ),
+    }
+}
+
+pub fn rpt_l3_mock_disclosure(mocks: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Services still mocked: {mocks} (capacity cannot be extrapolated to production)."
+        ),
+        Lang::Zh => format!("仍在模拟的服务边界：{mocks}（其承载力不可外推到生产）。"),
+    }
+}
+
+pub fn rpt_l2_stage_detail(
+    stage: usize,
+    ok: Option<bool>,
+    a: &str,
+    b: &str,
+    c: &str,
+    d: &str,
+    lang: Lang,
+) -> String {
+    match (stage, ok, lang) {
+        (1, Some(true), Lang::En) => {
+            format!("Unmarked probe write rejected as expected (HTTP {a}).")
+        }
+        (1, Some(true), Lang::Zh) => format!("无标记探测写入被预期拒绝（HTTP {a}）。"),
+        (1, _, Lang::En) => {
+            format!("Unmarked probe write was not rejected (HTTP {a}, expected {b}).")
+        }
+        (1, _, Lang::Zh) => format!("无标记探测写入未被拒绝（HTTP {a}，预期 {b}）。"),
+        (2, _, Lang::En) => format!("Submit {a} (P95 {b} ms) · Terminal {c} (E2E P95 {d} ms)."),
+        (2, _, Lang::Zh) => format!("受理 {a}（P95 {b} ms） · 终态完成 {c}（端到端 P95 {d} ms）。"),
+        (3, Some(true), Lang::En) => {
+            format!("All submitted tasks reached terminal state within the {a}s drain window.")
+        }
+        (3, Some(true), Lang::Zh) => format!("在 {a}s 排空窗内所有已提交任务均已到达终态。"),
+        (3, _, Lang::En) => {
+            format!("In-flight tasks did not all converge within the {a}s drain window.")
+        }
+        (3, _, Lang::Zh) => format!("停压后未在 {a}s 排空窗内全部收敛。"),
+        (4, _, Lang::En) => format!("Cleanup HTTP {a} ({b}s) · Residue check remaining: {c}."),
+        (4, _, Lang::Zh) => format!("清理状态 HTTP {a}（{b}s） · 残留核验剩余 {c} 条。"),
+        _ => String::new(),
+    }
+}
+
+pub fn rpt_l2_mock_warn(mocks_esc: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "<aside>Isolation contract includes mocked dependencies ({mocks_esc}): <strong>mocked downstream capacity cannot be extrapolated to production.</strong></aside>"
+        ),
+        Lang::Zh => format!(
+            "<aside>隔离声明包含模拟依赖（{mocks_esc}）：<strong>模拟下游的容量表现不能外推到真实生产环境。</strong></aside>"
+        ),
+    }
+}
+
+pub fn rpt_bystep_heading(sel_note: &str, count: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("<h2>Per-Endpoint Traffic &amp; Latency Breakdown <small>{sel_note} · {count} endpoints</small></h2>"),
+        Lang::Zh => format!("<h2>分接口流量与延迟拆解 <small>{sel_note} · 共 {count} 个接口</small></h2>"),
+    }
+}
+
+pub fn rpt_hero_bound(
+    rps: &str,
+    ok_rps: &str,
+    biz_pct: &str,
+    p95: &str,
+    lang: Lang,
+) -> (String, String, String) {
+    match lang {
+        Lang::En => (
+            format!("Verified Capacity Lower Bound: {rps} req/s"),
+            format!("At steady {rps} req/s, business success is {biz_pct}, P95 latency is {p95} ms, and all 6 layers remain healthy."),
+            format!("Measured steady {rps} req/s (business OK {ok_rps} req/s)."),
+        ),
+        Lang::Zh => (
+            format!("已确立稳定容量下界：{rps} req/s"),
+            format!("在稳态 {rps} req/s 下，业务成功率 {biz_pct}，P95 延迟 {p95} ms，六层观测均未见饱和。"),
+            format!("稳态实测 {rps} req/s（业务成功 {ok_rps} req/s）。"),
+        ),
+    }
+}
+
+pub fn rpt_hero_bn_hdr(conf: &str, name: &str, lang: Lang) -> (String, String) {
+    match lang {
+        Lang::En => (
+            format!("Primary Bottleneck · {conf}"),
+            format!("Bottleneck Focus: {name}"),
+        ),
+        Lang::Zh => (
+            format!("核心瓶颈定位 · {conf}"),
+            format!("瓶颈聚焦：{name}"),
+        ),
+    }
+}
+
+pub fn rpt_hero_hold_p95(
+    p95: &str,
+    steady_rps: &str,
+    limit: &str,
+    biz_pct: &str,
+    http_fail: i64,
+    lang: Lang,
+) -> (String, String) {
+    match lang {
+        Lang::En => (
+            format!("Breached · P95 Latency {p95} ms"),
+            format!("Exceeded {limit} ms cap at {steady_rps} req/s (biz success {biz_pct}, HTTP failed {http_fail})."),
+        ),
+        Lang::Zh => (
+            format!("未达标 · P95 延迟 {p95} ms"),
+            format!("实测 {steady_rps} req/s 下已超出 {limit} ms 上限（业务成功 {biz_pct}，HTTP 失败 {http_fail} 次）。"),
+        ),
+    }
+}
+
+pub fn rpt_hero_hold_breach(
+    steady_rps: &str,
+    p95: &str,
+    biz_pct: &str,
+    http_fail: i64,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!("At {steady_rps} req/s, P95 latency is {p95} ms, biz success {biz_pct}, HTTP failed {http_fail}."),
+        Lang::Zh => format!("实测 {steady_rps} req/s 下 P95 延迟 {p95} ms，业务成功 {biz_pct}，HTTP 失败 {http_fail} 次。"),
+    }
+}
+
+pub fn rpt_hero_hold_inv(
+    planned_rps: &str,
+    steady_rps: &str,
+    peak_vus: &str,
+    max_conc: i64,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!("Planned {planned_rps} req/s vs. actual steady {steady_rps} req/s (VU {peak_vus}/{max_conc})."),
+        Lang::Zh => format!("计划 {planned_rps} req/s，稳态实际到达 {steady_rps} req/s（VU {peak_vus}/{max_conc}）。"),
+    }
+}
+
+pub fn rpt_hero_hold_inc(steady_rps: &str, p95: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Measured steady {steady_rps} req/s, P95 {p95} ms, but observability coverage did not meet lower-bound requirements."),
+        Lang::Zh => format!("实测稳态 {steady_rps} req/s，P95 {p95} ms，但观测覆盖未满足下界条件。"),
+    }
+}
+
+pub fn rpt_hero_inv_explainer(p95: &str, max_conc: i64, dropped: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            r#"<div class="hero-note"><strong>Why is the verdict marked "Invalid Measurement"?</strong> Latency surged to <strong>{p95} ms</strong> and saturated all {max_conc} generator concurrency slots, causing {dropped} dropped iterations. While the bottleneck above is exposed, strict accounting refuses to claim this throughput as a valid lower bound; address the bottleneck first and retest with a higher concurrency cap.</div>"#
+        ),
+        Lang::Zh => format!(
+            r#"<div class="hero-note"><strong>为什么顶部标注「测量失真」？</strong>本次接口延迟已飙升至 <strong>{p95} ms</strong>，同时把压测机 {max_conc} 个并发槽位全部占满导致掉迭代（{dropped} 次）。因此虽然已暴露上述核心瓶颈，但严格口径下不能将本次流量作为有效容量下界；建议先排查上述瓶颈，再以更高并发上限复测。</div>"#
+        ),
+    }
+}
+
+pub fn rpt_layers_heading(cleared: usize, suspect: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("<h2>6-Layer Elimination &amp; Bottleneck Isolation <small>{cleared} cleared · {suspect} suspect</small></h2>"),
+        Lang::Zh => format!("<h2>分层排障与瓶颈定位 <small>已排除 {cleared} 层 · 高危聚焦 {suspect} 层</small></h2>"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rpt_kpi_cards(
+    planned_rps: &str,
+    steady_rps: &str,
+    arr_pct: &str,
+    dropped: i64,
+    peak_vus: &str,
+    max_conc: i64,
+    biz_req_pct: &str,
+    biz_iter_pct: &str,
+    http_ok_pct: &str,
+    http_fail: i64,
+    p95_cap_esc: &str,
+    p95_cls: &str,
+    p95: &str,
+    p50: &str,
+    p99: &str,
+    max_lat: &str,
+    lat_obs: i64,
+    cpu_pct_esc: &str,
+    cpu_peak: &str,
+    mem_pct_esc: &str,
+    deps_lbl: &str,
+    rec_lbl: &str,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!(
+            r#"<h2>Core Measured Metrics</h2><section><article><strong>Actual Arrival <small>/ planned {planned_rps} req/s</small></strong><p>{steady_rps} <small>req/s steady</small></p><div class="line"><span>Ratio {arr_pct}</span><span>Dropped {dropped} · VU {peak_vus}/{max_conc}</span></div></article><article><strong>Business &amp; HTTP Success</strong><p>{biz_req_pct} <small>biz request success</small></p><div class="line"><span>Iteration {biz_iter_pct}</span><span>HTTP {http_ok_pct} · Failed {http_fail}</span></div></article><article><strong>Latency <small>{p95_cap_esc}</small></strong><p class="{p95_cls}">{p95} <small>ms P95</small></p><div class="line"><span>P50 {p50} · P99 {p99} ms</span><span>Max {max_lat} ms · n={lat_obs}</span></div></article><article><strong>Service Resources <small>/ {cpu_pct_esc}</small></strong><p>{cpu_peak} <small>cores CPU peak</small></p><div class="line"><span>{mem_pct_esc}</span><span>Deps {deps_lbl} · Recovery {rec_lbl}</span></div></article></section>"#
+        ),
+        Lang::Zh => format!(
+            r#"<h2>核心实测指标</h2><section><article><strong>实际到达 <small>/ 计划 {planned_rps} req/s</small></strong><p>{steady_rps} <small>req/s 稳态</small></p><div class="line"><span>达标比 {arr_pct}</span><span>掉迭代 {dropped} · VU {peak_vus}/{max_conc}</span></div></article><article><strong>业务与协议成功</strong><p>{biz_req_pct} <small>请求级业务成功</small></p><div class="line"><span>迭代级 {biz_iter_pct}</span><span>HTTP 成功 {http_ok_pct} · 失败 {http_fail}</span></div></article><article><strong>请求延迟 <small>{p95_cap_esc}</small></strong><p class="{p95_cls}">{p95} <small>ms P95</small></p><div class="line"><span>P50 {p50} · P99 {p99} ms</span><span>Max {max_lat} ms · 样本 {lat_obs}</span></div></article><article><strong>服务端资源 <small>/ {cpu_pct_esc}</small></strong><p>{cpu_peak} <small>核 CPU 峰值</small></p><div class="line"><span>{mem_pct_esc}</span><span>依赖 {deps_lbl} · 恢复 {rec_lbl}</span></div></article></section>"#
+        ),
+    }
+}
+
+pub fn rpt_p95_cap(lim: Option<&str>, lang: Lang) -> String {
+    match (lim, lang) {
+        (Some(l), Lang::En) => format!(" / cap {l} ms"),
+        (Some(l), Lang::Zh) => format!(" / 上限 {l} ms"),
+        (None, _) => " / ms".into(),
+    }
+}
+
+pub fn rpt_cpu_cap_txt(pct_str: Option<&str>, lang: Lang) -> String {
+    match (pct_str, lang) {
+        (Some(p), Lang::En) => format!("{p} of limit"),
+        (Some(p), Lang::Zh) => format!("占限额 {p}"),
+        (None, Lang::En) => "limit unknown".into(),
+        (None, Lang::Zh) => "未提供限额".into(),
+    }
+}
+
+pub fn rpt_mem_txt(peak: &str, pct_str: Option<&str>, lang: Lang) -> String {
+    match (pct_str, lang) {
+        (Some(p), Lang::En) => format!("Memory {peak} MiB ({p})"),
+        (Some(p), Lang::Zh) => format!("内存 {peak} MiB ({p})"),
+        (None, Lang::En) => format!("Memory {peak} MiB"),
+        (None, Lang::Zh) => format!("内存 {peak} MiB"),
+    }
+}
+
+pub fn rpt_buckets_note(n: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{n} one-second buckets"),
+        Lang::Zh => format!("共 {n} 个 1 秒桶"),
+    }
+}
+
+pub fn rpt_appendix_summary(ces: usize, gaps: usize, hyps: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Audit Details ({ces} counterexamples/caveats · {gaps} gaps · {hyps} hypotheses)"
+        ),
+        Lang::Zh => {
+            format!("核验明细与原始审计项（{ces} 项反例/提示 · {gaps} 项缺口 · {hyps} 条归因假设）")
+        }
+    }
+}
+
+pub fn rpt_gaps_list(joined_esc: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("<small>Recorded gaps: {joined_esc}</small>"),
+        Lang::Zh => format!("<small>记录缺口项：{joined_esc}</small>"),
+    }
+}
+
+pub fn exec_status_label(status: &str, lang: Lang) -> &str {
+    match status {
+        "passed" => lang.t("Run completed", "发压完整结束"),
+        "stopped" => lang.t("Stopped by guard", "守卫主动停测"),
+        "failed" => lang.t("Run failed", "发压异常失败"),
+        "timeout" => lang.t("Run timed out", "发压超时中止"),
+        "dry-run" => lang.t("Dry-run (no traffic)", "演练校验（未发压）"),
+        other => other,
+    }
+}
+
+pub fn rpt_diag_subline(env_esc: &str, status_lbl: &str, win_esc: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Env <code>{env_esc}</code> · {status_lbl} · {win_esc}"),
+        Lang::Zh => format!("环境 <code>{env_esc}</code> · {status_lbl} · {win_esc}"),
+    }
+}
+
+pub fn rpt_diag_footer_meta(rev_esc: &str, run_esc: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Rev {rev_esc} · Run ID {run_esc}"),
+        Lang::Zh => format!("版本 {rev_esc} · 运行编号 {run_esc}"),
+    }
+}
+
+pub fn rpt_trace_more_spans_summary(extra_count: usize, max_ms: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            format!("Show {extra_count} remaining low-latency span(s) (each <= {max_ms} ms)")
+        }
+        Lang::Zh => format!("展开其余 {extra_count} 个低耗时 Span（单请求累计均 <= {max_ms} ms）"),
+    }
+}
+
+pub fn rpt_trace_samples_summary(count: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Inspect {count} slow request W3C trace_id sample(s) (copy to Tempo / Jaeger / Zipkin)"
+        ),
+        Lang::Zh => {
+            format!("查看慢请求 W3C trace_id 样本（共 {count} 条 · 可复制到追踪系统查瀑布图）")
+        }
+    }
+}
+
+pub fn retest_trace_span_reason(
+    op: &str,
+    kind: &str,
+    avg_calls: f64,
+    tot_ms: f64,
+    share: f64,
+    n_plus_one: bool,
+    lang: Lang,
+) -> String {
+    let k_lbl = trace_kind_label(kind, lang);
+    let share_pct = format!("{:.1}%", share * 100.0);
+    match lang {
+        Lang::En => {
+            if n_plus_one {
+                format!(
+                    "Eliminate the N+1 loop on `{op}` ({k_lbl}, avg {avg_calls:.1} calls/trace, {tot_ms:.1} ms / {share_pct}) via batching or caching, then retest under identical conditions."
+                )
+            } else if avg_calls >= 1.5 {
+                format!(
+                    "Eliminate duplicate calls or parallelize `{op}` ({k_lbl}, avg {avg_calls:.1} calls/trace, {tot_ms:.1} ms / {share_pct}), then retest under identical conditions."
+                )
+            } else {
+                format!(
+                    "Optimize `{op}` ({k_lbl}, {tot_ms:.1} ms / {share_pct} per slow trace), then retest under identical conditions and verify via `lc compare`."
+                )
+            }
+        }
+        Lang::Zh => {
+            if n_plus_one {
+                format!(
+                    "优先消除 `{op}`（{k_lbl}，单请求均调用 {avg_calls:.1} 次，累计 {tot_ms:.1} ms / 占 {share_pct}）的 N+1 循环调用（批量查询或缓存），随后同条件复测对比。"
+                )
+            } else if avg_calls >= 1.5 {
+                format!(
+                    "优先消除 `{op}`（{k_lbl}，单请求重复调用 {avg_calls:.1} 次，累计 {tot_ms:.1} ms / 占 {share_pct}）的重复调用或改为并行/缓存，随后同条件复测并用 `lc compare` 核验收益。"
+                )
+            } else {
+                format!(
+                    "优先优化 `{op}`（{k_lbl}，单请求耗时 {tot_ms:.1} ms / 占 {share_pct}），随后同条件复测并用 `lc compare` 核验收益。"
+                )
+            }
+        }
+    }
+}
+
+pub fn rpt_cmp_subline(
+    env_esc: &str,
+    sc_esc: &str,
+    b_run: &str,
+    b_v: &str,
+    c_run: &str,
+    c_v: &str,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!("{env_esc} / scenario {sc_esc}<br><small>Baseline {b_run} ({b_v}) vs. Candidate {c_run} ({c_v})</small>"),
+        Lang::Zh => format!("{env_esc}　/　场景 {sc_esc}<br><small>基线 {b_run} ({b_v})　vs　候选 {c_run} ({c_v})</small>"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn diag_md_lines(
+    kind: &str,
+    a: &str,
+    b: &str,
+    c: &str,
+    d: &str,
+    e: &str,
+    f: &str,
+    lang: Lang,
+) -> String {
+    match (kind, lang) {
+        ("planned", Lang::En) => format!("- Planned load: {a} req/s ({b} iter/s x {c}s, max_concurrency {d})"),
+        ("planned", Lang::Zh) => format!("- 计划负载: {a} req/s ({b} iter/s × {c}s, 上限并发 {d})"),
+        ("arrival", Lang::En) => format!("- Actual arrival: steady {a} req/s (ratio {b}), total requests {c}, dropped {d}, peak VU {e}"),
+        ("arrival", Lang::Zh) => format!("- 实际到达: 稳态 {a} req/s (达标比 {b}), 总请求 {c}, 掉迭代 {d}, VU 峰值 {e}"),
+        ("http", Lang::En) => format!("- HTTP transport: success_rate {a}, failed_requests {b}"),
+        ("http", Lang::Zh) => format!("- 协议成功 (HTTP): 成功率 {a}, 失败请求 {b}"),
+        ("biz", Lang::En) => format!("- Business success: request-level {a} ({b}/{c}), iteration-level {d}"),
+        ("biz", Lang::Zh) => format!("- 业务成功: 请求级 {a} ({b}/{c}), 迭代级 {d}"),
+        ("lat", Lang::En) => format!("- Latency (ms): P50={a}, P95={b}, P99={c}, Max={d} (n={e})"),
+        ("lat", Lang::Zh) => format!("- 延迟 (ms): P50={a}, P95={b}, P99={c}, Max={d} (样本 {e})"),
+        ("bound", Lang::En) => format!("- Verified steady lower bound: **{a} req/s** (business OK {b} req/s, P95={c} ms)"),
+        ("bound", Lang::Zh) => format!("- 稳态实测下界: **{a} req/s** (业务成功 {b} req/s, P95={c} ms)"),
+        ("boundary", Lang::En) => format!("- Boundary: {a}"),
+        ("boundary", Lang::Zh) => format!("- 边界: {a}"),
+        ("l2_sub", Lang::En) => format!("- Submit success: {a} ({b}/{c}), submit P95={d}ms"),
+        ("l2_sub", Lang::Zh) => format!("- 受理成功率: {a} ({b}/{c}), 提交 P95={d}ms"),
+        ("l2_term", Lang::En) => format!("- Terminal success: {a} ({b}/{c}), E2E completion P95={d}ms"),
+        ("l2_term", Lang::Zh) => format!("- 终态完成率: {a} ({b}/{c}), 端到端完成 P95={d}ms"),
+        ("l2_gates", Lang::En) => format!("- Misrouting probe: passed={a} (status={b}); Drain: drained={c}; Cleanup: passed={d} (status={e}); Residue: {f}"),
+        ("l2_gates", Lang::Zh) => format!("- 防误路由探针: passed={a} (status={b}); 停压排空: drained={c}; 自动清理: passed={d} (status={e}); 残留核验: {f}"),
+        ("l2_iso", Lang::En) => format!("- Isolation dependencies: {a}"),
+        ("l2_iso", Lang::Zh) => format!("- 隔离依赖边界: {a}"),
+        ("l3_tr", Lang::En) => format!("- Correlated traces: {a} (completed {b}, failed {c}), E2E P95={d}ms"),
+        ("l3_tr", Lang::Zh) => format!("- 关联链路数: {a} (完成 {b}, 失败 {c}), 端到端 P95={d}ms"),
+        ("l3_resil", Lang::En) => format!("- Resilience: retries {a}, duplicates {b}, consumer_restarts {c}, late_cb_rejected {d}, unmarked_rejected {e}"),
+        ("l3_resil", Lang::Zh) => format!("- 韧性统计: 重试 {a}, 重复投递 {b}, 消费者重启 {c}, 晚到回调拒绝 {d}, 无标记拒绝 {e}"),
+        ("l3_hop", Lang::En) => format!("- `{a}` ({b}, {c}): hops {d}, P50={e}ms, P95={f}"),
+        ("l3_hop", Lang::Zh) => format!("- `{a}` ({b}, {c}): 跳数 {d}, P50={e}ms, P95={f}"),
+        ("l3_diffs", Lang::En) => format!("- Environment diffs: {a}"),
+        ("l3_diffs", Lang::Zh) => format!("- 环境差异披露: {a}"),
+        ("step", Lang::En) => format!("- `{a}`: reqs {b} ({c}), biz_ok {d}, http_failed {e}, {f}"),
+        ("step", Lang::Zh) => format!("- `{a}`: 请求 {b} ({c}), 业务成功 {d}, HTTP 失败 {e}, {f}"),
+        ("hyp", Lang::En) => format!("- `{a}` (confidence {b}): {c}"),
+        ("hyp", Lang::Zh) => format!("- `{a}` (置信度 {b}): {c}"),
+        _ => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Distributed Trace (Tempo / Jaeger / Zipkin) Localization
+// ---------------------------------------------------------------------------
+
+pub fn trace_kind_label(kind: &str, lang: Lang) -> &'static str {
+    match kind {
+        "db" => lang.t("DB / SQL", "数据库 SQL"),
+        "http_client" => lang.t("Downstream RPC", "下游 HTTP/RPC"),
+        "messaging" => lang.t("Messaging", "消息队列"),
+        "http_server" => lang.t("HTTP Server", "服务端入口"),
+        _ => lang.t("Internal", "应用内部"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hyp_trace_span_summary(
+    op: &str,
+    kind: &str,
+    avg_calls: f64,
+    p95_ms: f64,
+    total_ms: f64,
+    share_pct: &str,
+    n_plus_one: bool,
+    found_traces: u64,
+    lang: Lang,
+) -> String {
+    let k_lbl = trace_kind_label(kind, lang);
+    let n1_note = if n_plus_one {
+        lang.t(
+            " (N+1 loop suspected: multiple calls per request)",
+            "（疑似 N+1 循环调用：单请求内重复触发多次）",
+        )
+    } else {
+        ""
+    };
+    match lang {
+        Lang::En => format!(
+            "Distributed traces ({found_traces} slow traces) pinpoint `{op}` ({k_lbl}) as the dominant bottleneck: avg {avg_calls:.1} calls/trace, single P95 {p95_ms:.1} ms, cumulative {total_ms:.1} ms/trace ({share_pct} of trace){n1_note}."
+        ),
+        Lang::Zh => format!(
+            "分布式链路追踪（已聚合 {found_traces} 条慢请求链路）定位到核心热点 `{op}`（{k_lbl}）：平均单请求调用 {avg_calls:.1} 次，单次 P95 {p95_ms:.1} ms，单请求累计耗时 {total_ms:.1} ms（占链路总耗时 {share_pct}）{n1_note}。"
+        ),
+    }
+}
+
+pub fn rpt_trace_bar_hdr(
+    backend: &str,
+    found: u64,
+    queried: u64,
+    total_spans: u64,
+    lang: Lang,
+) -> String {
+    let b = if backend.is_empty() { "otlp" } else { backend };
+    match lang {
+        Lang::En => format!(
+            r#"<div class="line"><strong>Top Internal Spans Share per Slow Trace</strong><small>Backend: {b} · {found}/{queried} traces found · {total_spans} spans aggregated</small></div>"#
+        ),
+        Lang::Zh => format!(
+            r#"<div class="line"><strong>慢请求链路内部热点 Span 耗时占比</strong><small>追踪后端：{b} · 命中 {found}/{queried} 条链路 · 聚合 {total_spans} 个 Span</small></div>"#
+        ),
+    }
+}
+
+pub fn rpt_trace_sub(backend: &str, found: u64, queried: u64, lang: Lang) -> String {
+    let b = if backend.is_empty() { "otlp" } else { backend };
+    match lang {
+        Lang::En => format!("{b} · {found}/{queried} slow traces"),
+        Lang::Zh => format!("{b} · 命中 {found}/{queried} 条慢请求链路"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn diag_md_trace_span_line(
+    op: &str,
+    kind_lbl: &str,
+    avg_calls: &str,
+    p95_ms: &str,
+    total_ms: &str,
+    share: &str,
+    n_plus_one: bool,
+    lang: Lang,
+) -> String {
+    let n1 = if n_plus_one {
+        lang.t(" [N+1 suspect]", " [疑似 N+1]")
+    } else {
+        ""
+    };
+    match lang {
+        Lang::En => format!(
+            "- `{op}` ({kind_lbl}): avg {avg_calls} calls/trace, single P95={p95_ms}ms, cumulative={total_ms}ms/trace ({share}){n1}"
+        ),
+        Lang::Zh => format!(
+            "- `{op}`（{kind_lbl}）：单请求均值 {avg_calls} 次，单次 P95={p95_ms}ms，单请求累计={total_ms}ms（占比 {share}）{n1}"
+        ),
+    }
+}
+
+pub fn diag_md_slow_trace_line(
+    trace_id: &str,
+    step: &str,
+    dur_ms: &str,
+    ttfb_ms: &str,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => {
+            format!("- `trace_id={trace_id}` (step `{step}`): total={dur_ms}ms, TTFB={ttfb_ms}ms")
+        }
+        Lang::Zh => {
+            format!("- `trace_id={trace_id}`（步骤 `{step}`）：总耗时={dur_ms}ms，TTFB={ttfb_ms}ms")
+        }
+    }
+}
+
+pub fn traces_markdown(doc: &Value, lang: Lang) -> String {
+    let target = &doc["target"];
+    let backend = doc["backend"].as_str().unwrap_or("auto");
+    let found = doc["found_traces"].as_u64().unwrap_or(0);
+    let queried = doc["queried_traces"].as_u64().unwrap_or(0);
+    let total_spans = doc["total_spans"].as_u64().unwrap_or(0);
+
+    let mut lines = vec![
+        lang.t(
+            "# LoadCompass Distributed Trace Span Summary",
+            "# LoadCompass 分布式链路 Span 聚合分析",
+        )
+        .to_string(),
+        String::new(),
+        format!("- run: `{}`", doc["run"].as_str().unwrap_or("unknown")),
+        format!(
+            "- target: `{} / {} / {}`",
+            target["service"].as_str().unwrap_or(""),
+            target["environment"].as_str().unwrap_or(""),
+            target["revision"].as_str().unwrap_or(""),
+        ),
+        format!("- scenario: `{}`", doc["scenario"].as_str().unwrap_or("")),
+        match lang {
+            Lang::En => format!(
+                "- backend: `{backend}` · found **{found}/{queried}** slow traces ({total_spans} spans)"
+            ),
+            Lang::Zh => format!(
+                "- 追踪后端: `{backend}` · 命中 **{found}/{queried}** 条慢请求链路（共 {total_spans} 个 Span）"
+            ),
+        },
+        String::new(),
+        lang.t("## Top Slow Internal Spans", "## 热点内部 Span 排行")
+            .to_string(),
+        String::new(),
+    ];
+
+    if let Some(spans) = doc["top_spans"].as_array() {
+        if spans.is_empty() {
+            lines.push(
+                lang.t(
+                    "- No spans returned from tracing backend.",
+                    "- 追踪后端未返回任何 Span（请确认目标服务已上报 OTLP/Jaeger/Zipkin 链路）。",
+                )
+                .to_string(),
+            );
+        } else {
+            lines.push(
+                lang.t(
+                    "| Operation | Kind | Calls/Trace | Single P50 (ms) | Single P95 (ms) | Avg Total/Trace (ms) | Share |",
+                    "| 操作 / Span | 类型 | 单请求调用次数 | 单次 P50 (ms) | 单次 P95 (ms) | 单请求累计耗时 (ms) | 占比 |",
+                )
+                .to_string(),
+            );
+            lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: |".into());
+            for sp in spans {
+                let op = sp["operation"].as_str().unwrap_or("");
+                let kind = trace_kind_label(sp["kind"].as_str().unwrap_or("internal"), lang);
+                let calls = sp["avg_calls_per_trace"]
+                    .as_f64()
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "—".into());
+                let p50 = sp["p50_ms"]
+                    .as_f64()
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "—".into());
+                let p95 = sp["p95_ms"]
+                    .as_f64()
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "—".into());
+                let tot = sp["total_ms_per_trace_avg"]
+                    .as_f64()
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "—".into());
+                let sh = sp["share_of_trace_avg"]
+                    .as_f64()
+                    .map(|v| format!("{:.1}%", v * 100.0))
+                    .unwrap_or_else(|| "—".into());
+                let flag = if sp["n_plus_one_suspect"].as_bool() == Some(true) {
+                    lang.t(" **(N+1)**", " **(疑似 N+1)**")
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "| `{op}`{flag} | {kind} | {calls} | {p50} | {p95} | {tot} | {sh} |"
+                ));
+            }
+        }
+    }
+
+    if let Some(traces) = doc["traces"].as_array() {
+        if !traces.is_empty() {
+            lines.push(String::new());
+            lines.push(
+                lang.t("## Queried Slow Traces", "## 慢请求链路明细")
+                    .to_string(),
+            );
+            lines.push(String::new());
+            for tr in traces {
+                let tid = tr["trace_id"].as_str().unwrap_or("");
+                let step = tr["step"].as_str().unwrap_or("");
+                let dur = tr["duration_ms"].as_f64().unwrap_or(0.0);
+                let cnt = tr["span_count"].as_u64().unwrap_or(0);
+                let top = tr["top_span"].as_str().unwrap_or("—");
+                lines.push(match lang {
+                    Lang::En => format!(
+                        "- `{tid}` (step `{step}`, {dur:.1} ms, {cnt} spans) → top span: {top}"
+                    ),
+                    Lang::Zh => format!(
+                        "- `{tid}`（步骤 `{step}`，{dur:.1} ms，{cnt} 个 Span）→ 最慢 Span：{top}"
+                    ),
+                });
+            }
+        }
+    }
+
+    lines.join("\n")
+}
