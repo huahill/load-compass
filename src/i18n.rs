@@ -344,6 +344,10 @@ pub fn action_label(a: &str, lang: Lang) -> &str {
             "Inspect Business Assertion Failures",
             "排查业务断言失败响应",
         ),
+        "inspect_async_terminal_failures" => lang.t(
+            "Inspect Async Terminal Failures & Timeouts",
+            "排查异步任务终态失败与超时",
+        ),
         "step_up_next_load_tier" => lang.t(
             "Step Up to Next Load Tier Under Same Conditions",
             "保持同条件进入下一压测档位",
@@ -1150,6 +1154,10 @@ pub fn retest_reason(action: &str, lang: Lang) -> &'static str {
             "Inspect failing responses in the highest business-failure buckets, fix root causes, and retest with identical assertions.",
             "按业务失败最密集的秒级时间桶核对业务响应退化与依赖错误，修复后用相同断言集复测。",
         ),
+        "inspect_async_terminal_failures" => lang.t(
+            "HTTP submit requests succeeded, but background async tasks failed or timed out before reaching a terminal state; inspect worker logs, DB write locks/deadlocks, and async downstream errors.",
+            "HTTP 提交接口本身全部受理成功，失败集中在后台异步任务超时或进入失败终态；优先排查后台 Worker 日志、数据库写锁/死锁冲突与异步下游异常。",
+        ),
         "step_up_next_load_tier" => lang.t(
             "Current tier established a stable lower bound; keep revision, replicas, assertions, and sampling step fixed and step up arrival rate after plan review.",
             "当前档位已确立稳定下界，可固定修订版本、副本数、断言与采集步长，经计划审查后逐级提高到达率复测。",
@@ -1613,7 +1621,17 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         "tuning_ev_lbl" => lang.t("Evidence", "实测证据"),
         "tuning_knobs_lbl" => lang.t("Typical config knobs", "常见对应配置"),
         "tuning_guard_lbl" => lang.t("Stop guardrails", "复测护栏"),
-        "tuning_target_lbl" => lang.t("Suggested target", "量化参考"),
+        "tuning_target_lbl" => lang.t("Suggested target", "建议目标"),
+        "trace_uncollected_toggle" => lang.t("Expand samples & fetch command", "展开样本与拉取命令"),
+        "layers_cleared_toggle" => lang.t("Details", "展开明细"),
+        "part1_title" => lang.t("Test Overview & Context", "压测基本信息与背景"),
+        "part2_title" => lang.t("Results & Bottleneck Analysis", "压测结果与问题定位"),
+        "part3_title" => lang.t("Optimization & Retest Plan", "优化与复测建议"),
+        "part4_title" => lang.t("Trends & Reference Details", "其它信息与参考附录"),
+        "ctx_env_lbl" => lang.t("Environment", "环境"),
+        "ctx_status_lbl" => lang.t("Status", "执行状态"),
+        "ctx_win_lbl" => lang.t("Window", "时间窗"),
+        "ctx_load_lbl" => lang.t("Planned Load", "计划负载"),
         "cmp_delta_h" => lang.t("Key Metric Deltas", "关键指标对比"),
         "cmp_delta_cols" => lang.t(
             "<tr><th>Metric</th><th class=\"num\">Baseline</th><th class=\"num\">Candidate</th><th class=\"num\">Delta</th><th class=\"num\">Relative</th><th>Status</th></tr>",
@@ -1754,6 +1772,19 @@ pub fn rpt_subchecks(
                     fmt_num(h_pnd)
                 ),
             });
+        } else if h_act.is_some_and(|a| a >= 0.80) {
+            items.push(match lang {
+                Lang::En => format!(
+                    r#"<li class="sub-warn">○ HikariCP DB pool high saturation (active {} · pending {})</li>"#,
+                    fmt_pct(h_act),
+                    fmt_num(h_pnd)
+                ),
+                Lang::Zh => format!(
+                    r#"<li class="sub-warn">○ HikariCP 数据库连接池高负载（活跃 {} · 排队 {}）</li>"#,
+                    fmt_pct(h_act),
+                    fmt_num(h_pnd)
+                ),
+            });
         } else {
             items.push(match lang {
                 Lang::En => format!(r#"<li class="sub-ok">✓ HikariCP DB pool healthy (active {} · pending {})</li>"#, fmt_pct(h_act), fmt_num(h_pnd)),
@@ -1777,25 +1808,22 @@ pub fn rpt_subchecks(
                     fmt_num(Some(w))
                 ),
             });
-        } else if app_layer_suspect && w > 0.0 && blk == Some(0.0) && h_pnd == Some(0.0) {
-            items.push(match lang {
-                Lang::En => format!(
-                    r#"<li class="sub-bad">● Focus external downstream I/O: {} waiting thread(s){srv_tail}</li>"#,
-                    fmt_num(Some(w))
-                ),
-                Lang::Zh => format!(
-                    r#"<li class="sub-bad">● 聚焦下游外部 I/O：{} 个线程处于等待状态{srv_tail}</li>"#,
-                    fmt_num(Some(w))
-                ),
-            });
         } else {
+            let suffix = if app_layer_suspect && blk == Some(0.0) && h_pnd == Some(0.0) {
+                match lang {
+                    Lang::En => "; thread counts alone cannot distinguish slow SQL, internal waits, or external calls — use distributed traces to pinpoint",
+                    Lang::Zh => "；单凭线程数无法区分慢 SQL、应用内部等待或外部调用，需结合链路追踪定位具体耗时点",
+                }
+            } else {
+                ""
+            };
             items.push(match lang {
                 Lang::En => format!(
-                    r#"<li class="sub-warn">○ Peak waiting threads: {} (includes idle pool threads &amp; I/O){srv_tail}</li>"#,
+                    r#"<li class="sub-warn">○ Waiting-state thread peak: {} (includes idle pool threads &amp; I/O){srv_tail}{suffix}</li>"#,
                     fmt_num(Some(w))
                 ),
                 Lang::Zh => format!(
-                    r#"<li class="sub-warn">○ 等待状态线程峰值：{} 个（含线程池空闲与 I/O 等待）{srv_tail}</li>"#,
+                    r#"<li class="sub-warn">○ 等待态线程峰值：{} 个（含线程池空闲与 I/O 等待）{srv_tail}{suffix}</li>"#,
                     fmt_num(Some(w))
                 ),
             });
@@ -2051,6 +2079,149 @@ pub fn tuning_knobs(kind: &str, lang: Lang) -> &'static str {
     }
 }
 
+pub fn tuning_db_pool_high_active_summary(active_pct: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "DB connection pool active ratio peaked at {active_pct} (0 pending so far, but nearing saturation); inspect slow SQL/lock waits and keep worker concurrency within safe pool bounds."
+        ),
+        Lang::Zh => format!(
+            "主窗内数据库连接池活跃率已达 {active_pct}（虽暂未排队，但已逼近上限），高并发下极易触发连接等待；建议优先排查慢 SQL / 事务锁并核对连接池与并发配比。"
+        ),
+    }
+}
+
+pub fn tuning_db_pool_with_dep_summary(
+    dep_name: &str,
+    active_pct: &str,
+    pending: &str,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!(
+            "App DB pool hit {active_pct} active (pending {pending}), while dependency `{dep_name}` itself is saturated/throttled. Do not blindly raise app pool size until `{dep_name}` bottleneck is relieved."
+        ),
+        Lang::Zh => format!(
+            "应用侧数据库连接池已达 {active_pct}（排队 {pending}），但根因在依赖组件 `{dep_name}` 自身已受限/限流；解除 `{dep_name}` 瓶颈前切勿盲目调大应用连接池。"
+        ),
+    }
+}
+
+pub fn tuning_dep_quota_summary(
+    name: &str,
+    kind: &str,
+    cpu_pct: &str,
+    thr_pct: &str,
+    mem_pct: &str,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!(
+            "Dependency `{name}` ({kind}) hit resource saturation or CPU CFS throttling during the load window (CPU {cpu_pct} · CFS throttle {thr_pct} · Mem {mem_pct}), slowing upstream connection release."
+        ),
+        Lang::Zh => format!(
+            "依赖组件 `{name}`（{kind}）在主窗内出现资源饱和或 CPU CFS 限流（CPU 占限额 {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}），直接拖慢应用侧请求与连接释放。"
+        ),
+    }
+}
+
+pub fn tuning_dep_quota_guardrail(name: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Align `{name}` resource limits with your target baseline (and confirm CFS throttling < 10%) before tuning app connection pools or concurrency."
+        ),
+        Lang::Zh => format!(
+            "先对齐 `{name}` 的目标基线配额并确认其 CFS 限流降至 10% 以下，再评估应用侧连接池与并发度。"
+        ),
+    }
+}
+
+pub fn tuning_dep_quota_knobs(lang: Lang) -> &'static str {
+    lang.t(
+        "Dependency Pod CPU/memory limits (or managed DB/cache tier), buffer/cache sizing, and slow-query/index tuning",
+        "依赖组件容器 CPU/内存上限（或云数据库/缓存规格）、缓冲池大小与慢查询/索引优化",
+    )
+}
+
+pub fn hyp_dep_bottleneck_summary(degraded: &[serde_json::Value], lang: Lang) -> String {
+    let parts: Vec<String> = degraded
+        .iter()
+        .map(|d| {
+            let name = d["name"].as_str().unwrap_or("dependency");
+            let kind = d["kind"].as_str().unwrap_or("dep");
+            let mut details = Vec::new();
+            if let Some(t) = d["cpu_throttling_peak"].as_f64() {
+                if t >= 0.15 {
+                    details.push(match lang {
+                        Lang::En => format!("CFS throttle {:.1}%", t * 100.0),
+                        Lang::Zh => format!("CFS 限流 {:.1}%", t * 100.0),
+                    });
+                }
+            }
+            if let Some(c) = d["cpu_limit_ratio_peak"].as_f64() {
+                details.push(match lang {
+                    Lang::En => format!("CPU {:.1}%", c * 100.0),
+                    Lang::Zh => format!("CPU {:.1}%", c * 100.0),
+                });
+            }
+            if let Some(m) = d["memory_limit_ratio_peak"].as_f64() {
+                if m >= 0.70 {
+                    details.push(match lang {
+                        Lang::En => format!("Mem {:.1}%", m * 100.0),
+                        Lang::Zh => format!("内存 {:.1}%", m * 100.0),
+                    });
+                }
+            }
+            if let Some(e) = d["error_rate_peak"].as_f64() {
+                if e > 0.0 {
+                    details.push(match lang {
+                        Lang::En => format!("err {:.1}%", e * 100.0),
+                        Lang::Zh => format!("错误率 {:.1}%", e * 100.0),
+                    });
+                }
+            }
+            if details.is_empty() {
+                format!("{name} ({kind})")
+            } else {
+                format!("{name} ({kind}: {})", details.join(" · "))
+            }
+        })
+        .collect();
+    let joined = parts.join(list_sep(lang));
+    match lang {
+        Lang::En => format!(
+            "Observed real dependency saturation/throttling during the load window: {joined}. Relieve dependency pressure before tuning app-side concurrency or pools."
+        ),
+        Lang::Zh => format!(
+            "主窗内观测到真实依赖出现资源饱和或限流：{joined}。请优先解除依赖侧瓶颈，再评估应用层并发与连接池。"
+        ),
+    }
+}
+
+pub fn rpt_dep_subcheck_li(
+    name_esc: &str,
+    kind: &str,
+    cpu_pct: &str,
+    thr_pct: &str,
+    mem_pct: &str,
+    degraded: bool,
+    lang: Lang,
+) -> String {
+    match (degraded, lang) {
+        (true, Lang::En) => format!(
+            r#"<li class="sub-bad">● Dependency <code>{name_esc}</code> ({kind}) bottleneck: CPU {cpu_pct} · CFS throttle {thr_pct} · Mem {mem_pct}</li>"#
+        ),
+        (true, Lang::Zh) => format!(
+            r#"<li class="sub-bad">● 依赖 <code>{name_esc}</code>（{kind}）受限：CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}</li>"#
+        ),
+        (false, Lang::En) => format!(
+            r#"<li class="sub-ok">✓ Dependency <code>{name_esc}</code> ({kind}) healthy (CPU {cpu_pct} · CFS {thr_pct} · Mem {mem_pct})</li>"#
+        ),
+        (false, Lang::Zh) => format!(
+            r#"<li class="sub-ok">✓ 依赖 <code>{name_esc}</code>（{kind}）健康（CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}）</li>"#
+        ),
+    }
+}
+
 pub fn tuning_guardrails(kind: &str, lim: &str, lang: Lang) -> String {
     let lim_lbl = worker_limiting_label(lim, lang);
     match (kind, lang) {
@@ -2067,10 +2238,10 @@ pub fn tuning_guardrails(kind: &str, lim: &str, lang: Lang) -> String {
             "在 {lim_lbl} 占用回落到 65% 以下且无排队等待之前，禁止调高异步 Worker 并发度。"
         ),
         ("db_connection_pool", Lang::En) => {
-            "Fix slow SQL/long transactions before raising max pool size; verify DB server CPU/locks and keep worker concurrency <= 60–70% of pool.".into()
+            "Fix slow SQL/lock waits before raising max pool size; keep async worker concurrency within 50%–65% of pool size for sync-request headroom and stay within DB max_connections.".into()
         }
         ("db_connection_pool", Lang::Zh) => {
-            "先排查慢 SQL 与长事务再评估上调连接池；同步观察数据库 CPU/行锁，并保持异步并发不超过连接池的 60%–70%。".into()
+            "先排查慢 SQL 与锁竞争再评估连接池上限；异步并发宜控制在连接池的 50%–65%（为同步请求留余量），且总连接数不超数据库上限。".into()
         }
         ("http_keepalive_pool", Lang::En) => {
             "Retest and confirm connect + TLS P95 share drops below 10% without exhausting ephemeral ports or upstream idle limits.".into()
@@ -2091,10 +2262,10 @@ pub fn tuning_guardrails(kind: &str, lim: &str, lang: Lang) -> String {
             "先核验网关转发耗时回落至接近应用内部处理耗时，再决定是否扩容应用 Pod。".into()
         }
         ("cpu_cfs_quota", Lang::En) => {
-            "Retest under identical load and confirm CFS throttled period ratio falls below 10% without host node CPU saturation.".into()
+            "When host CPU has headroom, relax limits.cpu first (often without raising requests.cpu); retest to confirm CFS throttling drops below 10%.".into()
         }
         ("cpu_cfs_quota", Lang::Zh) => {
-            "同条件复测确认 CFS 限流比例降至 10% 以下，且宿主机 CPU 未出现过载。".into()
+            "宿主机 CPU 充裕时可优先放宽 limits.cpu（通常无需同步调大 requests.cpu）；同条件复测确认 CFS 限流降至 10% 以下。".into()
         }
         ("container_capacity_quota", Lang::En) => {
             "Confirm container CPU/memory stays below 75% with zero OOM/restarts on retest.".into()
@@ -2241,7 +2412,7 @@ pub fn rpt_l2_worker_detail(
                 )
             };
             format!(
-                "Observed in-flight ~{inflight_per_replica:.1}/replica (E2E P95/P50 {amp_txt}) with resource headroom ({headroom_summary}). Recommended async worker/consumer concurrency for next retest: ~{}/replica ({range_part}); watch {lim} guardrails.",
+                "~{inflight_per_replica:.1} in-flight tasks/replica (E2E P95/P50 {amp_txt} queueing) while resources have headroom ({headroom_summary}). Raise async worker concurrency to ~{}/replica ({range_part}) and retest at the same tier.",
                 rec_per_replica.unwrap_or(1),
             )
         }
@@ -2257,15 +2428,15 @@ pub fn rpt_l2_worker_detail(
                 )
             };
             format!(
-                "实测在途并发约 {inflight_per_replica:.1}/副本（端到端完成 P95/P50 放大 {amp_txt}），且服务仍有资源余量（{headroom_summary}）。建议将目标服务的异步 Worker / 消费并发配置调至约 {}/副本（{range_part}）后同档复测；重点盯防 {lim} 护栏。",
+                "当前同时在途约 {inflight_per_replica:.1} 个任务/副本，排队使端到端 P95 拉长 {amp_txt}，而机器仍有余量（{headroom_summary}）。建议将异步并发槽位调至约 {}/副本（{range_part}）后同档复测。",
                 rec_per_replica.unwrap_or(1),
             )
         }
         ("resource_constrained", Lang::En) => format!(
-            "Observed in-flight ~{inflight_per_replica:.1}/replica (E2E P95/P50 {amp_txt}), but {lim} is already constrained ({headroom_summary}). Do not increase async worker concurrency yet—relieve {lim} saturation first.",
+            "In-flight load reached ~{inflight_per_replica:.1}/replica while {lim} is already near saturation ({headroom_summary}). Hold off on raising worker concurrency until {lim} headroom recovers.",
         ),
         ("resource_constrained", Lang::Zh) => format!(
-            "实测在途并发约 {inflight_per_replica:.1}/副本（端到端完成 P95/P50 放大 {amp_txt}），但 {lim} 已先触及瓶颈（{headroom_summary}）。暂不建议调高异步 Worker 并发度，应优先解除 {lim} 饱和。",
+            "当前在途并发约 {inflight_per_replica:.1}/副本，但 {lim} 已先触及瓶颈（{headroom_summary}）。此刻切勿继续调大 Worker 并发，请先解除 {lim} 瓶颈后再复测。",
         ),
         (_, Lang::En) => format!(
             "Observed in-flight ~{inflight_per_replica:.1}/replica across {replicas} replica(s) (E2E P95/P50 {amp_txt}); no local worker-cap queueing detected ({headroom_summary})."
@@ -2457,11 +2628,81 @@ pub fn rpt_kpi_cards(
 ) -> String {
     match lang {
         Lang::En => format!(
-            r#"<h2>Core Measured Metrics</h2><section><article><strong>Actual Arrival <small>/ planned {planned_rps} req/s</small></strong><p>{steady_rps} <small>req/s steady</small></p><div class="line"><span>Ratio {arr_pct}</span><span>Dropped {dropped} · VU {peak_vus}/{max_conc}</span></div></article><article><strong>Business &amp; HTTP Success</strong><p>{biz_req_pct} <small>biz request success</small></p><div class="line"><span>Iteration {biz_iter_pct}</span><span>HTTP {http_ok_pct} · Failed {http_fail}</span></div></article><article><strong>Latency <small>{p95_cap_esc}</small></strong><p class="{p95_cls}">{p95} <small>ms P95</small></p><div class="line"><span>P50 {p50} · P99 {p99} ms</span><span>Max {max_lat} ms · n={lat_obs}</span></div></article><article><strong>Service Resources <small>/ {cpu_pct_esc}</small></strong><p>{cpu_peak} <small>cores CPU peak</small></p><div class="line"><span>{mem_pct_esc}</span><span>Deps {deps_lbl} · Recovery {rec_lbl}</span></div></article></section>"#
+            r#"<section class="kpi-grid"><article><strong>Actual Arrival <small>/ plan {planned_rps}</small></strong><p>{steady_rps} <small>req/s</small></p><div class="kpi-sub"><span>Ratio {arr_pct}</span><span>Drop {dropped} · VU {peak_vus}/{max_conc}</span></div></article><article><strong>Business &amp; HTTP</strong><p>{biz_req_pct} <small>biz ok</small></p><div class="kpi-sub"><span>Iter {biz_iter_pct}</span><span>HTTP {http_ok_pct} · Fail {http_fail}</span></div></article><article><strong>Latency <small>{p95_cap_esc}</small></strong><p class="{p95_cls}">{p95} <small>ms P95</small></p><div class="kpi-sub"><span>P50 {p50} · P99 {p99}</span><span>Max {max_lat} · n={lat_obs}</span></div></article><article><strong>Service Resources <small>/ {cpu_pct_esc}</small></strong><p>{cpu_peak} <small>cores CPU</small></p><div class="kpi-sub"><span>{mem_pct_esc}</span><span>Deps {deps_lbl} · Rec {rec_lbl}</span></div></article></section>"#
         ),
         Lang::Zh => format!(
-            r#"<h2>核心实测指标</h2><section><article><strong>实际到达 <small>/ 计划 {planned_rps} req/s</small></strong><p>{steady_rps} <small>req/s 稳态</small></p><div class="line"><span>达标比 {arr_pct}</span><span>掉迭代 {dropped} · VU {peak_vus}/{max_conc}</span></div></article><article><strong>业务与协议成功</strong><p>{biz_req_pct} <small>请求级业务成功</small></p><div class="line"><span>迭代级 {biz_iter_pct}</span><span>HTTP 成功 {http_ok_pct} · 失败 {http_fail}</span></div></article><article><strong>请求延迟 <small>{p95_cap_esc}</small></strong><p class="{p95_cls}">{p95} <small>ms P95</small></p><div class="line"><span>P50 {p50} · P99 {p99} ms</span><span>Max {max_lat} ms · 样本 {lat_obs}</span></div></article><article><strong>服务端资源 <small>/ {cpu_pct_esc}</small></strong><p>{cpu_peak} <small>核 CPU 峰值</small></p><div class="line"><span>{mem_pct_esc}</span><span>依赖 {deps_lbl} · 恢复 {rec_lbl}</span></div></article></section>"#
+            r#"<section class="kpi-grid"><article><strong>实际到达 <small>/ 计划 {planned_rps}</small></strong><p>{steady_rps} <small>req/s</small></p><div class="kpi-sub"><span>达标 {arr_pct}</span><span>掉迭代 {dropped} · VU {peak_vus}/{max_conc}</span></div></article><article><strong>业务与协议成功</strong><p>{biz_req_pct} <small>请求成功</small></p><div class="kpi-sub"><span>终态/迭代 {biz_iter_pct}</span><span>HTTP {http_ok_pct} · 失败 {http_fail}</span></div></article><article><strong>请求延迟 <small>{p95_cap_esc}</small></strong><p class="{p95_cls}">{p95} <small>ms P95</small></p><div class="kpi-sub"><span>P50 {p50} · P99 {p99}</span><span>Max {max_lat} · 样本 {lat_obs}</span></div></article><article><strong>服务端资源 <small>/ {cpu_pct_esc}</small></strong><p>{cpu_peak} <small>核 CPU</small></p><div class="kpi-sub"><span>{mem_pct_esc}</span><span>依赖 {deps_lbl} · 恢复 {rec_lbl}</span></div></article></section>"#
         ),
+    }
+}
+
+pub fn rpt_followup_actions_summary(n: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "{n} additional retest / observability suggestion(s) (non-blocking for current bottleneck)"
+        ),
+        Lang::Zh => format!("还有 {n} 项复测完善与观测补齐建议（不影响当前瓶颈定位）"),
+    }
+}
+
+pub fn rpt_l2_iso_details_summary(n: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("View {n}-domain isolation contract details"),
+        Lang::Zh => format!("查看 {n} 域隔离契约明细"),
+    }
+}
+
+pub fn rpt_layers_cleared_prefix(cleared: usize, total: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("✓ Cleared {cleared}/{total} layers:"),
+        Lang::Zh => format!("✓ 已排除 {cleared}/{total} 层："),
+    }
+}
+
+pub fn rpt_layer_tag(num: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Layer {num}"),
+        Lang::Zh => format!("第 {num} 层"),
+    }
+}
+
+pub fn rpt_trace_uncollected_summary(count: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Slow Request Trace Samples ({count} W3C trace_id captured · tracing backend not attached)"
+        ),
+        Lang::Zh => format!("慢请求链路样本（已记录 {count} 条 W3C trace_id · 未接入链路追踪）"),
+    }
+}
+
+pub fn rpt_planned_load_summary(
+    rps: &str,
+    max_conc: i64,
+    dur_s: Option<i64>,
+    drain_s: Option<i64>,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => {
+            let mut s = format!("{rps} req/s · max concurrency {max_conc}");
+            if let Some(d) = dur_s {
+                s.push_str(&format!(" · duration {d}s"));
+            }
+            if let Some(dr) = drain_s {
+                s.push_str(&format!(" · drain {dr}s"));
+            }
+            s
+        }
+        Lang::Zh => {
+            let mut s = format!("{rps} req/s · 并发上限 {max_conc}");
+            if let Some(d) = dur_s {
+                s.push_str(&format!(" · 持续 {d}s"));
+            }
+            if let Some(dr) = drain_s {
+                s.push_str(&format!(" · 排空窗 {dr}s"));
+            }
+            s
+        }
     }
 }
 

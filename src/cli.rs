@@ -1,7 +1,10 @@
 //! Command-line interface for LoadCompass (`lc` / `loadcompass`).
 
 use crate::cluster::{self, CollectArgs};
-use crate::diagnosis::{diagnose_run_with_options, diagnosis_markdown_lang, DiagnoseOptions};
+use crate::diagnosis::{
+    diagnose_run_with_options, diagnosis_markdown_lang, parse_dep_service_spec, DepServiceSpec,
+    DiagnoseOptions,
+};
 use crate::engine::{
     collect_runtime_params, load_execution_plan, required_env_headers, run_execution,
     validate_runtime_param, RunPolicy,
@@ -217,6 +220,9 @@ enum Commands {
         /// Optional sanitized dependency time-series JSON
         #[arg(long)]
         dependencies: Option<PathBuf>,
+        /// Optional L0 summary.json of a real dependency Pod/middleware (repeatable NAME[:KIND]=PATH, e.g. --dep-service mysql:db=mysql-summary.json)
+        #[arg(long = "dep-service", value_parser = parse_dep_service_spec)]
+        dep_services: Vec<DepServiceSpec>,
         /// Optional acceptance criteria JSON
         #[arg(long)]
         criteria: Option<PathBuf>,
@@ -663,6 +669,7 @@ where
             execution,
             service,
             dependencies,
+            dep_services,
             criteria,
             traces,
             params,
@@ -678,6 +685,7 @@ where
             let opts = DiagnoseOptions {
                 service_path: service.as_deref(),
                 dependencies_path: dependencies.as_deref(),
+                dep_services: &dep_services,
                 criteria_path: criteria.as_deref(),
                 traces_path: traces.as_deref(),
                 runtime_params: &runtime_params,

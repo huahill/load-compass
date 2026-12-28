@@ -8,16 +8,36 @@ This file records notable changes to LoadCompass. It follows
 
 ### Changed
 
-- **Compile-Time HTML Report Templates (`askama`)**
-  - Migrated top-level L0, L1–L3 diagnosis, and comparison HTML report layouts plus stylesheet from hardcoded string literals in `src/report.rs` into compile-time Askama templates (`templates/base.html`, `templates/report.css`, `templates/l0.html`, `templates/diagnosis.html`, `templates/comparison.html`), preserving the single standalone binary, zero-JS offline output, strict CSP, and automatic HTML escaping.
+- Reorganized diagnosis HTML reports into a progressive 4-part layout (context,
+  results & bottleneck isolation, optimization & retest plan, trends & reference
+  details), collapsing cleared layers, uncollected trace samples, L2 isolation
+  tables, and non-blocking follow-ups while labeling elimination layers explicitly.
+- Migrated L0, L1–L3 diagnosis, and comparison HTML report layouts and styles to
+  compile-time Askama templates (`templates/*.html`, `templates/report.css`) while
+  keeping the single binary, zero-JS offline output, strict CSP, and auto-escaping.
+- Raised the remote non-production L2 concurrency safety cap from 20 to 100 so
+  async submit-and-poll tiers can sustain full arrival rates without client-side VU
+  starvation.
 
 ### Fixed
 
 - `lc plan` accepts ordinary business field names and colons in URIs without
   false positives and reports the specific reason for validation failures.
+- Stopped labeling normal JVM waiting-state thread counts as external downstream
+  I/O bottlenecks, aligned HikariCP high-utilization (>=80%, 0 pending) messaging
+  between Layer 6 and tuning recommendations, and distinguished L2 async terminal
+  failures from HTTP business assertion failures.
 
 ### Added
 
+- `lc diagnose` accepts repeatable `--dep-service NAME[:KIND]=SUMMARY_JSON`
+  flags to align L0 `summary.json` telemetry of real middleware or downstream
+  Pods (such as MySQL, Redis, or MQ) to the load window, surfacing dependency
+  CPU/memory saturation and CFS throttling directly as `DEPENDENCY_BOTTLENECK`
+  before secondary app-side symptoms.
+- `load.max_concurrency` in `lc plan` specs is now optional and auto-sized safely
+  (accounting for L2/L3 async poll timeouts), with a non-blocking
+  `MAX_CONCURRENCY_MAY_CAP_ASYNC` notice when an explicit value is too small.
 - Reports show trace spans by endpoint. Diagnosis covers concurrency,
   connection pools, batching and caching, gateway timeouts, and runtime quotas.
   Worker sizing recommendations include resource guardrails.

@@ -2731,4 +2731,126 @@ fn tuning_levers_and_runtime_params_compare_diff_e2e() {
     assert!(cmp_html.contains("调参变更对照"));
     assert!(cmp_html.contains("worker_capacity"));
     assert!(cmp_html.contains("batch_size"));
+
+    // 5. Verify 4-part diagnosis narrative order (EN + ZH) and no waiting-thread external-IO over-claim
+    let p1 = html_en.find("Test Overview &amp; Context").unwrap();
+    let p2 = html_en.find("Results &amp; Bottleneck Analysis").unwrap();
+    let p3 = html_en.find("Optimization &amp; Retest Plan").unwrap();
+    let p4 = html_en.find("Trends &amp; Reference Details").unwrap();
+    assert!(p1 < p2 && p2 < p3 && p3 < p4);
+    assert!(!html_en.contains("Focus external downstream I/O"));
+    assert!(!html_zh.contains("聚焦下游外部 I/O"));
+    let z1 = html_zh.find("压测基本信息与背景").unwrap();
+    let z2 = html_zh.find("压测结果与问题定位").unwrap();
+    let z3 = html_zh.find("优化与复测建议").unwrap();
+    let z4 = html_zh.find("其它信息与参考附录").unwrap();
+    assert!(z1 < z2 && z2 < z3 && z3 < z4);
+
+    // 6. Optional auto-sized max_concurrency & L2 under-provisioned concurrency notice
+    let mut l2_auto = read_json_file(&repo_root().join("examples/l2-write-plan.example.json"));
+    l2_auto["load"]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_concurrency");
+    l2_auto["load"]["iterations_per_second"] = json!(3);
+    l2_auto["scenarios"][0]["steps"][0]["poll"]["timeout_ms"] = json!(30000);
+    let l2_auto_path = tmp.path().join("l2-auto.json");
+    write_json_file(&l2_auto_path, &l2_auto);
+    let l2_auto_out = tmp.path().join("l2-auto-plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            l2_auto_path.to_str().unwrap(),
+            "--out",
+            l2_auto_out.to_str().unwrap(),
+        ]),
+        0
+    );
+    let l2_auto_plan = read_json_file(&l2_auto_out.join("plan.json"));
+    assert_eq!(l2_auto_plan["load"]["max_concurrency"], 90);
+    assert_eq!(l2_auto_plan["load"]["max_concurrency_auto"], true);
+    let l2_auto_md = fs::read_to_string(l2_auto_out.join("review.md")).unwrap();
+    assert!(l2_auto_md.contains("max_concurrency: 90 (auto-sized)"));
+
+    // Explicit small max_concurrency on L2 async emits non-blocking notice
+    let mut l2_small = l2_auto.clone();
+    l2_small["load"]["max_concurrency"] = json!(10);
+    let l2_small_path = tmp.path().join("l2-small.json");
+    write_json_file(&l2_small_path, &l2_small);
+    let l2_small_out = tmp.path().join("l2-small-plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            l2_small_path.to_str().unwrap(),
+            "--out",
+            l2_small_out.to_str().unwrap(),
+        ]),
+        0
+    );
+    let l2_small_rev = read_json_file(&l2_small_out.join("plan.json"));
+    assert!(l2_small_rev["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "MAX_CONCURRENCY_MAY_CAP_ASYNC"));
+
+    // 7. Repeatable --dep-service ingests L0 summary.json of a throttled DB pod and attributes root cause
+    let dep_mysql_doc = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "cccccccccccccccccccccccccccccccc",
+        "source": "prometheus-live",
+        "target": {"service": "mysql", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 1.0, "memory": 512.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.1, 0.72, 0.78, 0.75, 0.70, 0.1, 0.1, 0.1]},
+            "memory": {"values": [280.0, 280.0, 280.0, 280.0, 280.0, 280.0, 280.0, 280.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling_ratio": [0.0, 0.35, 0.72, 0.45, 0.30, 0.0, 0.0, 0.0],
+            "restarts_total": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        },
+        "gaps": []
+    });
+    let dep_mysql_path = tmp.path().join("mysql-summary.json");
+    write_json_file(&dep_mysql_path, &dep_mysql_doc);
+    let diag_dep_dir = tmp.path().join("diag-with-dep");
+    let dep_arg = format!("mysql:db={}", dep_mysql_path.to_str().unwrap());
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "zh",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_con_path.to_str().unwrap(),
+        "--dep-service",
+        &dep_arg,
+        "--out",
+        diag_dep_dir.to_str().unwrap(),
+    ]);
+    let diag_dep = read_json_file(&diag_dep_dir.join("diagnosis.json"));
+    assert_eq!(diag_dep["facts"]["dependencies"]["status"], "observed");
+    assert_eq!(diag_dep["hypotheses"][0]["code"], "DEPENDENCY_BOTTLENECK");
+    let dep_tunings = diag_dep["tuning_recommendations"].as_array().unwrap();
+    assert!(dep_tunings
+        .iter()
+        .any(|t| t["category"] == "connection_pool" && t["direction"] == "hold"));
+    assert!(dep_tunings
+        .iter()
+        .any(|t| t["category"] == "runtime_and_quota"
+            && t["summary"].as_str().unwrap_or("").contains("mysql")));
+    let dep_html_zh =
+        loadcompass::report::render_diagnosis_lang(&diag_dep, None, loadcompass::i18n::Lang::Zh);
+    assert_safe_html(&dep_html_zh);
+    assert!(dep_html_zh.contains("依赖 <code>mysql</code>（db）受限"));
+    assert!(dep_html_zh.contains("72.0%"));
 }

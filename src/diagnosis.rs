@@ -9,10 +9,93 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const DEPENDENCY_KINDS: [&str; 4] = ["db", "cache", "downstream_http", "queue"];
+
+/// CLI specification for attaching an L0 `summary.json` of a real dependency (DB, cache, MQ, or
+/// downstream microservice) to `lc diagnose`.
+#[derive(Debug, Clone)]
+pub struct DepServiceSpec {
+    pub name: String,
+    pub kind: String,
+    pub path: PathBuf,
+}
+
+fn infer_dep_kind(name: &str) -> &'static str {
+    let low = name.to_lowercase();
+    if low.contains("mysql")
+        || low.contains("postgres")
+        || low.contains("pg")
+        || low.contains("mariadb")
+        || low.contains("mongo")
+        || low.contains("oracle")
+        || low.contains("sql")
+        || low.contains("db")
+    {
+        "db"
+    } else if low.contains("redis")
+        || low.contains("valkey")
+        || low.contains("memcache")
+        || low.contains("cache")
+    {
+        "cache"
+    } else if low.contains("kafka")
+        || low.contains("rabbit")
+        || low.contains("mosquitto")
+        || low.contains("mqtt")
+        || low.contains("rocketmq")
+        || low.contains("nats")
+        || low.contains("pulsar")
+        || low.contains("queue")
+        || low.contains("mq")
+    {
+        "queue"
+    } else {
+        "downstream_http"
+    }
+}
+
+pub fn parse_dep_service_spec(raw: &str) -> std::result::Result<DepServiceSpec, String> {
+    let Some((lhs, rhs)) = raw.split_once('=') else {
+        return Err("expected NAME=PATH or NAME:KIND=PATH (e.g. mysql:db=summary.json)".into());
+    };
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return Err("dependency name and summary.json path must be non-empty".into());
+    }
+    let (name, kind) = if let Some((n, k)) = lhs.split_once(':') {
+        let norm_k = match k.trim().to_lowercase().as_str() {
+            "db" | "database" => "db",
+            "cache" => "cache",
+            "queue" | "mq" | "broker" => "queue",
+            "downstream_http" | "http" | "service" | "rpc" => "downstream_http",
+            other => {
+                return Err(format!(
+                    "unsupported dependency kind '{other}'; expected db, cache, queue, or downstream_http"
+                ))
+            }
+        };
+        (n.trim().to_string(), norm_k.to_string())
+    } else {
+        (lhs.to_string(), infer_dep_kind(lhs).to_string())
+    };
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("dependency name must be 1-64 safe identifier characters".into());
+    }
+    Ok(DepServiceSpec {
+        name,
+        kind,
+        path: PathBuf::from(rhs),
+    })
+}
 const DEPENDENCY_MODES: [&str; 3] = ["real", "mock", "unknown"];
 const DEPENDENCY_SERIES: [&str; 5] = [
     "qps",
@@ -577,7 +660,7 @@ fn validate_execution(path: &Path) -> Result<(Value, Option<Value>)> {
     Ok((Value::Object(raw), metrics_doc))
 }
 
-fn validate_service(path: &Path, expected_target: &Value) -> Result<Value> {
+fn validate_service(path: &Path, expected_target: Option<&Value>) -> Result<Value> {
     let raw = read_json_obj(path, "service summary")?;
     if raw.get("schema").and_then(|v| v.as_i64()) != Some(1)
         || raw.get("level").and_then(|v| v.as_str()) != Some("L0")
@@ -585,19 +668,18 @@ fn validate_service(path: &Path, expected_target: &Value) -> Result<Value> {
         return fail("service summary must be an L0 schema 1 document");
     }
     let target = validate_target(raw.get("target"), "service")?;
-    if target["service"] != expected_target["service"]
-        || target["environment"] != expected_target["environment"]
-    {
-        return fail("service observation target does not match execution target");
-    }
-    if target["revision"] != expected_target["revision"] {
-        let live_history_match = raw.get("source").and_then(|v| v.as_str())
-            == Some("prometheus-live")
-            && target["revision"].as_str() == Some("history")
-            && raw.get("deployment").and_then(|d| d.get("revision"))
-                == Some(&expected_target["revision"]);
-        if !live_history_match {
-            return fail("service observation revision does not match execution target");
+    if let Some(exp) = expected_target {
+        if target["service"] != exp["service"] || target["environment"] != exp["environment"] {
+            return fail("service observation target does not match execution target");
+        }
+        if target["revision"] != exp["revision"] {
+            let live_history_match = raw.get("source").and_then(|v| v.as_str())
+                == Some("prometheus-live")
+                && target["revision"].as_str() == Some("history")
+                && raw.get("deployment").and_then(|d| d.get("revision")) == Some(&exp["revision"]);
+            if !live_history_match {
+                return fail("service observation revision does not match execution target");
+            }
         }
     }
     if raw
@@ -882,6 +964,8 @@ fn analyze_service(
     let mut metrics_facts = Map::new();
     let mut pre_facts = Map::new();
     let mut rec_facts = Map::new();
+    let is_prom_live = source == "prometheus-live";
+    let cadvisor_end = if is_prom_live { l_end + 60 } else { l_end };
 
     for metric in METRICS {
         let Some(vals) = service_series
@@ -896,6 +980,19 @@ fn analyze_service(
         let pre_pts = slice_series(vals, start, step, l_start, l_end, "pre");
         let rec_pts = slice_series(vals, start, step, l_start, l_end, "recovery");
         let mut stat = window_stats(&load_pts);
+        if is_prom_live && RESOURCES.contains(&metric) {
+            // cAdvisor 30-60s scrape + rate([1m]) lags behind short bursts by up to 60s;
+            // include [l_start, l_end + 60] for peak capture without inflating load-window coverage.
+            let tail_pts = slice_series(vals, start, step, l_start, cadvisor_end, "load");
+            let tail_peak = window_stats(&tail_pts)["peak"].as_f64();
+            let combined = [stat["peak"].as_f64(), tail_peak]
+                .into_iter()
+                .flatten()
+                .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.max(x))));
+            if let Some(obj) = stat.as_object_mut() {
+                obj.insert("peak".into(), json!(combined));
+            }
+        }
         let limit_per = if RESOURCES.contains(&metric) {
             limits_per
                 .and_then(|m| m.get(metric))
@@ -1085,20 +1182,21 @@ fn analyze_service(
         "pre_window": pre_facts,
         "restarts": restarts,
         "oom_detected": oom_detected,
-        "diagnostics": analyze_service_diagnostics(sdoc.get("diagnostics"), start, step, l_start, l_end),
+        "diagnostics": analyze_service_diagnostics(sdoc.get("diagnostics"), start, step, l_start, cadvisor_end),
     });
     (service_facts, recovery_summary, service_valid)
 }
 
 fn analyze_dependencies(
     deps_doc: Option<&Value>,
+    dep_service_docs: &[(&DepServiceSpec, Value)],
     load_start: Option<i64>,
     load_end: Option<i64>,
     gaps: &mut BTreeSet<String>,
     counterexamples: &mut Vec<Value>,
     lang: Lang,
 ) -> Value {
-    let Some(ddoc) = deps_doc else {
+    if deps_doc.is_none() && dep_service_docs.is_empty() {
         gaps.insert("dependencies_unobserved".into());
         add_counterexample(
             counterexamples,
@@ -1110,47 +1208,160 @@ fn analyze_dependencies(
             i18n::ce_msg("DEPENDENCY_UNOBSERVED", lang),
         );
         return json!({"status": "unobserved", "items": []});
-    };
+    }
 
-    let rng = &ddoc["range"];
-    let start = rng["start"].as_i64().unwrap();
-    let step = rng["step_seconds"].as_i64().unwrap();
     let mut items_out = Vec::new();
     let mut mock_names = Vec::new();
+    let mut range_out = Value::Null;
 
-    for dep in ddoc["dependencies"].as_array().unwrap() {
-        let name = dep["name"].as_str().unwrap();
-        let kind = dep["kind"].as_str().unwrap();
-        let mode = dep["mode"].as_str().unwrap();
-        if mode == "mock" {
-            mock_names.push(name.to_string());
+    if let Some(ddoc) = deps_doc {
+        let rng = &ddoc["range"];
+        range_out = rng.clone();
+        let start = rng["start"].as_i64().unwrap();
+        let step = rng["step_seconds"].as_i64().unwrap();
+
+        for dep in ddoc["dependencies"].as_array().unwrap() {
+            let name = dep["name"].as_str().unwrap();
+            let kind = dep["kind"].as_str().unwrap();
+            let mode = dep["mode"].as_str().unwrap();
+            if mode == "mock" {
+                mock_names.push(name.to_string());
+            }
+            let mut dep_metrics = Map::new();
+            let mut dep_pre = Map::new();
+            for (metric, vals_val) in dep["series"].as_object().unwrap() {
+                let vals = vals_val.as_array().unwrap();
+                let (Some(ls), Some(le)) = (load_start, load_end) else {
+                    dep_metrics.insert(
+                        metric.clone(),
+                        json!({"expected": 0, "observed": 0, "peak": Value::Null, "mean": Value::Null}),
+                    );
+                    continue;
+                };
+                let load_pts = slice_series(vals, start, step, ls, le, "load");
+                let pre_pts = slice_series(vals, start, step, ls, le, "pre");
+                let st = window_stats(&load_pts);
+                if st["observed"].as_u64().unwrap_or(0) < st["expected"].as_u64().unwrap_or(0) {
+                    gaps.insert(format!("dependency_{name}_{metric}_gap"));
+                }
+                dep_metrics.insert(metric.clone(), st);
+                if !pre_pts.is_empty() {
+                    dep_pre.insert(metric.clone(), window_stats(&pre_pts));
+                }
+            }
+            items_out.push(json!({
+                "name": name,
+                "kind": kind,
+                "mode": mode,
+                "metrics": dep_metrics,
+                "pre_window": dep_pre,
+            }));
         }
+    }
+
+    for (spec, sdoc) in dep_service_docs {
+        let rng = sdoc.get("range").filter(|v| v.is_object());
+        let Some(rng) = rng else {
+            gaps.insert(format!("dependency_{}_snapshot_only", spec.name));
+            continue;
+        };
+        if range_out.is_null() {
+            range_out = rng.clone();
+        }
+        let start = rng["start"].as_i64().unwrap_or(0);
+        let step = rng["step_seconds"].as_i64().unwrap_or(10).max(1);
+        let replicas = sdoc
+            .get("replicas")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(1)
+            .max(1) as f64;
+        let limits = sdoc.get("limits_per_replica").and_then(|v| v.as_object());
+        let cpu_lim = limits
+            .and_then(|l| l.get("cpu"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v * replicas);
+        let mem_lim = limits
+            .and_then(|l| l.get("memory"))
+            .and_then(|v| v.as_f64())
+            .map(|v| v * replicas);
+
         let mut dep_metrics = Map::new();
         let mut dep_pre = Map::new();
-        for (metric, vals_val) in dep["series"].as_object().unwrap() {
-            let vals = vals_val.as_array().unwrap();
-            let (Some(ls), Some(le)) = (load_start, load_end) else {
-                dep_metrics.insert(
-                    metric.clone(),
-                    json!({"expected": 0, "observed": 0, "peak": Value::Null, "mean": Value::Null}),
-                );
-                continue;
-            };
-            let load_pts = slice_series(vals, start, step, ls, le, "load");
-            let pre_pts = slice_series(vals, start, step, ls, le, "pre");
-            let st = window_stats(&load_pts);
-            if st["observed"].as_u64().unwrap_or(0) < st["expected"].as_u64().unwrap_or(0) {
-                gaps.insert(format!("dependency_{name}_{metric}_gap"));
+        let mut cpu_ratio_peak: Option<f64> = None;
+        let mut mem_ratio_peak: Option<f64> = None;
+
+        if let (Some(ls), Some(le)) = (load_start, load_end) {
+            let is_prom_live =
+                sdoc.get("source").and_then(|v| v.as_str()) == Some("prometheus-live");
+            let cadvisor_end = if is_prom_live { le + 60 } else { le };
+            if let Some(svc) = sdoc.get("service").and_then(|v| v.as_object()) {
+                for (m, tot_lim) in [("cpu", cpu_lim), ("memory", mem_lim)] {
+                    if let Some(vals) = svc
+                        .get(m)
+                        .and_then(|b| b.get("values"))
+                        .and_then(|v| v.as_array())
+                    {
+                        let load_pts = slice_series(vals, start, step, ls, le, "load");
+                        let pre_pts = slice_series(vals, start, step, ls, le, "pre");
+                        let mut st = window_stats(&load_pts);
+                        if is_prom_live {
+                            let tail_pts =
+                                slice_series(vals, start, step, ls, cadvisor_end, "load");
+                            let tail_peak = window_stats(&tail_pts)["peak"].as_f64();
+                            let combined = [st["peak"].as_f64(), tail_peak]
+                                .into_iter()
+                                .flatten()
+                                .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |mx| mx.max(x))));
+                            if let Some(obj) = st.as_object_mut() {
+                                obj.insert("peak".into(), json!(combined));
+                            }
+                        }
+                        let ratio = match (st["peak"].as_f64(), tot_lim) {
+                            (Some(p), Some(lim)) if lim > 0.0 => round_f64(Some(p / lim), 4),
+                            _ => None,
+                        };
+                        if m == "cpu" {
+                            cpu_ratio_peak = ratio;
+                        } else {
+                            mem_ratio_peak = ratio;
+                        }
+                        if let Some(obj) = st.as_object_mut() {
+                            obj.insert("total_limit".into(), json!(tot_lim));
+                            obj.insert("peak_ratio_of_limit".into(), json!(ratio));
+                        }
+                        dep_metrics.insert(m.into(), st);
+                        if !pre_pts.is_empty() {
+                            dep_pre.insert(m.into(), window_stats(&pre_pts));
+                        }
+                    }
+                }
             }
-            dep_metrics.insert(metric.clone(), st);
-            if !pre_pts.is_empty() {
-                dep_pre.insert(metric.clone(), window_stats(&pre_pts));
+            let ddiag =
+                analyze_service_diagnostics(sdoc.get("diagnostics"), start, step, ls, cadvisor_end);
+            let thr_peak = ddiag.get("cpu_throttling_peak").and_then(|v| v.as_f64());
+            let restarts_delta = ddiag.get("restarts_delta").and_then(|v| v.as_f64());
+            if let Some(tp) = thr_peak {
+                dep_metrics.insert("cpu_throttling".into(), json!({"peak": tp}));
+            }
+            if let Some(rd) = restarts_delta {
+                dep_metrics.insert("restarts_delta".into(), json!(rd));
+            }
+            let sat = [cpu_ratio_peak, mem_ratio_peak, thr_peak]
+                .into_iter()
+                .flatten()
+                .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.max(x))));
+            if let Some(sv) = sat {
+                dep_metrics.insert("saturation".into(), json!({"peak": sv}));
             }
         }
+
         items_out.push(json!({
-            "name": name,
-            "kind": kind,
-            "mode": mode,
+            "name": spec.name,
+            "kind": spec.kind,
+            "mode": "real",
+            "source": sdoc.get("source").cloned().unwrap_or(Value::Null),
+            "replica_count": replicas as i64,
             "metrics": dep_metrics,
             "pre_window": dep_pre,
         }));
@@ -1168,7 +1379,7 @@ fn analyze_dependencies(
             i18n::ce_msg("DEPENDENCY_MOCKED", lang),
         );
     }
-    json!({"status": "observed", "range": rng, "items": items_out})
+    json!({"status": "observed", "range": range_out, "items": items_out})
 }
 
 fn pct_ms(vals: &[f64], pct: f64) -> Option<f64> {
@@ -1248,6 +1459,7 @@ pub fn diagnose_run_with_lang(
 pub struct DiagnoseOptions<'a> {
     pub service_path: Option<&'a Path>,
     pub dependencies_path: Option<&'a Path>,
+    pub dep_services: &'a [DepServiceSpec],
     pub criteria_path: Option<&'a Path>,
     pub traces_path: Option<&'a Path>,
     pub runtime_params: &'a BTreeMap<String, String>,
@@ -1266,6 +1478,7 @@ pub fn diagnose_run_with_traces_and_lang(
     let opts = DiagnoseOptions {
         service_path,
         dependencies_path,
+        dep_services: &[],
         criteria_path,
         traces_path,
         runtime_params: &empty_params,
@@ -1306,13 +1519,19 @@ pub fn diagnose_run_with_options(
         merged_runtime_params.insert(vk, vv);
     }
     let service_doc = match service_path {
-        Some(p) => Some(validate_service(p, &execution["target"])?),
+        Some(p) => Some(validate_service(p, Some(&execution["target"]))?),
         None => None,
     };
     let deps_doc = match dependencies_path {
         Some(p) => Some(load_dependencies(p)?),
         None => None,
     };
+    let mut dep_service_docs: Vec<(&DepServiceSpec, Value)> =
+        Vec::with_capacity(opts.dep_services.len());
+    for spec in opts.dep_services {
+        let sdoc = validate_service(&spec.path, None)?;
+        dep_service_docs.push((spec, sdoc));
+    }
     let traces_doc = match traces_path {
         Some(p) => {
             let td = crate::tracing::load_traces_optional(p)
@@ -1688,6 +1907,7 @@ pub fn diagnose_run_with_options(
     );
     let deps_facts = analyze_dependencies(
         deps_doc.as_ref(),
+        &dep_service_docs,
         load_start,
         load_end,
         &mut gaps,
@@ -2515,8 +2735,26 @@ pub fn diagnose_run_with_options(
             let lat_pre = dep["pre_window"]
                 .get("latency_p95_ms")
                 .and_then(|v| v["mean"].as_f64());
+            let cpu_thr = dep["metrics"]
+                .get("cpu_throttling")
+                .and_then(|v| v["peak"].as_f64());
+            let cpu_rat = dep["metrics"]
+                .get("cpu")
+                .and_then(|v| v["peak_ratio_of_limit"].as_f64());
+            let mem_rat = dep["metrics"]
+                .get("memory")
+                .and_then(|v| v["peak_ratio_of_limit"].as_f64());
+            let rst = dep["metrics"]
+                .get("restarts_delta")
+                .and_then(|v| v.as_f64());
             let lat_spike = matches!((lat_peak, lat_pre), (Some(lp), Some(pre)) if pre > 0.0 && lp >= pre * 2.0);
-            if err_peak.is_some_and(|e| e > 0.0) || sat_peak.is_some_and(|s| s >= 0.85) || lat_spike
+            if err_peak.is_some_and(|e| e > 0.0)
+                || sat_peak.is_some_and(|s| s >= 0.85)
+                || lat_spike
+                || cpu_thr.is_some_and(|t| t >= 0.15)
+                || cpu_rat.is_some_and(|c| c >= 0.80)
+                || mem_rat.is_some_and(|m| m >= 0.85)
+                || rst.is_some_and(|r| r > 0.0)
             {
                 degraded_deps.push(json!({
                     "name": dep["name"],
@@ -2524,6 +2762,10 @@ pub fn diagnose_run_with_options(
                     "error_rate_peak": err_peak,
                     "saturation_peak": sat_peak,
                     "latency_p95_ms_peak": lat_peak,
+                    "cpu_throttling_peak": cpu_thr,
+                    "cpu_limit_ratio_peak": cpu_rat,
+                    "memory_limit_ratio_peak": mem_rat,
+                    "restarts_delta": rst,
                 }));
             }
         }
@@ -2569,7 +2811,7 @@ pub fn diagnose_run_with_options(
         if !degraded_deps.is_empty() || hikari_blocked || gc_stalled || (breached && ttfb_dominant)
         {
             "suspect"
-        } else if !missing_caps.is_empty() || deps_doc.is_none() {
+        } else if !missing_caps.is_empty() || (deps_doc.is_none() && dep_service_docs.is_empty()) {
             "blind_spot"
         } else {
             "cleared"
@@ -2721,23 +2963,47 @@ pub fn diagnose_run_with_options(
         let ev: Vec<String> = degraded_deps
             .iter()
             .map(|d| {
+                let mut parts = Vec::new();
+                if let Some(c) = d["cpu_limit_ratio_peak"].as_f64() {
+                    parts.push(format!("cpu={:.1}%", c * 100.0));
+                }
+                if let Some(t) = d["cpu_throttling_peak"].as_f64() {
+                    parts.push(format!("cfs_throttle={:.1}%", t * 100.0));
+                }
+                if let Some(m) = d["memory_limit_ratio_peak"].as_f64() {
+                    parts.push(format!("mem={:.1}%", m * 100.0));
+                }
+                if let Some(e) = d["error_rate_peak"].as_f64() {
+                    parts.push(format!("err={e}"));
+                }
+                if let Some(p) = d["latency_p95_ms_peak"].as_f64() {
+                    parts.push(format!("p95={p}ms"));
+                }
+                if parts.is_empty() {
+                    parts.push(format!("sat={}", fmt_opt_str(&d["saturation_peak"])));
+                }
                 format!(
-                    "{}({}): err={}, sat={}, p95={}ms",
+                    "{}({}): {}",
                     d["name"].as_str().unwrap_or(""),
                     d["kind"].as_str().unwrap_or(""),
-                    fmt_opt_str(&d["error_rate_peak"]),
-                    fmt_opt_str(&d["saturation_peak"]),
-                    fmt_opt_str(&d["latency_p95_ms_peak"]),
+                    parts.join(", ")
                 )
             })
             .collect();
-        hypotheses.push(json!({
+        let dep_hyp = json!({
             "code": "DEPENDENCY_BOTTLENECK",
             "confidence": if business_breached || http_breached || latency_breached { "high" } else { "medium" },
-            "summary": i18n::hyp_summary("DEPENDENCY_BOTTLENECK", lang),
+            "summary": i18n::hyp_dep_bottleneck_summary(&degraded_deps, lang),
             "supporting_evidence": ev,
             "missing_evidence": [i18n::hyp_missing_evidence("dep_logs", lang)],
-        }));
+        });
+        // Surface concrete dependency saturation/throttling ahead of downstream app symptoms
+        // (such as connection pool queueing or async backlog) while keeping GENERATOR_BOTTLENECK first.
+        let insert_idx = hypotheses
+            .iter()
+            .position(|h| h["code"].as_str() != Some("GENERATOR_BOTTLENECK"))
+            .unwrap_or(hypotheses.len());
+        hypotheses.insert(insert_idx, dep_hyp);
     }
     if service_saturated {
         hypotheses.push(json!({
@@ -3255,6 +3521,11 @@ pub fn diagnose_run_with_options(
         }));
     }
     // 3. Connection Pool & Keep-Alive lever
+    let degraded_db_name: Option<String> = degraded_deps
+        .iter()
+        .find(|d| d["kind"].as_str() == Some("db"))
+        .and_then(|d| d["name"].as_str())
+        .map(String::from);
     if hikari_blocked || hikari_active_ratio.is_some_and(|r| r >= 0.80) {
         let hr_txt = hikari_active_ratio
             .map(|r| format!("{:.0}%", r * 100.0))
@@ -3262,12 +3533,24 @@ pub fn diagnose_run_with_options(
         let pend_txt = hikari_pending
             .map(|p| format!("{p:.0}"))
             .unwrap_or_else(|| "0".into());
+        let summary_txt = if let Some(ref db_n) = degraded_db_name {
+            i18n::tuning_db_pool_with_dep_summary(db_n, &hr_txt, &pend_txt, lang)
+        } else if hikari_blocked {
+            i18n::hyp_summary("CONNECTION_POOL_EXHAUSTION", lang).to_string()
+        } else {
+            i18n::tuning_db_pool_high_active_summary(&hr_txt, lang)
+        };
+        let direction = if degraded_db_name.is_some() {
+            "hold"
+        } else {
+            "optimize"
+        };
         tuning_recommendations.push(json!({
             "category": "connection_pool",
             "priority": "high",
-            "direction": "optimize",
+            "direction": direction,
             "title": i18n::tuning_category_label("connection_pool", lang),
-            "summary": i18n::hyp_summary("CONNECTION_POOL_EXHAUSTION", lang),
+            "summary": summary_txt,
             "suggested_value": Value::Null,
             "evidence": [
                 format!("db_pool_active_ratio_peak={hr_txt}"),
@@ -3276,6 +3559,43 @@ pub fn diagnose_run_with_options(
             "guardrails": i18n::tuning_guardrails("db_connection_pool", "db_pool", lang),
             "typical_knobs": i18n::tuning_knobs("db_connection_pool", lang),
         }));
+    }
+    // 3b. Dependency container quota / throttling lever (e.g. MySQL / Redis Pod CFS throttled)
+    for d in &degraded_deps {
+        let thr = d["cpu_throttling_peak"].as_f64();
+        let cpu_r = d["cpu_limit_ratio_peak"].as_f64();
+        let mem_r = d["memory_limit_ratio_peak"].as_f64();
+        if thr.is_some_and(|t| t >= 0.15)
+            || cpu_r.is_some_and(|c| c >= 0.80)
+            || mem_r.is_some_and(|m| m >= 0.85)
+        {
+            let dname = d["name"].as_str().unwrap_or("dependency");
+            let dkind = d["kind"].as_str().unwrap_or("db");
+            let thr_s = thr
+                .map(|t| format!("{:.1}%", t * 100.0))
+                .unwrap_or_else(|| "—".into());
+            let cpu_s = cpu_r
+                .map(|c| format!("{:.1}%", c * 100.0))
+                .unwrap_or_else(|| "—".into());
+            let mem_s = mem_r
+                .map(|m| format!("{:.1}%", m * 100.0))
+                .unwrap_or_else(|| "—".into());
+            tuning_recommendations.push(json!({
+                "category": "runtime_and_quota",
+                "priority": "high",
+                "direction": "optimize",
+                "title": i18n::tuning_category_label("runtime_and_quota", lang),
+                "summary": i18n::tuning_dep_quota_summary(dname, dkind, &cpu_s, &thr_s, &mem_s, lang),
+                "suggested_value": Value::Null,
+                "evidence": [
+                    format!("dependency={dname}({dkind})"),
+                    format!("cpu_limit_ratio_peak={cpu_s}"),
+                    format!("cpu_throttling_peak={thr_s}"),
+                ],
+                "guardrails": i18n::tuning_dep_quota_guardrail(dname, lang),
+                "typical_knobs": i18n::tuning_dep_quota_knobs(lang),
+            }));
+        }
     }
     if connect_tls_share.is_some_and(|s| s >= 0.25)
         && (connect_tls_p95_ms.is_some_and(|ms| ms >= 20.0) || p95_ms.is_some_and(|ms| ms >= 50.0))
@@ -3466,9 +3786,15 @@ pub fn diagnose_run_with_options(
         }));
     }
     if business_breached {
+        let async_terminal_only = is_l2 && biz_fail_reqs == 0 && biz_fail_iters > 0;
+        let act_code = if async_terminal_only {
+            "inspect_async_terminal_failures"
+        } else {
+            "inspect_business_assertion_failures"
+        };
         retest_plan.push(json!({
-            "action": "inspect_business_assertion_failures",
-            "reason": i18n::retest_reason("inspect_business_assertion_failures", lang),
+            "action": act_code,
+            "reason": i18n::retest_reason(act_code, lang),
             "parameters": {
                 "business_failed_requests": biz_fail_reqs,
                 "business_failed_iterations": biz_fail_iters,

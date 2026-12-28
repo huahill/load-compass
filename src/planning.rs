@@ -1295,6 +1295,7 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
             "duration_seconds",
             "max_total_requests",
             "max_concurrency",
+            "max_concurrency_auto",
             "retries",
             "redirects",
             "drain_timeout_seconds",
@@ -1324,11 +1325,23 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
         "plan.load.max_total_requests",
         None,
     )?;
-    let max_conc = positive_int(
-        load_raw.get("max_concurrency"),
-        "plan.load.max_concurrency",
-        Some(MAX_CONCURRENCY),
-    )?;
+    let explicit_auto_flag = match load_raw
+        .get("max_concurrency_auto")
+        .filter(|v| !v.is_null())
+    {
+        Some(v) => v.as_bool().ok_or_else(|| {
+            PlanInputError("plan.load.max_concurrency_auto must be a boolean".into())
+        })?,
+        None => false,
+    };
+    let explicit_max_conc = match load_raw.get("max_concurrency").filter(|v| !v.is_null()) {
+        Some(v) => Some(positive_int(
+            Some(v),
+            "plan.load.max_concurrency",
+            Some(MAX_CONCURRENCY),
+        )?),
+        None => None,
+    };
     let retries = match load_raw.get("retries") {
         Some(v) => non_negative_int(Some(v), "plan.load.retries")?,
         None => 0,
@@ -1340,7 +1353,6 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
     let mut load = json!({
         "duration_seconds": dur,
         "iterations_per_second": ips,
-        "max_concurrency": max_conc,
         "max_total_requests": max_tot,
         "redirects": redirects,
         "retries": retries,
@@ -1416,6 +1428,34 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
             sobj["headers_from_env"] = json!(shdrs);
         }
         scenarios.push(sobj);
+    }
+
+    let max_poll_timeout_ms: i64 = scenarios
+        .iter()
+        .filter_map(|sc| sc["steps"].as_array())
+        .flatten()
+        .filter_map(|st| st.pointer("/poll/timeout_ms").and_then(|v| v.as_i64()))
+        .max()
+        .unwrap_or(0);
+    let (max_conc, max_conc_auto) = match explicit_max_conc {
+        Some(v) => (v, explicit_auto_flag),
+        None => {
+            let (auto_cap, min_floor, computed) = if max_poll_timeout_ms > 0 {
+                let expected_sec = (max_poll_timeout_ms as f64 / 1000.0).clamp(5.0, 30.0);
+                (
+                    MAX_CONCURRENCY.min(100),
+                    32,
+                    ((ips as f64) * expected_sec).ceil() as i64,
+                )
+            } else {
+                (MAX_CONCURRENCY.min(50), 20, ips.saturating_mul(5))
+            };
+            (computed.clamp(min_floor, auto_cap), true)
+        }
+    };
+    load["max_concurrency"] = json!(max_conc);
+    if max_conc_auto {
+        load["max_concurrency_auto"] = json!(true);
     }
 
     let mut out = json!({
@@ -1661,6 +1701,22 @@ pub fn review_plan(spec: &Value) -> Result<Value> {
         if req_count > max_tot {
             blocking.insert("REQUEST_BUDGET_EXCEEDED".into());
         }
+        let max_conc = load["max_concurrency"].as_i64().unwrap_or(0);
+        let max_conc_auto = load
+            .get("max_concurrency_auto")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let sc_poll_ms = steps
+            .iter()
+            .filter_map(|st| st.pointer("/poll/timeout_ms").and_then(|v| v.as_i64()))
+            .max()
+            .unwrap_or(0);
+        if is_write_lvl && !max_conc_auto && sc_poll_ms > 0 {
+            let min_safe = (ips.saturating_mul(8)).min(500);
+            if max_conc > 0 && max_conc < min_safe {
+                findings.insert("MAX_CONCURRENCY_MAY_CAP_ASYNC".into());
+            }
+        }
         for b in &blocking {
             findings.insert(b.clone());
         }
@@ -1770,7 +1826,14 @@ pub fn review_markdown_lang(review: &Value, lang: Lang) -> String {
         format!("- duration_seconds: {}", load["duration_seconds"]),
         format!("- iterations: {}", load["iterations"]),
         format!("- max_total_requests: {}", load["max_total_requests"]),
-        format!("- max_concurrency: {}", load["max_concurrency"]),
+        if load.get("max_concurrency_auto").and_then(|v| v.as_bool()) == Some(true) {
+            format!(
+                "- max_concurrency: {} (auto-sized)",
+                load["max_concurrency"]
+            )
+        } else {
+            format!("- max_concurrency: {}", load["max_concurrency"])
+        },
     ];
     if let Some(drain) = load.get("drain_timeout_seconds") {
         lines.push(format!("- drain_timeout_seconds: {drain}"));

@@ -65,13 +65,12 @@ struct ParamChip {
 }
 
 struct TuningCardView<'a> {
-    card_cls: &'a str,
+    is_hold: bool,
     title: &'a str,
     dir_tone: &'a str,
     dir_label: &'a str,
     summary_html: String,
     target_txt: String,
-    evidence_txt: String,
     knobs: String,
     guardrails_html: String,
 }
@@ -108,28 +107,43 @@ struct DiagnosisReportTemplate<'a> {
     verdict_label: &'a str,
     service: String,
     scenario: String,
-    subline_html: String,
-    hero: HeroView<'a>,
-    kpi_cards_html: String,
+    part1_title: &'a str,
+    part2_title: &'a str,
+    part3_title: &'a str,
+    part4_title: &'a str,
+    ctx_env_lbl: &'a str,
+    ctx_status_lbl: &'a str,
+    ctx_win_lbl: &'a str,
+    ctx_load_lbl: &'a str,
+    environment: String,
+    exec_status: &'a str,
+    window_text: String,
+    planned_load: String,
     params_heading: &'a str,
     runtime_params: Vec<ParamChip>,
+    context_notice_html: String,
+    hero: HeroView<'a>,
+    kpi_cards_html: String,
+    l2_strip_html: String,
     l3_html: String,
-    l2_html: String,
     breakdown_html: String,
     by_step_html: String,
-    trace_html: String,
+    trace_main_html: String,
     layer_html: String,
     tuning_heading: &'a str,
     tuning_sub: &'a str,
     tuning_target_lbl: &'a str,
-    tuning_ev_lbl: &'a str,
     tuning_knobs_lbl: &'a str,
     tuning_guard_lbl: &'a str,
     tuning_cards: Vec<TuningCardView<'a>>,
     retest_heading: &'a str,
     action_card_cls: &'a str,
-    actions: Vec<ActionItemView<'a>>,
+    priority_actions: Vec<ActionItemView<'a>>,
+    followup_summary: String,
+    followup_actions: Vec<ActionItemView<'a>>,
     charts_html: String,
+    trace_ref_html: String,
+    l2_iso_details_html: String,
     appendix_open: bool,
     appendix_summary: String,
     appendix_toggle: &'a str,
@@ -994,7 +1008,7 @@ fn render_app_subchecks(
                 .collect()
         })
         .unwrap_or_default();
-    let items = i18n::rpt_subchecks(
+    let mut items = i18n::rpt_subchecks(
         svc_diag["jvm_gc_pause_peak"].as_f64(),
         svc_diag["jvm_threads_blocked_peak"].as_f64(),
         svc_diag["jvm_threads_waiting_peak"].as_f64(),
@@ -1009,6 +1023,41 @@ fn render_app_subchecks(
         escape_html,
         lang,
     );
+    if let Some(dep_items) = facts
+        .pointer("/dependencies/items")
+        .and_then(|v| v.as_array())
+    {
+        for dep in dep_items {
+            let cpu_r = dep
+                .pointer("/metrics/cpu/peak_ratio_of_limit")
+                .and_then(|v| v.as_f64());
+            let mem_r = dep
+                .pointer("/metrics/memory/peak_ratio_of_limit")
+                .and_then(|v| v.as_f64());
+            let thr = dep
+                .pointer("/metrics/cpu_throttling/peak")
+                .and_then(|v| v.as_f64());
+            if cpu_r.is_none() && mem_r.is_none() && thr.is_none() {
+                continue;
+            }
+            let degraded = thr.is_some_and(|t| t >= 0.15)
+                || cpu_r.is_some_and(|c| c >= 0.80)
+                || mem_r.is_some_and(|m| m >= 0.85)
+                || dep
+                    .pointer("/metrics/restarts_delta")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|r| r > 0.0);
+            items.push(i18n::rpt_dep_subcheck_li(
+                &escape_html(dep["name"].as_str().unwrap_or("dependency")),
+                dep["kind"].as_str().unwrap_or("dep"),
+                &pct(cpu_r),
+                &pct(thr),
+                &pct(mem_r),
+                degraded,
+                lang,
+            ));
+        }
+    }
     if items.is_empty() {
         String::new()
     } else {
@@ -1156,9 +1205,12 @@ fn render_l3_chain_panel(facts: &Value, lang: Lang) -> String {
     )
 }
 
-fn render_l2_lifecycle_panel(facts: &Value, lang: Lang) -> String {
+/// Returns `(strip_html, context_mock_notice_html, iso_details_html)` so mock boundaries
+/// surface up front in Section 1, the 4-pill status strip sits in Section 2, and the full
+/// 6-domain isolation table tucks cleanly into Section 4 Reference Details.
+fn render_l2_lifecycle_parts(facts: &Value, lang: Lang) -> (String, String, String) {
     let Some(wl) = facts.get("write_lifecycle").filter(|v| v.is_object()) else {
-        return String::new();
+        return (String::new(), String::new(), String::new());
     };
     let probe = &wl["misrouting_probe"];
     let drain = &wl["drain"];
@@ -1167,14 +1219,14 @@ fn render_l2_lifecycle_panel(facts: &Value, lang: Lang) -> String {
     let sub_lat = &wl["submit_latency_ms"];
     let comp_lat = &wl["completion_latency_ms"];
 
-    let stage_card = |num: usize, title: &str, passed: Option<bool>, detail: &str| -> String {
+    let stage_pill = |title: &str, passed: Option<bool>, detail: &str| -> String {
         let (st_txt, st_tone, cls) = match passed {
-            Some(true) => (i18n::rpt("l2_pass", lang), "ok", "cleared"),
-            Some(false) => (i18n::rpt("l2_fail", lang), "bad", "suspect"),
-            None => (i18n::rpt("l2_skip", lang), "warn", "unknown"),
+            Some(true) => (i18n::rpt("l2_pass", lang), "ok", ""),
+            Some(false) => (i18n::rpt("l2_fail", lang), "bad", " fail"),
+            None => (i18n::rpt("l2_skip", lang), "warn", " skip"),
         };
         format!(
-            r#"<div class="layer-card {cls}"><div class="layer-head"><div class="layer-title"><span class="layer-num">{num}</span>{}</div>{}</div><p class="layer-summary">{}</p></div>"#,
+            r#"<div class="l2-pill{cls}"><div class="l2-pill-head"><span>{}</span>{}</div><div class="l2-pill-desc">{}</div></div>"#,
             escape_html(title),
             badge(st_txt, st_tone),
             escape_html(detail),
@@ -1223,8 +1275,10 @@ fn render_l2_lifecycle_panel(facts: &Value, lang: Lang) -> String {
 
     let mut dep_rows = String::new();
     let mut mock_names = Vec::new();
+    let mut dep_count: usize = 0;
     if let Some(iso) = wl.get("isolation_dependencies").and_then(|v| v.as_object()) {
         let sorted: BTreeMap<&String, &Value> = iso.iter().collect();
+        dep_count = sorted.len();
         for (domain, mode_val) in sorted {
             let mode = mode_val.as_str().unwrap_or("");
             let (m_txt, m_tone) = i18n::iso_mode_meta(mode, lang);
@@ -1244,57 +1298,29 @@ fn render_l2_lifecycle_panel(facts: &Value, lang: Lang) -> String {
     } else {
         String::new()
     };
-    let dep_table = if !dep_rows.is_empty() {
+    let dep_details = if !dep_rows.is_empty() {
         format!(
-            r#"<div class="pane" style="margin-top:12px"><table><thead>{}</thead><tbody>{dep_rows}</tbody></table></div>"#,
-            i18n::rpt("l2_iso_cols", lang)
+            r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><div class="pane" style="margin-top:8px"><table><thead>{}</thead><tbody>{dep_rows}</tbody></table></div></details>"#,
+            escape_html(&i18n::rpt_l2_iso_details_summary(dep_count, lang)),
+            i18n::rpt("app_toggle", lang),
+            i18n::rpt("l2_iso_cols", lang),
         )
     } else {
         String::new()
     };
 
-    let worker_card = if let Some(ws) = wl.get("worker_concurrency").filter(|v| v.is_object()) {
-        let st = ws["status"].as_str().unwrap_or("healthy");
-        let (st_txt, st_tone, cls) = i18n::rpt_l2_worker_meta(st, lang);
-        let detail = i18n::rpt_l2_worker_detail(
-            st,
-            ws["observed_inflight_per_replica"].as_f64().unwrap_or(0.0),
-            ws["queue_amplification_ratio"].as_f64(),
-            ws["replicas"].as_i64().unwrap_or(1),
-            ws["recommended_per_replica"].as_i64(),
-            ws["recommended_min_per_replica"].as_i64(),
-            ws["recommended_max_per_replica"].as_i64(),
-            ws["recommended_total"].as_i64(),
-            ws["limiting_resource"].as_str().unwrap_or("unobserved"),
-            ws["headroom_summary"].as_str().unwrap_or("—"),
-            lang,
-        );
-        format!(
-            r#"<div class="layer-card {cls}" style="margin-top:12px"><div class="layer-head"><div class="layer-title"><span class="layer-num">5</span>{}</div>{}</div><p class="layer-summary">{}</p></div>"#,
-            escape_html(i18n::rpt_l2_worker_title(lang)),
-            badge(st_txt, st_tone),
-            escape_html(&detail),
-        )
-    } else {
-        String::new()
-    };
-
-    let cards = format!(
+    let pills = format!(
         "{}{}{}{}",
-        stage_card(1, i18n::rpt("l2_s1", lang), probe_passed, &probe_detail),
-        stage_card(2, i18n::rpt("l2_s2", lang), Some(term_ok_all), &term_detail),
-        stage_card(3, i18n::rpt("l2_s3", lang), drained, &drain_detail),
-        stage_card(
-            4,
-            i18n::rpt("l2_s4", lang),
-            Some(cln_res_ok),
-            &cln_res_detail
-        ),
+        stage_pill(i18n::rpt("l2_s1", lang), probe_passed, &probe_detail),
+        stage_pill(i18n::rpt("l2_s2", lang), Some(term_ok_all), &term_detail),
+        stage_pill(i18n::rpt("l2_s3", lang), drained, &drain_detail),
+        stage_pill(i18n::rpt("l2_s4", lang), Some(cln_res_ok), &cln_res_detail),
     );
-    format!(
-        r#"<h2>{}</h2><div class="layers-grid">{cards}</div>{worker_card}{mock_warn}{dep_table}"#,
+    let strip = format!(
+        r#"<h2>{}</h2><div class="l2-strip">{pills}</div>"#,
         i18n::rpt("l2_heading", lang)
-    )
+    );
+    (strip, mock_warn, dep_details)
 }
 
 fn build_runtime_params(facts: &Value) -> Vec<ParamChip> {
@@ -1321,20 +1347,37 @@ fn build_tuning_cards(diagnosis: &Value, lang: Lang) -> Vec<TuningCardView<'stat
         let cat = item["category"].as_str().unwrap_or("");
         let dir = item["direction"].as_str().unwrap_or("optimize");
         let (dir_label, dir_tone) = i18n::tuning_direction_meta(dir, lang);
-        let card_cls = if dir == "hold" { "suspect" } else { "unknown" };
+        let is_hold = dir == "hold";
         let title = i18n::tuning_category_label(cat, lang);
-        let summary_html = render_inline_code_html(item["summary"].as_str().unwrap_or(""));
+        // Re-render concurrency_sizing dynamically when structured worker_concurrency data is present
+        // so improved concise copy applies even when rendering older diagnosis.json files.
+        let summary_raw = if cat == "concurrency_sizing" {
+            if let Some(ws) = diagnosis
+                .pointer("/facts/write_lifecycle/worker_concurrency")
+                .filter(|v| v.is_object())
+            {
+                i18n::rpt_l2_worker_detail(
+                    ws["status"].as_str().unwrap_or("underprovisioned"),
+                    ws["observed_inflight_per_replica"].as_f64().unwrap_or(0.0),
+                    ws["queue_amplification_ratio"].as_f64(),
+                    ws["replicas"].as_i64().unwrap_or(1),
+                    ws["recommended_per_replica"].as_i64(),
+                    ws["recommended_min_per_replica"].as_i64(),
+                    ws["recommended_max_per_replica"].as_i64(),
+                    ws["recommended_total"].as_i64(),
+                    ws["limiting_resource"].as_str().unwrap_or("unobserved"),
+                    ws["headroom_summary"].as_str().unwrap_or("—"),
+                    lang,
+                )
+            } else {
+                item["summary"].as_str().unwrap_or("").to_string()
+            }
+        } else {
+            item["summary"].as_str().unwrap_or("").to_string()
+        };
+        let summary_html = render_inline_code_html(&summary_raw);
         let knobs = item["typical_knobs"].as_str().unwrap_or("").to_string();
         let guardrails_html = render_inline_code_html(item["guardrails"].as_str().unwrap_or(""));
-        let evidence_txt = item["evidence"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            })
-            .unwrap_or_default();
         let target_txt = if let Some(sv) = item.get("suggested_value").filter(|v| v.is_object()) {
             if let Some(per_r) = sv.get("per_replica").and_then(|v| v.as_i64()) {
                 let range_txt = sv
@@ -1361,13 +1404,12 @@ fn build_tuning_cards(diagnosis: &Value, lang: Lang) -> Vec<TuningCardView<'stat
             String::new()
         };
         cards.push(TuningCardView {
-            card_cls,
+            is_hold,
             title,
             dir_tone,
             dir_label,
             summary_html,
             target_txt,
-            evidence_txt,
             knobs,
             guardrails_html,
         });
@@ -1439,16 +1481,18 @@ fn render_by_step_panel(facts: &Value, max_p95_limit: Option<f64>, lang: Lang) -
     )
 }
 
-fn render_trace_breakdown_panel(facts: &Value, lang: Lang) -> String {
+/// Returns `(main_span_html, ref_samples_html)` so rich span breakdowns appear in Section 2
+/// while uncollected raw W3C trace_id samples sit cleanly in Section 4 Reference Details.
+fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
     let Some(tb) = facts.get("trace_breakdown").filter(|v| v.is_object()) else {
-        return String::new();
+        return (String::new(), String::new());
     };
     let empty_vec = Vec::new();
     let top_spans = tb["top_spans"].as_array().unwrap_or(&empty_vec);
     let traces = tb["traces"].as_array().unwrap_or(&empty_vec);
     let slow_traces = tb["slow_traces"].as_array().unwrap_or(&empty_vec);
     if top_spans.is_empty() && slow_traces.is_empty() && traces.is_empty() {
-        return String::new();
+        return (String::new(), String::new());
     }
 
     let backend = tb["backend"].as_str().unwrap_or("");
@@ -1716,15 +1760,24 @@ fn render_trace_breakdown_panel(facts: &Value, lang: Lang) -> String {
                 i18n::rpt("app_toggle", lang),
                 i18n::rpt("trace_samples_cols", lang),
             ));
+            return (html, String::new());
         } else {
-            html.push_str(&format!(
-                r#"<div class="pane" style="margin-top:10px"><table class="wrap trace-samples"><thead>{}</thead><tbody>{s_rows}</tbody></table></div>"#,
+            let ref_html = format!(
+                r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><aside style="margin:10px 0">{}</aside><div class="pane"><table class="wrap trace-samples"><thead>{}</thead><tbody>{s_rows}</tbody></table></div></details>"#,
+                escape_html(&i18n::rpt_trace_uncollected_summary(shown_cnt, lang)),
+                i18n::rpt("trace_uncollected_toggle", lang),
+                render_inline_code_html(i18n::rpt("trace_uncollected_note", lang)),
                 i18n::rpt("trace_samples_cols", lang),
-            ));
+            );
+            return (String::new(), ref_html);
         }
     }
 
-    html
+    if !top_spans.is_empty() {
+        (html, String::new())
+    } else {
+        (String::new(), html)
+    }
 }
 
 pub fn render_diagnosis(diagnosis: &Value, metrics: Option<&Value>) -> String {
@@ -1990,23 +2043,22 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
     let runtime_params = build_runtime_params(facts);
     let tuning_cards = build_tuning_cards(diagnosis, lang);
     let l3_html = render_l3_chain_panel(facts, lang);
-    let l2_html = render_l2_lifecycle_panel(facts, lang);
+    let (l2_strip_html, context_notice_html, l2_iso_details_html) =
+        render_l2_lifecycle_parts(facts, lang);
     let by_step_html = render_by_step_panel(facts, max_p95_limit, lang);
-    let trace_html = render_trace_breakdown_panel(facts, lang);
+    let (trace_main_html, trace_ref_html) = render_trace_breakdown_parts(facts, lang);
 
     let layer_html = if !layers.is_empty() {
-        let mut l_cards = String::new();
+        let mut focus_cards = String::new();
+        let mut cleared_cards = String::new();
+        let mut cleared_pills = String::new();
         let mut cleared_cnt = 0;
         let mut suspect_cnt = 0;
         for (idx, item) in layers.iter().enumerate() {
             let st_key = item["status"].as_str().unwrap_or("");
-            if st_key == "cleared" {
-                cleared_cnt += 1;
-            } else if st_key == "suspect" {
-                suspect_cnt += 1;
-            }
-            let (st_text, st_tone) = i18n::layer_status_meta(st_key, lang);
             let l_key = item["layer"].as_str().unwrap_or("");
+            let l_label = i18n::layer_label(l_key, lang);
+            let (st_text, st_tone) = i18n::layer_status_meta(st_key, lang);
             let sub_html = if l_key == "app_runtime_and_dependencies" {
                 let ingress_q = facts["timing_shares"]["ingress_queued"]
                     .as_bool()
@@ -2015,18 +2067,53 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
             } else {
                 String::new()
             };
-            l_cards.push_str(&format!(
-                r#"<div class="layer-card {}"><div class="layer-head"><div class="layer-title"><span class="layer-num">{}</span>{}</div>{}</div><p class="layer-summary">{}</p><div class="layer-ev">{}</div>{sub_html}</div>"#,
+            let wide_cls = if !sub_html.is_empty() { " wide" } else { "" };
+            let layer_tag = i18n::rpt_layer_tag(idx + 1, lang);
+            let card_html = format!(
+                r#"<div class="layer-card {}{wide_cls}"><div class="layer-head"><div class="layer-title"><span class="layer-tag">{}</span>{}</div>{}</div><p class="layer-summary">{}</p><div class="layer-ev">{}</div>{sub_html}</div>"#,
                 escape_html(st_key),
-                idx + 1,
-                escape_html(i18n::layer_label(l_key, lang)),
+                escape_html(&layer_tag),
+                escape_html(l_label),
                 badge(st_text, st_tone),
                 escape_html(item["summary"].as_str().unwrap_or("")),
                 escape_html(item["evidence"].as_str().unwrap_or("")),
-            ));
+            );
+            if st_key == "cleared" {
+                cleared_cnt += 1;
+                cleared_pills.push_str(&format!(
+                    r#"<span class="cleared-pill" title="{}">{} · {}</span>"#,
+                    escape_html(item["evidence"].as_str().unwrap_or("")),
+                    escape_html(&layer_tag),
+                    escape_html(l_label),
+                ));
+                cleared_cards.push_str(&card_html);
+            } else {
+                if st_key == "suspect" {
+                    suspect_cnt += 1;
+                }
+                focus_cards.push_str(&card_html);
+            }
         }
+        let cleared_bar = if cleared_cnt > 0 {
+            format!(
+                r#"<details class="cleared-bar"><summary><div class="cleared-pills"><strong>{}</strong>{cleared_pills}</div><small>{}</small></summary><div class="layers-grid">{cleared_cards}</div></details>"#,
+                escape_html(&i18n::rpt_layers_cleared_prefix(
+                    cleared_cnt,
+                    layers.len(),
+                    lang
+                )),
+                i18n::rpt("layers_cleared_toggle", lang),
+            )
+        } else {
+            String::new()
+        };
+        let focus_grid = if !focus_cards.is_empty() {
+            format!(r#"<div class="layers-grid">{focus_cards}</div>"#)
+        } else {
+            String::new()
+        };
         format!(
-            r#"{}<div class="layers-grid">{l_cards}</div>"#,
+            r#"{}{cleared_bar}{focus_grid}"#,
             i18n::rpt_layers_heading(cleared_cnt, suspect_cnt, lang)
         )
     } else {
@@ -2120,32 +2207,73 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
     } else {
         "action-card"
     };
-    let actions: Vec<ActionItemView<'_>> = retest
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| {
-            let is_primary = idx == 0 && is_urgent;
-            let item_cls = if is_primary {
-                "action-item primary"
-            } else {
-                "action-item"
-            };
+    let tuning_cats: BTreeSet<&str> = diagnosis
+        .get("tuning_recommendations")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t["category"].as_str())
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+
+    let mut priority_actions: Vec<ActionItemView<'_>> = Vec::new();
+    let mut followup_actions: Vec<ActionItemView<'_>> = Vec::new();
+    for r in retest {
+        let act_code = r["action"].as_str().unwrap_or("");
+        // Deduplicate actions already surfaced as rich tuning lever cards right above.
+        let duplicated_by_tuning = (act_code == "tune_async_worker_concurrency"
+            && tuning_cats.contains("concurrency_sizing"))
+            || (act_code == "inspect_trace_spans" && tuning_cats.contains("batching_and_caching"));
+        if duplicated_by_tuning {
+            continue;
+        }
+        let is_followup = matches!(
+            act_code,
+            "increase_service_sampling"
+                | "observe_dependencies"
+                | "attach_dependency_series"
+                | "verify_arrival_rate"
+                | "align_comparable_conditions"
+                | "collect_service_metrics"
+                | "verify_recovery_window"
+        );
+        if is_followup && (!tuning_cards.is_empty() || !priority_actions.is_empty()) {
+            followup_actions.push(ActionItemView {
+                item_cls: "action-item",
+                title: i18n::action_label(act_code, lang),
+                tag_tone: "warn",
+                tag_label: i18n::rpt("act_badge_followup", lang),
+                desc_html: render_inline_code_html(r["reason"].as_str().unwrap_or("")),
+            });
+        } else {
+            let is_primary = priority_actions.is_empty() && is_urgent;
             let (tag_label, tag_tone) = if is_primary {
                 (i18n::rpt("act_badge_priority", lang), "bad")
-            } else if idx == 0 {
+            } else if priority_actions.is_empty() {
                 (i18n::rpt("act_badge_next", lang), "ok")
             } else {
                 (i18n::rpt("act_badge_followup", lang), "warn")
             };
-            ActionItemView {
-                item_cls,
-                title: i18n::action_label(r["action"].as_str().unwrap_or(""), lang),
+            priority_actions.push(ActionItemView {
+                item_cls: if is_primary {
+                    "action-item primary"
+                } else {
+                    "action-item"
+                },
+                title: i18n::action_label(act_code, lang),
                 tag_tone,
                 tag_label,
                 desc_html: render_inline_code_html(r["reason"].as_str().unwrap_or("")),
-            }
-        })
-        .collect();
+            });
+        }
+    }
+    // Keep the visible priority list focused (at most 2 items); fold extra non-primary items.
+    while priority_actions.len() > 2 {
+        let extra = priority_actions.pop().unwrap();
+        followup_actions.insert(0, extra);
+    }
+    let followup_summary = i18n::rpt_followup_actions_summary(followup_actions.len(), lang);
 
     let counterexamples: Vec<CounterexampleRow<'_>> = ces
         .iter()
@@ -2180,10 +2308,13 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
 
     let status_lbl =
         i18n::exec_status_label(facts["execution_status"].as_str().unwrap_or(""), lang);
-    let subline = i18n::rpt_diag_subline(
-        &escape_html(target["environment"].as_str().unwrap_or("")),
-        escape_html(status_lbl).as_str(),
-        &escape_html(&win_text),
+    let planned_load = i18n::rpt_planned_load_summary(
+        &fmt_val_1(&planned["requests_per_second"]),
+        planned["max_concurrency"].as_i64().unwrap_or(0),
+        planned["duration_seconds"].as_i64(),
+        facts
+            .pointer("/write_lifecycle/drain/drain_timeout_seconds")
+            .and_then(|v| v.as_i64()),
         lang,
     );
     let footer_meta = i18n::rpt_diag_footer_meta(
@@ -2218,28 +2349,43 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
         verdict_label: v_label,
         service,
         scenario: diagnosis["scenario"].as_str().unwrap_or("").to_string(),
-        subline_html: subline,
-        hero,
-        kpi_cards_html: cards,
+        part1_title: i18n::rpt("part1_title", lang),
+        part2_title: i18n::rpt("part2_title", lang),
+        part3_title: i18n::rpt("part3_title", lang),
+        part4_title: i18n::rpt("part4_title", lang),
+        ctx_env_lbl: i18n::rpt("ctx_env_lbl", lang),
+        ctx_status_lbl: i18n::rpt("ctx_status_lbl", lang),
+        ctx_win_lbl: i18n::rpt("ctx_win_lbl", lang),
+        ctx_load_lbl: i18n::rpt("ctx_load_lbl", lang),
+        environment: target["environment"].as_str().unwrap_or("").to_string(),
+        exec_status: status_lbl,
+        window_text: win_text,
+        planned_load,
         params_heading: i18n::rpt("diag_params_h", lang),
         runtime_params,
+        context_notice_html,
+        hero,
+        kpi_cards_html: cards,
+        l2_strip_html,
         l3_html,
-        l2_html,
         breakdown_html,
         by_step_html,
-        trace_html,
+        trace_main_html,
         layer_html,
         tuning_heading: i18n::rpt("diag_tuning_h", lang),
         tuning_sub: i18n::rpt("diag_tuning_sub", lang),
         tuning_target_lbl: i18n::rpt("tuning_target_lbl", lang),
-        tuning_ev_lbl: i18n::rpt("tuning_ev_lbl", lang),
         tuning_knobs_lbl: i18n::rpt("tuning_knobs_lbl", lang),
         tuning_guard_lbl: i18n::rpt("tuning_guard_lbl", lang),
         tuning_cards,
         retest_heading: i18n::rpt("retest_heading", lang),
         action_card_cls,
-        actions,
+        priority_actions,
+        followup_summary,
+        followup_actions,
         charts_html,
+        trace_ref_html,
+        l2_iso_details_html,
         appendix_open,
         appendix_summary: i18n::rpt_appendix_summary(ces.len(), gaps.len(), hyps.len(), lang),
         appendix_toggle: i18n::rpt("app_toggle", lang),
