@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block content %}
+<header>
+  <div class="line">
+    <div><b class="brand">{{ brand }}</b> / {{ cmp_level }} · {{ kind_label }}</div>
+    <span class="badge {{ verdict_tone }}">{{ verdict_label }}</span>
+  </div>
+  <h1>{{ service }} · {{ base_rev }} → {{ cand_rev }}</h1>
+  {{ subline_html|safe }}
+</header>
+
+{{ banner_html|safe }}
+{{ caveat_html|safe }}
+
+<h2>{{ dim_heading }}</h2>
+<div class="pane">
+  <table>
+    <thead>{{ dim_cols_html|safe }}</thead>
+    <tbody>{{ dim_rows_html|safe }}</tbody>
+  </table>
+</div>
+
+{% if !param_changes.is_empty() %}
+<h2>{{ param_heading }}</h2>
+<div class="pane">
+  <table>
+    <thead>{{ param_cols_html|safe }}</thead>
+    <tbody>
+      {% for p in param_changes %}
+      <tr>
+        <td><code>{{ p.key }}</code></td>
+        <td>{{ p.baseline }}</td>
+        <td>{{ p.candidate }}</td>
+        <td><span class="badge {{ p.status_tone }}">{{ p.status_label }}</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<h2>{{ delta_heading }}</h2>
+{{ ref_note_html|safe }}
+<div class="pane">
+  <table>
+    <thead>{{ delta_cols_html|safe }}</thead>
+    <tbody>
+      {% for d in deltas %}
+      <tr>
+        <td>{{ d.label }}</td>
+        <td class="num">{{ d.baseline }}</td>
+        <td class="num">{{ d.candidate }}</td>
+        <td class="num">{{ d.delta }}</td>
+        <td class="num">{{ d.ratio }}</td>
+        <td><span class="badge {{ d.status_tone }}">{{ d.status }}</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<h2>{{ imp_heading }}</h2>
+<div class="pane">
+  <ul class="clean">
+    {% if improvements.is_empty() %}
+    {{ imp_empty_html|safe }}
+    {% else %}
+    {% for imp in improvements %}
+    <li><strong>{{ imp.code }}</strong>: {{ imp.message }}</li>
+    {% endfor %}
+    {% endif %}
+  </ul>
+</div>
+
+<h2>{{ retest_heading }}</h2>
+<div class="pane">
+  <ul class="clean">
+    {% for r in retest_items %}
+    <li><strong>{{ r.action }}</strong>: {{ r.reason }}</li>
+    {% endfor %}
+  </ul>
+</div>
+
+<footer>
+  {{ footer_note }}<br>
+  <span class="brand">{{ brand }}</span> · {{ cmp_level }}
+</footer>
+{% endblock %}

@@ -1,109 +1,211 @@
 //! Self-contained offline HTML reports (L0, L1.4-L3 diagnosis, L1.5 comparison).
-//! Zero JavaScript, zero external fonts, zero remote assets, strict CSP.
+//! Powered by compile-time Askama templates (`templates/*.html` + `templates/report.css`):
+//! zero runtime files, zero JavaScript, zero external fonts/assets, strict CSP, auto-escaped.
 
 use crate::i18n::{self, Lang};
 use crate::regression::{fmt_signed_delta, DELTA_KEYS};
+use askama::Template;
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const BRAND: &str = "LoadCompass";
 
-const STYLE: &str = r#"
-*{box-sizing:border-box}body{background:#f3f6f8;color:#142e42;margin:0;font:15px/1.6 system-ui,-apple-system,sans-serif}
-main{max-width:1440px;width:96%;margin:auto;padding:28px 24px}header{border-top:4px solid #147a74;padding-top:16px}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;background:#eef4f6;color:#103247;padding:2px 6px;border-radius:5px;overflow-wrap:anywhere}
-.line{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-.brand{text-transform:none;font-variant:normal;color:#096961;font-weight:700}
-header .brand{font-size:20px;letter-spacing:-.4px}
-h1{font-size:28px;margin:10px 0 4px;overflow-wrap:anywhere}h2{font-size:18px;margin:26px 0 10px}
-small,footer{color:#51687a;font-size:13px}
-aside{background:#fff6dd;color:#755217;padding:12px 16px;border-left:3px solid #d2962c;margin:18px 0;border-radius:0 8px 8px 0}
-aside.danger{background:#fdecea;color:#7a1f1f;border-left-color:#c93b3b}
-aside.ok{background:#e7f6f2;color:#0f574f;border-left-color:#147a74}
-.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12.5px;font-weight:600;background:#e3ebed;color:#27445a;white-space:nowrap}
-.badge.ok{background:#d7f2eb;color:#0a5c53}.badge.warn{background:#fff0c7;color:#7c520f}
-.badge.bad{background:#fadcd9;color:#8a1c1c}
-.hero{background:#fff;border:2px solid #dce5ea;border-radius:14px;padding:20px 22px;margin:18px 0 22px;box-shadow:0 2px 10px rgba(20,46,66,.04)}
-.hero.bad{border-color:#d63636;background:linear-gradient(180deg,#fff7f7 0%,#fff 55%)}
-.hero.ok{border-color:#147a74;background:linear-gradient(180deg,#f1fbf8 0%,#fff 55%)}
-.hero.warn{border-color:#d2962c;background:linear-gradient(180deg,#fffaf0 0%,#fff 55%)}
-.hero-kicker{font-size:12.5px;font-weight:700;letter-spacing:.3px;color:#51687a;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.hero.bad .hero-kicker{color:#a82222}.hero.ok .hero-kicker{color:#0f645c}.hero.warn .hero-kicker{color:#8c5d11}
-.hero-title{font-size:24px;font-weight:750;line-height:1.3;margin:8px 0 6px;color:#102636}
-.hero.bad .hero-title{color:#8a1818}.hero.ok .hero-title{color:#0b564e}
-.hero-desc{margin:0 0 14px;color:#2c485e;font-size:14.5px}
-.hero-note{margin:10px 0 0;padding:10px 12px;border-radius:8px;background:#fff4d6;color:#744d0e;font-size:13.5px}
-.tri-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:14px;padding-top:14px;border-top:1px solid #e6edf1}
-.tri-item{background:#f7fafb;border:1px solid #e3ecef;border-radius:10px;padding:12px 14px}
-.tri-item strong{display:block;font-size:12.5px;color:#526b7e;margin-bottom:4px}
-.tri-item .tri-val{font-size:15px;font-weight:700;color:#142e42;margin-bottom:3px}
-.tri-item .tri-val.bad{color:#a82222}.tri-item .tri-val.ok{color:#0e675e}.tri-item .tri-val.warn{color:#8c5d11}
-.tri-item span{display:block;font-size:13px;color:#4a6375;line-height:1.45}
-.bar-card{background:#fff;border:1px solid #dce5ea;border-radius:12px;padding:16px 18px;margin-bottom:14px}
-.bar-track{display:flex;height:26px;border-radius:8px;overflow:hidden;background:#eaf0f3;margin:10px 0}
-.bar-seg{display:flex;align-items:center;justify-content:center;color:#fff;font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 8px;min-width:0}
-.bar-seg.conn{background:#3b7dd8}.bar-seg.ttfb{background:#d63c3c}.bar-seg.recv{background:#189b8d}
-.bar-legend{display:flex;flex-wrap:wrap;gap:12px 22px;font-size:13.5px;color:#2e485c;margin-top:8px}
-.bar-legend span{overflow-wrap:anywhere}
-.dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:middle}
-.dot.conn{background:#3b7dd8}.dot.ttfb{background:#d63c3c}.dot.recv{background:#189b8d}
-.server-cmp{margin-top:10px;padding:9px 12px;border-radius:8px;background:#f4f8fa;border-left:3px solid #147a74;font-size:13.5px;color:#1e3a4f}
-.layers-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.layer-card{background:#fff;border:1px solid #dce5ea;border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:8px}
-.layer-card.cleared{background:#f9fcfc;border-color:#d8e7e9}
-.layer-card.cleared .layer-title{color:#355164}
-.layer-card.suspect{background:#fff5f5;border:2px solid #d63636;box-shadow:0 3px 12px rgba(214,54,54,.1);grid-column:1 / -1}
-.layer-card.suspect .layer-title{color:#8a1818;font-size:16.5px}
-.layer-card.blind_spot,.layer-card.unknown{background:#fffdf6;border:1px solid #e6c678}
-.layer-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-.layer-title{font-weight:700;font-size:15px;color:#142e42}
-.layer-num{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:999px;background:#e4edf1;color:#2c4a60;font-size:12px;font-weight:700;margin-right:7px}
-.layer-card.suspect .layer-num{background:#d63636;color:#fff}
-.layer-card.cleared .layer-num{background:#d7f2eb;color:#0a5c53}
-.layer-summary{font-size:14px;color:#1d394e;font-weight:550;margin:0}
-.layer-card.cleared .layer-summary{color:#496477;font-weight:450}
-.layer-ev{font-size:12.5px;color:#536b7e;background:rgba(255,255,255,.72);padding:7px 10px;border-radius:7px;border:1px solid #e7eff3;overflow-wrap:anywhere}
-.layer-card.suspect .layer-ev{background:#fff;border-color:#f3c8c8;color:#4a2525}
-.subchecks{list-style:none;margin:4px 0 0;padding:10px 12px;background:#fff;border:1px solid #f2c9c9;border-radius:8px;display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;font-size:13px}
-.subchecks li{display:flex;align-items:flex-start;gap:6px;line-height:1.45}
-.sub-ok{color:#0e675e}.sub-bad{color:#a82222;font-weight:650}.sub-warn{color:#8c5d11}
-ul.clean{margin:8px 0;padding-left:20px}ul.clean li{margin:6px 0}
-.action-card{background:linear-gradient(180deg,#f1fbf8 0%,#fff 72%);border:2px solid #147a74;border-left:5px solid #147a74;border-radius:12px;padding:16px 18px;box-shadow:0 2px 10px rgba(20,122,116,.07)}
-.action-card.urgent{background:linear-gradient(180deg,#fff8f3 0%,#fff 72%);border-color:#e0a44b;border-left-color:#c93b3b;box-shadow:0 2px 10px rgba(201,59,59,.07)}
-.action-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
-.action-item{display:flex;align-items:flex-start;gap:12px;padding:12px 14px;background:#fff;border:1px solid #e1eaee;border-radius:10px}
-.action-item.primary{border-color:#ecc2c2;background:#fffbfb}
-.action-num{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:999px;background:#147a74;color:#fff;font-size:12.5px;font-weight:700;margin-top:1px}
-.action-item.primary .action-num{background:#c93b3b}
-.action-body{min-width:0;flex:1}
-.action-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:15px;font-weight:700;color:#142e42;margin-bottom:4px}
-.action-desc{font-size:14px;color:#2c485e;line-height:1.55}
-section{display:grid;grid-template-columns:1fr 1fr;gap:14px}article,.pane{background:white;border:1px solid #dce5ea;border-radius:12px;padding:18px}
-article{min-width:0}article p{font-size:28px;font-weight:650;line-height:1.3;margin:6px 0 0}
-article p.bad{color:#b52626}article p.ok{color:#0e675e}
-svg{display:block;width:100%;height:82px;margin:8px 0;color:#0a8378}article:nth-child(even) svg{color:#4364b0}
-.pane{overflow:auto;padding:4px 12px}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left}
-table.wrap{white-space:normal}
-table.wrap td{overflow-wrap:anywhere}
-th.num,td.num{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
-.peer{display:block;color:#627b8d;font-size:12px;margin-top:2px}
-td,th{padding:11px 10px;font-size:14px;font-variant-numeric:tabular-nums}th{color:#456079}
-td{border-top:1px solid #e3ebed}
-details.appendix{background:#fff;border:1px solid #dce5ea;border-radius:12px;margin-top:22px;padding:12px 16px}
-details.appendix summary{cursor:pointer;font-weight:650;color:#27445a;font-size:14.5px;list-style:none;display:flex;justify-content:space-between;align-items:center}
-details.appendix summary::-webkit-details-marker{display:none}
-details.appendix[open] summary{padding-bottom:10px;border-bottom:1px solid #e5edf1;margin-bottom:10px}
-details.sub-details{background:#f8fbfc;border:1px solid #dce5ea;border-radius:10px;margin-top:10px;padding:10px 14px}
-details.sub-details summary{cursor:pointer;font-weight:600;color:#2c4a60;font-size:13.5px;list-style:none;display:flex;justify-content:space-between;align-items:center}
-details.sub-details summary::-webkit-details-marker{display:none}
-details.sub-details[open] summary{padding-bottom:8px;border-bottom:1px solid #e5edf1;margin-bottom:8px}
-.step-trace-card{background:#fff;border:1px solid #dce5ea;border-radius:12px;padding:14px 16px;margin-top:12px}
-.step-trace-card .pane{border:none;padding:4px 0 0;margin-top:6px}
-footer{margin-top:24px}
-@media(max-width:720px){section,.tri-grid,.layers-grid,.subchecks{grid-template-columns:1fr}main{padding:15px}}
-@media print{article,.pane,.hero,.layer-card,.bar-card{break-inside:avoid}main{padding:0}td,th{font-size:11px;padding:5px}}
-"#;
+struct TableCol {
+    label: String,
+    numeric: bool,
+}
+
+#[derive(Template)]
+#[template(path = "l0.html")]
+struct L0ReportTemplate<'a> {
+    html_lang: &'a str,
+    title: String,
+    brand: &'a str,
+    source_label: String,
+    service: String,
+    title_suffix: &'a str,
+    subline_html: String,
+    caption: String,
+    deployment_html: String,
+    notice_html: String,
+    service_body_html: String,
+    replicas_heading: &'a str,
+    columns: Vec<TableCol>,
+    rows_html: String,
+    limits_note: String,
+    endpoints_html: String,
+    footer_note: &'a str,
+    run_id_label: &'a str,
+    run_id: String,
+}
+
+struct HeroView<'a> {
+    tone: &'a str,
+    kicker: String,
+    title: String,
+    desc_html: String,
+    q1: &'a str,
+    can_hold_val: String,
+    can_hold_tone: &'a str,
+    can_hold_desc: String,
+    q2: &'a str,
+    scale_title: &'a str,
+    scale_tone: &'a str,
+    scale_desc: String,
+    q3: &'a str,
+    next_hdr: &'a str,
+    next_step: String,
+    note_html: String,
+}
+
+struct ParamChip {
+    key: String,
+    value: String,
+}
+
+struct TuningCardView<'a> {
+    card_cls: &'a str,
+    title: &'a str,
+    dir_tone: &'a str,
+    dir_label: &'a str,
+    summary_html: String,
+    target_txt: String,
+    evidence_txt: String,
+    knobs: String,
+    guardrails_html: String,
+}
+
+struct ActionItemView<'a> {
+    item_cls: &'a str,
+    title: &'a str,
+    tag_tone: &'a str,
+    tag_label: &'a str,
+    desc_html: String,
+}
+
+struct CounterexampleRow<'a> {
+    code: String,
+    sev_tone: &'a str,
+    sev_label: &'a str,
+    message: String,
+}
+
+struct HypothesisItem<'a> {
+    label: &'a str,
+    confidence: &'a str,
+    summary_html: String,
+}
+
+#[derive(Template)]
+#[template(path = "diagnosis.html")]
+struct DiagnosisReportTemplate<'a> {
+    html_lang: &'a str,
+    title: String,
+    brand: &'a str,
+    level_label: &'a str,
+    verdict_tone: &'a str,
+    verdict_label: &'a str,
+    service: String,
+    scenario: String,
+    subline_html: String,
+    hero: HeroView<'a>,
+    kpi_cards_html: String,
+    params_heading: &'a str,
+    runtime_params: Vec<ParamChip>,
+    l3_html: String,
+    l2_html: String,
+    breakdown_html: String,
+    by_step_html: String,
+    trace_html: String,
+    layer_html: String,
+    tuning_heading: &'a str,
+    tuning_sub: &'a str,
+    tuning_target_lbl: &'a str,
+    tuning_ev_lbl: &'a str,
+    tuning_knobs_lbl: &'a str,
+    tuning_guard_lbl: &'a str,
+    tuning_cards: Vec<TuningCardView<'a>>,
+    retest_heading: &'a str,
+    action_card_cls: &'a str,
+    actions: Vec<ActionItemView<'a>>,
+    charts_html: String,
+    appendix_open: bool,
+    appendix_summary: String,
+    appendix_toggle: &'a str,
+    app_ce_h: &'a str,
+    app_ce_cols_html: &'a str,
+    app_ce_empty_html: &'a str,
+    counterexamples: Vec<CounterexampleRow<'a>>,
+    gaps_note_html: String,
+    app_hyp_h: &'a str,
+    app_hyp_empty_html: &'a str,
+    hypotheses: Vec<HypothesisItem<'a>>,
+    footer_note: &'a str,
+    footer_meta: String,
+}
+
+struct ParamChangeRow<'a> {
+    key: String,
+    baseline: String,
+    candidate: String,
+    status_tone: &'a str,
+    status_label: &'a str,
+}
+
+struct CompareDeltaRow<'a> {
+    label: &'a str,
+    baseline: String,
+    candidate: String,
+    delta: String,
+    ratio: String,
+    status: String,
+    status_tone: &'a str,
+}
+
+struct CompareListItem {
+    code: String,
+    message: String,
+}
+
+struct CompareRetestItem {
+    action: String,
+    reason: String,
+}
+
+#[derive(Template)]
+#[template(path = "comparison.html")]
+struct ComparisonReportTemplate<'a> {
+    html_lang: &'a str,
+    title: String,
+    brand: &'a str,
+    cmp_level: String,
+    kind_label: &'a str,
+    verdict_tone: &'a str,
+    verdict_label: &'a str,
+    service: String,
+    base_rev: String,
+    cand_rev: String,
+    subline_html: String,
+    banner_html: String,
+    caveat_html: String,
+    dim_heading: &'a str,
+    dim_cols_html: &'a str,
+    dim_rows_html: String,
+    param_heading: &'a str,
+    param_cols_html: &'a str,
+    param_changes: Vec<ParamChangeRow<'a>>,
+    delta_heading: &'a str,
+    ref_note_html: &'a str,
+    delta_cols_html: &'a str,
+    deltas: Vec<CompareDeltaRow<'a>>,
+    imp_heading: &'a str,
+    imp_empty_html: &'a str,
+    improvements: Vec<CompareListItem>,
+    retest_heading: &'a str,
+    retest_items: Vec<CompareRetestItem>,
+    footer_note: &'a str,
+}
 
 const HOP_PALETTE: [&str; 6] = [
     "#d63c3c", "#3b7dd8", "#189b8d", "#d2962c", "#6c5ce7", "#4f6d7a",
@@ -318,14 +420,6 @@ fn badge(text: &str, tone: &str) -> String {
         format!("badge {tone}")
     };
     format!(r#"<span class="{cls}">{}</span>"#, escape_html(text))
-}
-
-fn html_shell(title: &str, body: &str, lang: Lang) -> String {
-    format!(
-        r#"<!doctype html><html lang="{}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>{}</title><style>{STYLE}</style><main>{body}</main></html>"#,
-        lang.html_lang(),
-        escape_html(title)
-    )
 }
 
 fn chart_svg(values: &[Option<f64>]) -> String {
@@ -656,15 +750,12 @@ pub fn render_l0_lang(summary: &Value, lang: Lang) -> String {
         }
     }
     let text_cols = if ranged { 1 } else { 3 };
-    let columns: String = headings
-        .iter()
+    let columns: Vec<TableCol> = headings
+        .into_iter()
         .enumerate()
-        .map(|(idx, h)| {
-            if idx < text_cols {
-                format!("<th>{h}</th>")
-            } else {
-                format!(r#"<th class="num">{h}</th>"#)
-            }
+        .map(|(idx, label)| TableCol {
+            label,
+            numeric: idx >= text_cols,
         })
         .collect();
     let rows: String = summary["replicas"]
@@ -690,29 +781,31 @@ pub fn render_l0_lang(summary: &Value, lang: Lang) -> String {
         lang,
     );
     let title_suffix = i18n::rpt("l0_title_suffix", lang);
+    let service = target["service"].as_str().unwrap_or("").to_string();
 
-    let content = format!(
-        r#"<header><div class="line"><div><b class="brand">{BRAND}</b> / L0</div><strong>{}</strong></div><h1>{} · {title_suffix}</h1>{subline}<br><small>{caption}</small></header>{}{notice}{body}<h2>{}</h2><div class="pane"><table><thead><tr>{columns}</tr></thead><tbody>{rows}</tbody></table></div><small>{limits_note}</small>{}<footer>{}<br><span class="brand">{BRAND}</span> · {} {}</footer>"#,
-        escape_html(&i18n::source_label(
-            summary["source"].as_str().unwrap_or(""),
-            lang
-        )),
-        escape_html(target["service"].as_str().unwrap_or("")),
-        deployment_panel(summary, lang),
-        i18n::rpt("l0_replicas_heading", lang),
-        endpoint_shares_panel(summary, lang),
-        i18n::rpt("l0_footer_note", lang),
-        i18n::rpt("run_id_lbl", lang),
-        escape_html(summary["run"].as_str().unwrap_or("")),
-    );
-    html_shell(
-        &format!(
-            "{BRAND} · {title_suffix} · {}",
-            target["service"].as_str().unwrap_or("")
-        ),
-        &content,
-        lang,
-    )
+    L0ReportTemplate {
+        html_lang: lang.html_lang(),
+        title: format!("{BRAND} · {title_suffix} · {service}"),
+        brand: BRAND,
+        source_label: i18n::source_label(summary["source"].as_str().unwrap_or(""), lang),
+        service,
+        title_suffix,
+        subline_html: subline,
+        caption,
+        deployment_html: deployment_panel(summary, lang),
+        notice_html: notice,
+        service_body_html: body,
+        replicas_heading: i18n::rpt("l0_replicas_heading", lang),
+        columns,
+        rows_html: rows,
+        limits_note,
+        endpoints_html: endpoint_shares_panel(summary, lang),
+        footer_note: i18n::rpt("l0_footer_note", lang),
+        run_id_label: i18n::rpt("run_id_lbl", lang),
+        run_id: summary["run"].as_str().unwrap_or("").to_string(),
+    }
+    .render()
+    .expect("L0 askama template rendering must not fail")
 }
 
 fn pick_primary_hypothesis(hyps: &[Value]) -> Option<&Value> {
@@ -1204,50 +1297,36 @@ fn render_l2_lifecycle_panel(facts: &Value, lang: Lang) -> String {
     )
 }
 
-fn render_runtime_params_panel(facts: &Value, lang: Lang) -> String {
+fn build_runtime_params(facts: &Value) -> Vec<ParamChip> {
     let Some(obj) = facts.get("runtime_params").and_then(|v| v.as_object()) else {
-        return String::new();
+        return Vec::new();
     };
-    if obj.is_empty() {
-        return String::new();
-    }
-    let chips: String = obj
-        .iter()
-        .map(|(k, v)| {
-            format!(
-                r#"<span class="badge" style="margin:3px 6px 3px 0;font-weight:500"><code>{}</code> = <strong>{}</strong></span>"#,
-                escape_html(k),
-                escape_html(v.as_str().unwrap_or("")),
-            )
+    obj.iter()
+        .map(|(k, v)| ParamChip {
+            key: k.clone(),
+            value: v.as_str().unwrap_or("").to_string(),
         })
-        .collect();
-    format!(
-        r#"<h2>{}</h2><div class="pane" style="padding:12px 16px;display:flex;flex-wrap:wrap;align-items:center">{chips}</div>"#,
-        escape_html(i18n::rpt("diag_params_h", lang)),
-    )
+        .collect()
 }
 
-fn render_tuning_panel(diagnosis: &Value, lang: Lang) -> String {
+fn build_tuning_cards(diagnosis: &Value, lang: Lang) -> Vec<TuningCardView<'static>> {
     let Some(items) = diagnosis
         .get("tuning_recommendations")
         .and_then(|v| v.as_array())
     else {
-        return String::new();
+        return Vec::new();
     };
-    if items.is_empty() {
-        return String::new();
-    }
-    let mut cards = String::new();
-    for (idx, item) in items.iter().enumerate() {
+    let mut cards = Vec::with_capacity(items.len());
+    for item in items {
         let cat = item["category"].as_str().unwrap_or("");
         let dir = item["direction"].as_str().unwrap_or("optimize");
-        let (dir_lbl, dir_tone) = i18n::tuning_direction_meta(dir, lang);
-        let cls = if dir == "hold" { "suspect" } else { "unknown" };
+        let (dir_label, dir_tone) = i18n::tuning_direction_meta(dir, lang);
+        let card_cls = if dir == "hold" { "suspect" } else { "unknown" };
         let title = i18n::tuning_category_label(cat, lang);
-        let summary = item["summary"].as_str().unwrap_or("");
-        let knobs = item["typical_knobs"].as_str().unwrap_or("");
-        let guardrails = item["guardrails"].as_str().unwrap_or("");
-        let ev_txt: String = item["evidence"]
+        let summary_html = render_inline_code_html(item["summary"].as_str().unwrap_or(""));
+        let knobs = item["typical_knobs"].as_str().unwrap_or("").to_string();
+        let guardrails_html = render_inline_code_html(item["guardrails"].as_str().unwrap_or(""));
+        let evidence_txt = item["evidence"]
             .as_array()
             .map(|a| {
                 a.iter()
@@ -1256,7 +1335,7 @@ fn render_tuning_panel(diagnosis: &Value, lang: Lang) -> String {
                     .join(" · ")
             })
             .unwrap_or_default();
-        let target_html = if let Some(sv) = item.get("suggested_value").filter(|v| v.is_object()) {
+        let target_txt = if let Some(sv) = item.get("suggested_value").filter(|v| v.is_object()) {
             if let Some(per_r) = sv.get("per_replica").and_then(|v| v.as_i64()) {
                 let range_txt = sv
                     .get("range_per_replica")
@@ -1274,58 +1353,26 @@ fn render_tuning_panel(diagnosis: &Value, lang: Lang) -> String {
                     .unwrap_or_default();
                 let total = sv.get("total").and_then(|v| v.as_i64()).unwrap_or(per_r);
                 let reps = sv.get("replicas").and_then(|v| v.as_i64()).unwrap_or(1);
-                let val_txt = i18n::rpt_tuning_target_val(per_r, &range_txt, total, reps, lang);
-                format!(
-                    r#"<div class="layer-ev"><strong>{}</strong>: {}</div>"#,
-                    escape_html(i18n::rpt("tuning_target_lbl", lang)),
-                    escape_html(&val_txt),
-                )
+                i18n::rpt_tuning_target_val(per_r, &range_txt, total, reps, lang)
             } else {
                 String::new()
             }
         } else {
             String::new()
         };
-        let ev_html = if !ev_txt.is_empty() {
-            format!(
-                r#"<div class="layer-ev"><strong>{}</strong>: {}</div>"#,
-                escape_html(i18n::rpt("tuning_ev_lbl", lang)),
-                escape_html(&ev_txt),
-            )
-        } else {
-            String::new()
-        };
-        let knobs_html = if !knobs.is_empty() {
-            format!(
-                r#"<div class="layer-ev"><strong>{}</strong>: {}</div>"#,
-                escape_html(i18n::rpt("tuning_knobs_lbl", lang)),
-                escape_html(knobs),
-            )
-        } else {
-            String::new()
-        };
-        let guard_html = if !guardrails.is_empty() {
-            format!(
-                r#"<div class="layer-ev"><strong>{}</strong>: {}</div>"#,
-                escape_html(i18n::rpt("tuning_guard_lbl", lang)),
-                render_inline_code_html(guardrails),
-            )
-        } else {
-            String::new()
-        };
-        cards.push_str(&format!(
-            r#"<div class="layer-card {cls}"><div class="layer-head"><div class="layer-title"><span class="layer-num">{}</span>{}</div>{}</div><p class="layer-summary">{}</p>{target_html}{ev_html}{knobs_html}{guard_html}</div>"#,
-            idx + 1,
-            escape_html(title),
-            badge(dir_lbl, dir_tone),
-            render_inline_code_html(summary),
-        ));
+        cards.push(TuningCardView {
+            card_cls,
+            title,
+            dir_tone,
+            dir_label,
+            summary_html,
+            target_txt,
+            evidence_txt,
+            knobs,
+            guardrails_html,
+        });
     }
-    format!(
-        r#"<h2>{} <small>{}</small></h2><div class="layers-grid">{cards}</div>"#,
-        escape_html(i18n::rpt("diag_tuning_h", lang)),
-        escape_html(i18n::rpt("diag_tuning_sub", lang)),
-    )
+    cards
 }
 
 fn render_by_step_panel(facts: &Value, max_p95_limit: Option<f64>, lang: Lang) -> String {
@@ -1920,24 +1967,28 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
     } else {
         i18n::rpt("diag_next_gap", lang)
     };
-    let hero_html = format!(
-        r#"<div class="hero {hero_tone}"><div class="hero-kicker">{}</div><div class="hero-title">{}</div><p class="hero-desc">{}</p><div class="tri-grid"><div class="tri-item"><strong>{}</strong><div class="tri-val {can_hold_tone}">{}</div><span>{}</span></div><div class="tri-item"><strong>{}</strong><div class="tri-val {scale_tone}">{}</div><span>{}</span></div><div class="tri-item"><strong>{}</strong><div class="tri-val">{next_hdr}</div><span>{}</span></div></div>{hero_note}</div>"#,
-        escape_html(&hero_kicker),
-        escape_html(&hero_title),
-        render_inline_code_html(&hero_desc),
-        i18n::rpt("diag_q1", lang),
-        escape_html(&can_hold_val),
-        escape_html(&can_hold_desc),
-        i18n::rpt("diag_q2", lang),
-        escape_html(scale_title),
-        escape_html(&scale_desc),
-        i18n::rpt("diag_q3", lang),
-        escape_html(&next_step),
-    );
+    let hero = HeroView {
+        tone: hero_tone,
+        kicker: hero_kicker,
+        title: hero_title,
+        desc_html: render_inline_code_html(&hero_desc),
+        q1: i18n::rpt("diag_q1", lang),
+        can_hold_val,
+        can_hold_tone,
+        can_hold_desc,
+        q2: i18n::rpt("diag_q2", lang),
+        scale_title,
+        scale_tone,
+        scale_desc,
+        q3: i18n::rpt("diag_q3", lang),
+        next_hdr,
+        next_step,
+        note_html: hero_note,
+    };
 
     let breakdown_html = render_latency_breakdown(facts, lang);
-    let params_html = render_runtime_params_panel(facts, lang);
-    let tuning_html = render_tuning_panel(diagnosis, lang);
+    let runtime_params = build_runtime_params(facts);
+    let tuning_cards = build_tuning_cards(diagnosis, lang);
     let l3_html = render_l3_chain_panel(facts, lang);
     let l2_html = render_l2_lifecycle_panel(facts, lang);
     let by_step_html = render_by_step_panel(facts, max_p95_limit, lang);
@@ -2069,7 +2120,7 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
     } else {
         "action-card"
     };
-    let retest_items: String = retest
+    let actions: Vec<ActionItemView<'_>> = retest
         .iter()
         .enumerate()
         .map(|(idx, r)| {
@@ -2079,56 +2130,45 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
             } else {
                 "action-item"
             };
-            let tag = if is_primary {
-                badge(i18n::rpt("act_badge_priority", lang), "bad")
+            let (tag_label, tag_tone) = if is_primary {
+                (i18n::rpt("act_badge_priority", lang), "bad")
             } else if idx == 0 {
-                badge(i18n::rpt("act_badge_next", lang), "ok")
+                (i18n::rpt("act_badge_next", lang), "ok")
             } else {
-                badge(i18n::rpt("act_badge_followup", lang), "warn")
+                (i18n::rpt("act_badge_followup", lang), "warn")
             };
-            format!(
-                r#"<li class="{item_cls}"><span class="action-num">{}</span><div class="action-body"><div class="action-title"><span>{}</span>{tag}</div><div class="action-desc">{}</div></div></li>"#,
-                idx + 1,
-                escape_html(i18n::action_label(r["action"].as_str().unwrap_or(""), lang)),
-                render_inline_code_html(r["reason"].as_str().unwrap_or("")),
-            )
+            ActionItemView {
+                item_cls,
+                title: i18n::action_label(r["action"].as_str().unwrap_or(""), lang),
+                tag_tone,
+                tag_label,
+                desc_html: render_inline_code_html(r["reason"].as_str().unwrap_or("")),
+            }
         })
         .collect();
 
-    let ce_rows: String = if ces.is_empty() {
-        i18n::rpt("app_ce_empty", lang).into()
-    } else {
-        ces.iter()
-            .map(|item| {
-                let sev = item["severity"].as_str().unwrap_or("");
-                let (sev_lbl, sev_tone) = i18n::severity_meta(sev, lang);
-                format!(
-                    "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
-                    escape_html(item["code"].as_str().unwrap_or("")),
-                    badge(sev_lbl, sev_tone),
-                    escape_html(item["message"].as_str().unwrap_or("")),
-                )
-            })
-            .collect()
-    };
+    let counterexamples: Vec<CounterexampleRow<'_>> = ces
+        .iter()
+        .map(|item| {
+            let sev = item["severity"].as_str().unwrap_or("");
+            let (sev_label, sev_tone) = i18n::severity_meta(sev, lang);
+            CounterexampleRow {
+                code: item["code"].as_str().unwrap_or("").to_string(),
+                sev_tone,
+                sev_label,
+                message: item["message"].as_str().unwrap_or("").to_string(),
+            }
+        })
+        .collect();
 
-    let hyp_items: String = if hyps.is_empty() {
-        i18n::rpt("app_hyp_empty", lang).into()
-    } else {
-        hyps.iter()
-            .map(|h| {
-                format!(
-                    "<li><strong>{}</strong> ({}): {}</li>",
-                    escape_html(i18n::hyp_label(h["code"].as_str().unwrap_or(""), lang)),
-                    escape_html(i18n::conf_label(
-                        h["confidence"].as_str().unwrap_or(""),
-                        lang
-                    )),
-                    render_inline_code_html(h["summary"].as_str().unwrap_or("")),
-                )
-            })
-            .collect()
-    };
+    let hypotheses: Vec<HypothesisItem<'_>> = hyps
+        .iter()
+        .map(|h| HypothesisItem {
+            label: i18n::hyp_label(h["code"].as_str().unwrap_or(""), lang),
+            confidence: i18n::conf_label(h["confidence"].as_str().unwrap_or(""), lang),
+            summary_html: render_inline_code_html(h["summary"].as_str().unwrap_or("")),
+        })
+        .collect();
 
     let gap_strs: Vec<&str> = gaps.iter().filter_map(|v| v.as_str()).collect();
     let gaps_note = if !gap_strs.is_empty() {
@@ -2136,19 +2176,7 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
     } else {
         i18n::rpt("app_gaps_none", lang).into()
     };
-    let open_attr = if verdict == "invalid_measurement" && primary_hyp.is_none() {
-        " open"
-    } else {
-        ""
-    };
-    let appendix_html = format!(
-        r#"<details class="appendix"{open_attr}><summary><span>{}</span><small>{}</small></summary><h3>{}</h3><div class="pane"><table class="wrap"><thead>{}</thead><tbody>{ce_rows}</tbody></table></div>{gaps_note}<h3>{}</h3><ul class="clean">{hyp_items}</ul></details>"#,
-        i18n::rpt_appendix_summary(ces.len(), gaps.len(), hyps.len(), lang),
-        i18n::rpt("app_toggle", lang),
-        i18n::rpt("app_ce_h", lang),
-        i18n::rpt("app_ce_cols", lang),
-        i18n::rpt("app_hyp_h", lang),
-    );
+    let appendix_open = verdict == "invalid_measurement" && primary_hyp.is_none();
 
     let status_lbl =
         i18n::exec_status_label(facts["execution_status"].as_str().unwrap_or(""), lang);
@@ -2159,8 +2187,8 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
         lang,
     );
     let footer_meta = i18n::rpt_diag_footer_meta(
-        &escape_html(target["revision"].as_str().unwrap_or("—")),
-        &escape_html(diagnosis["run"].as_str().unwrap_or("unknown")),
+        target["revision"].as_str().unwrap_or("—"),
+        diagnosis["run"].as_str().unwrap_or("unknown"),
         lang,
     );
 
@@ -2176,25 +2204,58 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
             }
         })
         .unwrap_or("L1");
+    let service = target["service"].as_str().unwrap_or("").to_string();
 
-    let body = format!(
-        r#"<header><div class="line"><div><b class="brand">{BRAND}</b> / {}</div>{}</div><h1>{} · {}</h1><small>{subline}</small></header>{hero_html}{cards}{params_html}{l3_html}{l2_html}{breakdown_html}{by_step_html}{trace_html}{layer_html}{tuning_html}<h2>{}</h2><div class="{action_card_cls}"><ol class="action-list">{retest_items}</ol></div>{charts_html}{appendix_html}<footer>{}<br><span class="brand">{BRAND}</span> · {footer_meta}</footer>"#,
-        i18n::diag_level_label(diag_level, lang),
-        badge(v_label, v_tone),
-        escape_html(target["service"].as_str().unwrap_or("")),
-        escape_html(diagnosis["scenario"].as_str().unwrap_or("")),
-        i18n::rpt("retest_heading", lang),
-        i18n::rpt("diag_footer", lang),
-    );
-    html_shell(
-        &format!(
-            "{BRAND} · {} · {}",
-            i18n::diag_title_mid(diag_level, lang),
-            target["service"].as_str().unwrap_or("")
+    DiagnosisReportTemplate {
+        html_lang: lang.html_lang(),
+        title: format!(
+            "{BRAND} · {} · {service}",
+            i18n::diag_title_mid(diag_level, lang)
         ),
-        &body,
-        lang,
-    )
+        brand: BRAND,
+        level_label: i18n::diag_level_label(diag_level, lang),
+        verdict_tone: v_tone,
+        verdict_label: v_label,
+        service,
+        scenario: diagnosis["scenario"].as_str().unwrap_or("").to_string(),
+        subline_html: subline,
+        hero,
+        kpi_cards_html: cards,
+        params_heading: i18n::rpt("diag_params_h", lang),
+        runtime_params,
+        l3_html,
+        l2_html,
+        breakdown_html,
+        by_step_html,
+        trace_html,
+        layer_html,
+        tuning_heading: i18n::rpt("diag_tuning_h", lang),
+        tuning_sub: i18n::rpt("diag_tuning_sub", lang),
+        tuning_target_lbl: i18n::rpt("tuning_target_lbl", lang),
+        tuning_ev_lbl: i18n::rpt("tuning_ev_lbl", lang),
+        tuning_knobs_lbl: i18n::rpt("tuning_knobs_lbl", lang),
+        tuning_guard_lbl: i18n::rpt("tuning_guard_lbl", lang),
+        tuning_cards,
+        retest_heading: i18n::rpt("retest_heading", lang),
+        action_card_cls,
+        actions,
+        charts_html,
+        appendix_open,
+        appendix_summary: i18n::rpt_appendix_summary(ces.len(), gaps.len(), hyps.len(), lang),
+        appendix_toggle: i18n::rpt("app_toggle", lang),
+        app_ce_h: i18n::rpt("app_ce_h", lang),
+        app_ce_cols_html: i18n::rpt("app_ce_cols", lang),
+        app_ce_empty_html: i18n::rpt("app_ce_empty", lang),
+        counterexamples,
+        gaps_note_html: gaps_note,
+        app_hyp_h: i18n::rpt("app_hyp_h", lang),
+        app_hyp_empty_html: i18n::rpt("app_hyp_empty", lang),
+        hypotheses,
+        footer_note: i18n::rpt("diag_footer", lang),
+        footer_meta,
+    }
+    .render()
+    .expect("Diagnosis askama template rendering must not fail")
 }
 
 pub fn render_comparison(comparison: &Value) -> String {
@@ -2316,7 +2377,7 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
         }
     }
 
-    let mut delta_rows = String::new();
+    let mut deltas = Vec::new();
     for key in DELTA_KEYS {
         let Some(item) = comparison["deltas"].get(key) else {
             continue;
@@ -2334,47 +2395,42 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
             None => "—".into(),
         };
         let st = item["status"].as_str().unwrap_or("");
-        let tone = match st {
+        let status_tone = match st {
             "improved" => "ok",
             "regressed" => "bad",
             "not_evaluated" => "warn",
             _ => "",
         };
-        delta_rows.push_str(&format!(
-            r#"<tr><td>{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td>{}</td></tr>"#,
-            escape_html(i18n::delta_label(key, lang)),
-            fmt_val(&item["baseline"]),
-            fmt_val(&item["candidate"]),
-            escape_html(&delta),
-            escape_html(&ratio),
-            badge(st, tone),
-        ));
+        deltas.push(CompareDeltaRow {
+            label: i18n::delta_label(key, lang),
+            baseline: fmt_val(&item["baseline"]),
+            candidate: fmt_val(&item["candidate"]),
+            delta,
+            ratio,
+            status: st.to_string(),
+            status_tone,
+        });
     }
 
-    let imp_html: String = match comparison["improvements"].as_array() {
-        Some(imps) if !imps.is_empty() => imps
-            .iter()
-            .map(|i| {
-                format!(
-                    "<li><strong>{}</strong>: {}</li>",
-                    escape_html(i["code"].as_str().unwrap_or("")),
-                    escape_html(i["message"].as_str().unwrap_or("")),
-                )
-            })
-            .collect(),
-        _ => i18n::rpt("cmp_imp_empty", lang).into(),
-    };
+    let improvements: Vec<CompareListItem> = comparison["improvements"]
+        .as_array()
+        .map(|imps| {
+            imps.iter()
+                .map(|i| CompareListItem {
+                    code: i["code"].as_str().unwrap_or("").to_string(),
+                    message: i["message"].as_str().unwrap_or("").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-    let retest_html: String = comparison["retest_plan"]
+    let retest_items: Vec<CompareRetestItem> = comparison["retest_plan"]
         .as_array()
         .map(|a| {
             a.iter()
-                .map(|r| {
-                    format!(
-                        "<li><strong>{}</strong>: {}</li>",
-                        escape_html(r["action"].as_str().unwrap_or("")),
-                        escape_html(r["reason"].as_str().unwrap_or("")),
-                    )
+                .map(|r| CompareRetestItem {
+                    action: r["action"].as_str().unwrap_or("").to_string(),
+                    reason: r["reason"].as_str().unwrap_or("").to_string(),
                 })
                 .collect()
         })
@@ -2399,64 +2455,78 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
         .get("level")
         .and_then(|v| v.as_str())
         .map(|s| if s == "L1.5" { "L1" } else { s })
-        .unwrap_or("L1");
+        .unwrap_or("L1")
+        .to_string();
 
-    let param_section = match comparison
+    let param_changes: Vec<ParamChangeRow<'static>> = comparison
         .get("parameter_changes")
         .and_then(|v| v.as_array())
-    {
-        Some(pchanges) if !pchanges.is_empty() => {
-            let mut rows = String::new();
-            for item in pchanges {
-                let st = item["status"].as_str().unwrap_or("unchanged");
-                let (st_lbl, st_tone) = match st {
-                    "changed" => (i18n::rpt("param_changed", lang), "warn"),
-                    "added" => (i18n::rpt("param_added", lang), "ok"),
-                    "removed" => (i18n::rpt("param_removed", lang), "bad"),
-                    _ => (i18n::rpt("param_unchanged", lang), ""),
-                };
-                rows.push_str(&format!(
-                    r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
-                    escape_html(item["key"].as_str().unwrap_or("")),
-                    escape_html(item["baseline"].as_str().unwrap_or("—")),
-                    escape_html(item["candidate"].as_str().unwrap_or("—")),
-                    badge(st_lbl, st_tone),
-                ));
-            }
-            format!(
-                r#"<h2>{}</h2><div class="pane"><table><thead>{}</thead><tbody>{rows}</tbody></table></div>"#,
-                escape_html(i18n::rpt("cmp_param_h", lang)),
-                i18n::rpt("cmp_param_cols", lang),
-            )
-        }
-        _ => String::new(),
-    };
+        .map(|pchanges| {
+            pchanges
+                .iter()
+                .map(|item| {
+                    let st = item["status"].as_str().unwrap_or("unchanged");
+                    let (status_label, status_tone) = match st {
+                        "changed" => (i18n::rpt("param_changed", lang), "warn"),
+                        "added" => (i18n::rpt("param_added", lang), "ok"),
+                        "removed" => (i18n::rpt("param_removed", lang), "bad"),
+                        _ => (i18n::rpt("param_unchanged", lang), ""),
+                    };
+                    ParamChangeRow {
+                        key: item["key"].as_str().unwrap_or("").to_string(),
+                        baseline: item["baseline"].as_str().unwrap_or("—").to_string(),
+                        candidate: item["candidate"].as_str().unwrap_or("—").to_string(),
+                        status_tone,
+                        status_label,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-    let body = format!(
-        r#"<header><div class="line"><div><b class="brand">{BRAND}</b> / {} · {}</div>{}</div><h1>{} · {} → {}</h1>{subline}</header>{banner}{caveat_box}<h2>{}</h2><div class="pane"><table><thead>{}</thead><tbody>{dim_rows}</tbody></table></div>{param_section}<h2>{}</h2>{ref_note}<div class="pane"><table><thead>{}</thead><tbody>{delta_rows}</tbody></table></div><h2>{}</h2><div class="pane"><ul class="clean">{imp_html}</ul></div><h2>{}</h2><div class="pane"><ul class="clean">{retest_html}</ul></div><footer>{}<br><span class="brand">{BRAND}</span> · {}</footer>"#,
-        escape_html(cmp_level),
-        escape_html(kind_label),
-        badge(v_label, v_tone),
-        escape_html(base["target"]["service"].as_str().unwrap_or("")),
-        escape_html(base["target"]["revision"].as_str().unwrap_or("")),
-        escape_html(cand["target"]["revision"].as_str().unwrap_or("")),
-        i18n::rpt("cmp_dim_h", lang),
-        i18n::rpt("cmp_dim_cols", lang),
-        i18n::rpt("cmp_delta_h", lang),
-        i18n::rpt("cmp_delta_cols", lang),
-        i18n::rpt("cmp_imp_h", lang),
-        i18n::rpt("cmp_retest_h", lang),
-        i18n::rpt("cmp_footer", lang),
-        escape_html(cmp_level),
-    );
-    html_shell(
-        &format!(
-            "{BRAND} · {} {} · {}",
+    let service = base["target"]["service"].as_str().unwrap_or("").to_string();
+
+    ComparisonReportTemplate {
+        html_lang: lang.html_lang(),
+        title: format!(
+            "{BRAND} · {} {} · {service}",
             cmp_level,
-            i18n::rpt("cmp_title_mid", lang),
-            base["target"]["service"].as_str().unwrap_or("")
+            i18n::rpt("cmp_title_mid", lang)
         ),
-        &body,
-        lang,
-    )
+        brand: BRAND,
+        cmp_level,
+        kind_label,
+        verdict_tone: v_tone,
+        verdict_label: v_label,
+        service,
+        base_rev: base["target"]["revision"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+        cand_rev: cand["target"]["revision"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+        subline_html: subline,
+        banner_html: banner,
+        caveat_html: caveat_box,
+        dim_heading: i18n::rpt("cmp_dim_h", lang),
+        dim_cols_html: i18n::rpt("cmp_dim_cols", lang),
+        dim_rows_html: dim_rows,
+        param_heading: i18n::rpt("cmp_param_h", lang),
+        param_cols_html: i18n::rpt("cmp_param_cols", lang),
+        param_changes,
+        delta_heading: i18n::rpt("cmp_delta_h", lang),
+        ref_note_html: ref_note,
+        delta_cols_html: i18n::rpt("cmp_delta_cols", lang),
+        deltas,
+        imp_heading: i18n::rpt("cmp_imp_h", lang),
+        imp_empty_html: i18n::rpt("cmp_imp_empty", lang),
+        improvements,
+        retest_heading: i18n::rpt("cmp_retest_h", lang),
+        retest_items,
+        footer_note: i18n::rpt("cmp_footer", lang),
+    }
+    .render()
+    .expect("Comparison askama template rendering must not fail")
 }

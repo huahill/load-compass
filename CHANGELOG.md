@@ -5,6 +5,10 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Compile-Time HTML Report Templates (`askama`)**
+  - Migrated top-level L0, L1–L3 diagnosis, and comparison HTML report layouts plus stylesheet from hardcoded string literals in `src/report.rs` into compile-time Askama templates (`templates/base.html`, `templates/report.css`, `templates/l0.html`, `templates/diagnosis.html`, `templates/comparison.html`), preserving the single standalone binary, zero-JS offline output, strict CSP, and automatic HTML escaping.
+
 ### Added
 - **Unified Parameter & Mechanism Tuning Levers (`tuning_recommendations`)**
   - Framework-agnostic diagnosis engine (`src/diagnosis.rs`) covering five universal capacity tuning levers across L1–L3: `concurrency_sizing` (Little's Law + resource headroom ceiling for async worker / consumer pools, with `hold` guardrails when DB pools/CPU/memory/locks are constrained), `connection_pool` (DB pool saturation & HTTP Keep-Alive reuse), `batching_and_caching` (distributed trace `N+1` & duplicate-call consolidation), `gateway_and_timeout` (Ingress/gateway queueing), and `runtime_and_quota` (CFS CPU throttling, container limits, and GC pauses).

@@ -1,0 +1,142 @@
+{% extends "base.html" %}
+{% block content %}
+<header>
+  <div class="line">
+    <div><b class="brand">{{ brand }}</b> / {{ level_label }}</div>
+    <span class="badge {{ verdict_tone }}">{{ verdict_label }}</span>
+  </div>
+  <h1>{{ service }} · {{ scenario }}</h1>
+  <small>{{ subline_html|safe }}</small>
+</header>
+
+<div class="hero {{ hero.tone }}">
+  <div class="hero-kicker">{{ hero.kicker }}</div>
+  <div class="hero-title">{{ hero.title }}</div>
+  <p class="hero-desc">{{ hero.desc_html|safe }}</p>
+  <div class="tri-grid">
+    <div class="tri-item">
+      <strong>{{ hero.q1 }}</strong>
+      <div class="tri-val {{ hero.can_hold_tone }}">{{ hero.can_hold_val }}</div>
+      <span>{{ hero.can_hold_desc }}</span>
+    </div>
+    <div class="tri-item">
+      <strong>{{ hero.q2 }}</strong>
+      <div class="tri-val {{ hero.scale_tone }}">{{ hero.scale_title }}</div>
+      <span>{{ hero.scale_desc }}</span>
+    </div>
+    <div class="tri-item">
+      <strong>{{ hero.q3 }}</strong>
+      <div class="tri-val">{{ hero.next_hdr }}</div>
+      <span>{{ hero.next_step }}</span>
+    </div>
+  </div>
+  {{ hero.note_html|safe }}
+</div>
+
+{{ kpi_cards_html|safe }}
+
+{% if !runtime_params.is_empty() %}
+<h2>{{ params_heading }}</h2>
+<div class="pane param-chips">
+  {% for p in runtime_params %}
+  <span class="badge param-chip"><code>{{ p.key }}</code> = <strong>{{ p.value }}</strong></span>
+  {% endfor %}
+</div>
+{% endif %}
+
+{{ l3_html|safe }}
+{{ l2_html|safe }}
+{{ breakdown_html|safe }}
+{{ by_step_html|safe }}
+{{ trace_html|safe }}
+{{ layer_html|safe }}
+
+{% if !tuning_cards.is_empty() %}
+<h2>{{ tuning_heading }} <small>{{ tuning_sub }}</small></h2>
+<div class="layers-grid">
+  {% for card in tuning_cards %}
+  <div class="layer-card {{ card.card_cls }}">
+    <div class="layer-head">
+      <div class="layer-title"><span class="layer-num">{{ loop.index }}</span>{{ card.title }}</div>
+      <span class="badge {{ card.dir_tone }}">{{ card.dir_label }}</span>
+    </div>
+    <p class="layer-summary">{{ card.summary_html|safe }}</p>
+    {% if !card.target_txt.is_empty() %}
+    <div class="layer-ev"><strong>{{ tuning_target_lbl }}</strong>: {{ card.target_txt }}</div>
+    {% endif %}
+    {% if !card.evidence_txt.is_empty() %}
+    <div class="layer-ev"><strong>{{ tuning_ev_lbl }}</strong>: {{ card.evidence_txt }}</div>
+    {% endif %}
+    {% if !card.knobs.is_empty() %}
+    <div class="layer-ev"><strong>{{ tuning_knobs_lbl }}</strong>: {{ card.knobs }}</div>
+    {% endif %}
+    {% if !card.guardrails_html.is_empty() %}
+    <div class="layer-ev"><strong>{{ tuning_guard_lbl }}</strong>: {{ card.guardrails_html|safe }}</div>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+<h2>{{ retest_heading }}</h2>
+<div class="{{ action_card_cls }}">
+  <ol class="action-list">
+    {% for act in actions %}
+    <li class="{{ act.item_cls }}">
+      <span class="action-num">{{ loop.index }}</span>
+      <div class="action-body">
+        <div class="action-title">
+          <span>{{ act.title }}</span>
+          <span class="badge {{ act.tag_tone }}">{{ act.tag_label }}</span>
+        </div>
+        <div class="action-desc">{{ act.desc_html|safe }}</div>
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+</div>
+
+{{ charts_html|safe }}
+
+<details class="appendix"{% if appendix_open %} open{% endif %}>
+  <summary>
+    <span>{{ appendix_summary }}</span>
+    <small>{{ appendix_toggle }}</small>
+  </summary>
+  <h3>{{ app_ce_h }}</h3>
+  <div class="pane">
+    <table class="wrap">
+      <thead>{{ app_ce_cols_html|safe }}</thead>
+      <tbody>
+        {% if counterexamples.is_empty() %}
+        {{ app_ce_empty_html|safe }}
+        {% else %}
+        {% for ce in counterexamples %}
+        <tr>
+          <td><code>{{ ce.code }}</code></td>
+          <td><span class="badge {{ ce.sev_tone }}">{{ ce.sev_label }}</span></td>
+          <td>{{ ce.message }}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+  {{ gaps_note_html|safe }}
+  <h3>{{ app_hyp_h }}</h3>
+  <ul class="clean">
+    {% if hypotheses.is_empty() %}
+    {{ app_hyp_empty_html|safe }}
+    {% else %}
+    {% for h in hypotheses %}
+    <li><strong>{{ h.label }}</strong> ({{ h.confidence }}): {{ h.summary_html|safe }}</li>
+    {% endfor %}
+    {% endif %}
+  </ul>
+</details>
+
+<footer>
+  {{ footer_note }}<br>
+  <span class="brand">{{ brand }}</span> · {{ footer_meta }}
+</footer>
+{% endblock %}

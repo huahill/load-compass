@@ -24,6 +24,7 @@ name = "loadcompass"
 path = "src/bin/loadcompass.rs"
 
 [dependencies]
+askama = "0.12"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
