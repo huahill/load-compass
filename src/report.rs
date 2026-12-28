@@ -1160,6 +1160,32 @@ fn render_l2_lifecycle_panel(facts: &Value, lang: Lang) -> String {
         String::new()
     };
 
+    let worker_card = if let Some(ws) = wl.get("worker_concurrency").filter(|v| v.is_object()) {
+        let st = ws["status"].as_str().unwrap_or("healthy");
+        let (st_txt, st_tone, cls) = i18n::rpt_l2_worker_meta(st, lang);
+        let detail = i18n::rpt_l2_worker_detail(
+            st,
+            ws["observed_inflight_per_replica"].as_f64().unwrap_or(0.0),
+            ws["queue_amplification_ratio"].as_f64(),
+            ws["replicas"].as_i64().unwrap_or(1),
+            ws["recommended_per_replica"].as_i64(),
+            ws["recommended_min_per_replica"].as_i64(),
+            ws["recommended_max_per_replica"].as_i64(),
+            ws["recommended_total"].as_i64(),
+            ws["limiting_resource"].as_str().unwrap_or("unobserved"),
+            ws["headroom_summary"].as_str().unwrap_or("—"),
+            lang,
+        );
+        format!(
+            r#"<div class="layer-card {cls}" style="margin-top:12px"><div class="layer-head"><div class="layer-title"><span class="layer-num">5</span>{}</div>{}</div><p class="layer-summary">{}</p></div>"#,
+            escape_html(i18n::rpt_l2_worker_title(lang)),
+            badge(st_txt, st_tone),
+            escape_html(&detail),
+        )
+    } else {
+        String::new()
+    };
+
     let cards = format!(
         "{}{}{}{}",
         stage_card(1, i18n::rpt("l2_s1", lang), probe_passed, &probe_detail),
@@ -1173,8 +1199,132 @@ fn render_l2_lifecycle_panel(facts: &Value, lang: Lang) -> String {
         ),
     );
     format!(
-        r#"<h2>{}</h2><div class="layers-grid">{cards}</div>{mock_warn}{dep_table}"#,
+        r#"<h2>{}</h2><div class="layers-grid">{cards}</div>{worker_card}{mock_warn}{dep_table}"#,
         i18n::rpt("l2_heading", lang)
+    )
+}
+
+fn render_runtime_params_panel(facts: &Value, lang: Lang) -> String {
+    let Some(obj) = facts.get("runtime_params").and_then(|v| v.as_object()) else {
+        return String::new();
+    };
+    if obj.is_empty() {
+        return String::new();
+    }
+    let chips: String = obj
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                r#"<span class="badge" style="margin:3px 6px 3px 0;font-weight:500"><code>{}</code> = <strong>{}</strong></span>"#,
+                escape_html(k),
+                escape_html(v.as_str().unwrap_or("")),
+            )
+        })
+        .collect();
+    format!(
+        r#"<h2>{}</h2><div class="pane" style="padding:12px 16px;display:flex;flex-wrap:wrap;align-items:center">{chips}</div>"#,
+        escape_html(i18n::rpt("diag_params_h", lang)),
+    )
+}
+
+fn render_tuning_panel(diagnosis: &Value, lang: Lang) -> String {
+    let Some(items) = diagnosis
+        .get("tuning_recommendations")
+        .and_then(|v| v.as_array())
+    else {
+        return String::new();
+    };
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut cards = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        let cat = item["category"].as_str().unwrap_or("");
+        let dir = item["direction"].as_str().unwrap_or("optimize");
+        let (dir_lbl, dir_tone) = i18n::tuning_direction_meta(dir, lang);
+        let cls = if dir == "hold" { "suspect" } else { "unknown" };
+        let title = i18n::tuning_category_label(cat, lang);
+        let summary = item["summary"].as_str().unwrap_or("");
+        let knobs = item["typical_knobs"].as_str().unwrap_or("");
+        let guardrails = item["guardrails"].as_str().unwrap_or("");
+        let ev_txt: String = item["evidence"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+            .unwrap_or_default();
+        let target_html = if let Some(sv) = item.get("suggested_value").filter(|v| v.is_object()) {
+            if let Some(per_r) = sv.get("per_replica").and_then(|v| v.as_i64()) {
+                let range_txt = sv
+                    .get("range_per_replica")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() == 2)
+                    .and_then(|a| {
+                        let lo = a[0].as_i64().unwrap_or(per_r);
+                        let hi = a[1].as_i64().unwrap_or(per_r);
+                        if lo == hi {
+                            None
+                        } else {
+                            Some(format!("{lo}–{hi}"))
+                        }
+                    })
+                    .unwrap_or_default();
+                let total = sv.get("total").and_then(|v| v.as_i64()).unwrap_or(per_r);
+                let reps = sv.get("replicas").and_then(|v| v.as_i64()).unwrap_or(1);
+                let val_txt = i18n::rpt_tuning_target_val(per_r, &range_txt, total, reps, lang);
+                format!(
+                    r#"<div class="layer-ev"><strong>{}</strong>: {}</div>"#,
+                    escape_html(i18n::rpt("tuning_target_lbl", lang)),
+                    escape_html(&val_txt),
+                )
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let ev_html = if !ev_txt.is_empty() {
+            format!(
+                r#"<div class="layer-ev"><strong>{}</strong>: {}</div>"#,
+                escape_html(i18n::rpt("tuning_ev_lbl", lang)),
+                escape_html(&ev_txt),
+            )
+        } else {
+            String::new()
+        };
+        let knobs_html = if !knobs.is_empty() {
+            format!(
+                r#"<div class="layer-ev"><strong>{}</strong>: {}</div>"#,
+                escape_html(i18n::rpt("tuning_knobs_lbl", lang)),
+                escape_html(knobs),
+            )
+        } else {
+            String::new()
+        };
+        let guard_html = if !guardrails.is_empty() {
+            format!(
+                r#"<div class="layer-ev"><strong>{}</strong>: {}</div>"#,
+                escape_html(i18n::rpt("tuning_guard_lbl", lang)),
+                render_inline_code_html(guardrails),
+            )
+        } else {
+            String::new()
+        };
+        cards.push_str(&format!(
+            r#"<div class="layer-card {cls}"><div class="layer-head"><div class="layer-title"><span class="layer-num">{}</span>{}</div>{}</div><p class="layer-summary">{}</p>{target_html}{ev_html}{knobs_html}{guard_html}</div>"#,
+            idx + 1,
+            escape_html(title),
+            badge(dir_lbl, dir_tone),
+            render_inline_code_html(summary),
+        ));
+    }
+    format!(
+        r#"<h2>{} <small>{}</small></h2><div class="layers-grid">{cards}</div>"#,
+        escape_html(i18n::rpt("diag_tuning_h", lang)),
+        escape_html(i18n::rpt("diag_tuning_sub", lang)),
     )
 }
 
@@ -1786,6 +1936,8 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
     );
 
     let breakdown_html = render_latency_breakdown(facts, lang);
+    let params_html = render_runtime_params_panel(facts, lang);
+    let tuning_html = render_tuning_panel(diagnosis, lang);
     let l3_html = render_l3_chain_panel(facts, lang);
     let l2_html = render_l2_lifecycle_panel(facts, lang);
     let by_step_html = render_by_step_panel(facts, max_p95_limit, lang);
@@ -2026,7 +2178,7 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
         .unwrap_or("L1");
 
     let body = format!(
-        r#"<header><div class="line"><div><b class="brand">{BRAND}</b> / {}</div>{}</div><h1>{} · {}</h1><small>{subline}</small></header>{hero_html}{cards}{l3_html}{l2_html}{breakdown_html}{by_step_html}{trace_html}{layer_html}<h2>{}</h2><div class="{action_card_cls}"><ol class="action-list">{retest_items}</ol></div>{charts_html}{appendix_html}<footer>{}<br><span class="brand">{BRAND}</span> · {footer_meta}</footer>"#,
+        r#"<header><div class="line"><div><b class="brand">{BRAND}</b> / {}</div>{}</div><h1>{} · {}</h1><small>{subline}</small></header>{hero_html}{cards}{params_html}{l3_html}{l2_html}{breakdown_html}{by_step_html}{trace_html}{layer_html}{tuning_html}<h2>{}</h2><div class="{action_card_cls}"><ol class="action-list">{retest_items}</ol></div>{charts_html}{appendix_html}<footer>{}<br><span class="brand">{BRAND}</span> · {footer_meta}</footer>"#,
         i18n::diag_level_label(diag_level, lang),
         badge(v_label, v_tone),
         escape_html(target["service"].as_str().unwrap_or("")),
@@ -2249,8 +2401,39 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
         .map(|s| if s == "L1.5" { "L1" } else { s })
         .unwrap_or("L1");
 
+    let param_section = match comparison
+        .get("parameter_changes")
+        .and_then(|v| v.as_array())
+    {
+        Some(pchanges) if !pchanges.is_empty() => {
+            let mut rows = String::new();
+            for item in pchanges {
+                let st = item["status"].as_str().unwrap_or("unchanged");
+                let (st_lbl, st_tone) = match st {
+                    "changed" => (i18n::rpt("param_changed", lang), "warn"),
+                    "added" => (i18n::rpt("param_added", lang), "ok"),
+                    "removed" => (i18n::rpt("param_removed", lang), "bad"),
+                    _ => (i18n::rpt("param_unchanged", lang), ""),
+                };
+                rows.push_str(&format!(
+                    r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
+                    escape_html(item["key"].as_str().unwrap_or("")),
+                    escape_html(item["baseline"].as_str().unwrap_or("—")),
+                    escape_html(item["candidate"].as_str().unwrap_or("—")),
+                    badge(st_lbl, st_tone),
+                ));
+            }
+            format!(
+                r#"<h2>{}</h2><div class="pane"><table><thead>{}</thead><tbody>{rows}</tbody></table></div>"#,
+                escape_html(i18n::rpt("cmp_param_h", lang)),
+                i18n::rpt("cmp_param_cols", lang),
+            )
+        }
+        _ => String::new(),
+    };
+
     let body = format!(
-        r#"<header><div class="line"><div><b class="brand">{BRAND}</b> / {} · {}</div>{}</div><h1>{} · {} → {}</h1>{subline}</header>{banner}{caveat_box}<h2>{}</h2><div class="pane"><table><thead>{}</thead><tbody>{dim_rows}</tbody></table></div><h2>{}</h2>{ref_note}<div class="pane"><table><thead>{}</thead><tbody>{delta_rows}</tbody></table></div><h2>{}</h2><div class="pane"><ul class="clean">{imp_html}</ul></div><h2>{}</h2><div class="pane"><ul class="clean">{retest_html}</ul></div><footer>{}<br><span class="brand">{BRAND}</span> · {}</footer>"#,
+        r#"<header><div class="line"><div><b class="brand">{BRAND}</b> / {} · {}</div>{}</div><h1>{} · {} → {}</h1>{subline}</header>{banner}{caveat_box}<h2>{}</h2><div class="pane"><table><thead>{}</thead><tbody>{dim_rows}</tbody></table></div>{param_section}<h2>{}</h2>{ref_note}<div class="pane"><table><thead>{}</thead><tbody>{delta_rows}</tbody></table></div><h2>{}</h2><div class="pane"><ul class="clean">{imp_html}</ul></div><h2>{}</h2><div class="pane"><ul class="clean">{retest_html}</ul></div><footer>{}<br><span class="brand">{BRAND}</span> · {}</footer>"#,
         escape_html(cmp_level),
         escape_html(kind_label),
         badge(v_label, v_tone),

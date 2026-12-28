@@ -38,7 +38,7 @@ LoadCompass 生成的所有 HTML 报告均为**单文件离线文档**（零 Jav
 | 阶段 | 聚焦问题 | 核心能力 |
 | --- | --- | --- |
 | **L0 · 观测** | 现有负载资源基线 | 离线合成演示与导出分析（`demo`、`observe`）；授权只读采集 K8s 快照与 Prometheus 历史（`collect`），自动采集历史限额、CFS 限流、Pod 丢包、匿名化宿主机 CPU、JVM/HikariCP 信号，以及**多标准只读 HTTP 接口流量占比**（OpenTelemetry / Micrometer / 通用 Prometheus）。 |
-| **L1 · 只读压测** | 查询容量与六层诊断 | 离线安全审查（`plan`）、`LC_*` 运行时认证头（零凭据落盘）、确定性平滑加权多接口混合流量、内置原生 Rust 异步发压引擎（`run`，默认开启 HTTP/1.1 Keep-Alive 连接池与 W3C `traceparent` 链路头自动注入及慢请求 `trace_id` 采集，支持 `--no-keepalive` / `--no-trace-w3c`、微秒级阶段计时与实时自动熔断）、只读拉取 Tempo / Jaeger / Zipkin 分布式链路（`traces`）、六层排障 + 慢 SQL / 下游 RPC 逐 Span 与 N+1 定位（`diagnose --traces`）、零 JS 视觉焦点报告（`report`）及六维可比性回归对比（`compare`）。 |
+| **L1 · 只读压测** | 查询容量与六层诊断 | 离线安全审查（`plan`）、`LC_*` 运行时认证头（零凭据落盘）、确定性平滑加权多接口混合流量、内置原生 Rust 异步发压引擎（`run`，默认开启 HTTP/1.1 Keep-Alive 连接池与 W3C `traceparent` 链路头自动注入及慢请求 `trace_id` 采集，支持 `--no-keepalive` / `--no-trace-w3c`、`--param KEY=VALUE` 脱敏实验参数快照、微秒级阶段计时与实时自动熔断）、只读拉取 Tempo / Jaeger / Zipkin 分布式链路（`traces`）、六层排障 + 慢 SQL / 下游 RPC 逐 Span 与 N+1 定位 + 五大通用机制与参数调优杠杆（`diagnose --traces`）、零 JS 视觉焦点报告（`report`）及带调参变更对照的六维可比性回归对比（`compare`）。 |
 | **L2 · 隔离写入** | 写入与异步任务排空 | 显式 `level: "L2"` 六域隔离门禁（凭据/数据库/缓存/队列/定时任务/外部调用）、声明式请求体模板与响应提取、异步轮询与超时取消、发压前防误路由探针、`--max-terminal-failure-rate` 自动停测、优雅排空、自动清理与残留归零核验。 |
 | **L3 · 全链路** | 多服务协同逐跳定位 | 显式 `level: "L3"` 多服务拓扑门禁（要求 ≥2 个真实隔离服务，阻断共享/未知服务）、逐迭代 `X-LoadCompass-Trace` 关联头传播、发压前晚到回调探针、排空后逐跳追踪采集、端到端多色堆叠瓶颈定位（`CHAIN_HOP_BOTTLENECK`）及模拟边界/环境差异披露。 |
 

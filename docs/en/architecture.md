@@ -27,8 +27,8 @@ flowchart LR
 | L1–L3 Plan Safety Review | `src/planning.rs` | Zero network/subprocess during review, `LC_*` env-only headers, L2/L3 isolation & topology gates |
 | Native Load Engine & Guards | `src/engine.rs` | Built-in `tokio` + `hyper` + `native-tls` constant-arrival-rate engine, Keep-Alive pooling, W3C `traceparent` injection & slow `trace_id` capture, microsecond HTTP phase timing, real-time stop guards, misrouting/late-callback probes, drain, cleanup & residue check |
 | Distributed Trace Aggregation | `src/tracing.rs` | Read-only K8s API Service Proxy or direct HTTP/HTTPS query for Tempo (OTLP JSON), Jaeger, and Zipkin v2; sanitized SQL/RPC span aggregation and `N+1` loop detection |
-| Offline Diagnosis | `src/diagnosis.rs` | Pure offline 4-layer accounting, 6-layer elimination audit, internal Span bottleneck attribution (`TRACE_SPAN_BOTTLENECK`), L2 submit/terminal split, L3 hop bottleneck attribution |
-| Report, Regression & i18n | `src/report.rs`, `src/regression.rs`, `src/i18n.rs` | Single-file zero-JS CSP-locked HTML, HTML-escaped, 6-dimension comparability gate, centralized `--lang en\|zh` localization |
+| Offline Diagnosis | `src/diagnosis.rs` | Pure offline 4-layer accounting, 6-layer elimination audit, internal Span bottleneck attribution (`TRACE_SPAN_BOTTLENECK`), 5-lever framework-agnostic `tuning_recommendations`, sanitized `--param` experiment snapshots, L2 submit/terminal split, L3 hop bottleneck attribution |
+| Report, Regression & i18n | `src/report.rs`, `src/regression.rs`, `src/i18n.rs` | Single-file zero-JS CSP-locked HTML, HTML-escaped, 6-dimension comparability gate, `parameter_changes` tuning diff, centralized `--lang en\|zh` localization |
 
 ## Multi-Language & Observability Principle
 

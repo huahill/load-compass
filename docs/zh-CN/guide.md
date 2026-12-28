@@ -147,7 +147,9 @@ lc collect \
 
 ---
 
-## 6. 诊断结论与可比性口径
+## 6. 诊断结论、通用调优杠杆与可比性口径
 
 - **四类结论**：`verified_lower_bound`（已验证稳定容量下界）、`threshold_breached`（突破 SLO 或生命周期阈值）、`invalid_measurement`（发压机饱和、并发触顶或安全探针未通过）、`inconclusive`（服务端时序或稳态窗覆盖不足）。
+- **通用机制与参数调优杠杆（`tuning_recommendations`）**：`lc diagnose` 与 `lc report` 不绑定任何特定框架配置名，基于压测、运行时与链路证据自动归类输出五大通用调优杠杆（`concurrency_sizing` 并发度/消费槽位、`connection_pool` 连接池与 Keep-Alive、`batching_and_caching` 批处理/并行/缓存、`gateway_and_timeout` 入口队列与超时、`runtime_and_quota` 容器配额与运行时）。当 L2/L3 异步任务出现本地排队且底层资源仍有余量时，自动结合 Little's Law 与 70% 资源安全上限给出单副本推荐并发区间与停调红线；若底层资源已饱和，则显式发出“暂勿调大并发度”的反向护栏建议。
+- **自定义实验参数快照与对比（`--param KEY=VALUE`）**：在 `lc run` 或 `lc diagnose` 中可重复传入脱敏的 `--param KEY=VALUE`（例如 `--param worker_capacity=12 --param db_pool_max=20`；自动拒绝 `password` / `token` / `secret` / `auth` 等敏感键名），用于记录任意项目特有机制的参数快照；`lc compare` 会自动输出 `parameter_changes` 调参变更对照表且不阻断六维可比性。
 - **六维可比性门禁（`lc compare`）**：核验 `scenario_and_load`（含级别、混合权重与 L3 拓扑）、`revision`、`quota_and_replicas`、`data_scale`（未声明默认阻断，两侧均缺失时可经 `--allow-unverified-scale` 降级提示）、`sampling` 与 `dependencies`。

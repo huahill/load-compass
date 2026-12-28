@@ -3,7 +3,7 @@
 use crate::i18n::{self, Lang};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -1255,6 +1255,34 @@ pub fn compare_diagnoses_with_lang(
         format!("{b_lvl}→{c_lvl}")
     };
 
+    let base_params = extract_runtime_params(&base);
+    let cand_params = extract_runtime_params(&cand);
+    let mut param_keys: BTreeSet<&String> = BTreeSet::new();
+    for k in base_params.keys() {
+        param_keys.insert(k);
+    }
+    for k in cand_params.keys() {
+        param_keys.insert(k);
+    }
+    let mut parameter_changes = Vec::new();
+    for k in param_keys {
+        let bv = base_params.get(k);
+        let cv = cand_params.get(k);
+        let status = match (bv, cv) {
+            (Some(a), Some(b)) if a == b => "unchanged",
+            (Some(_), Some(_)) => "changed",
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            (None, None) => continue,
+        };
+        parameter_changes.push(json!({
+            "key": k,
+            "baseline": bv.cloned().map(Value::String).unwrap_or(Value::Null),
+            "candidate": cv.cloned().map(Value::String).unwrap_or(Value::Null),
+            "status": status,
+        }));
+    }
+
     Ok(json!({
         "schema": 1,
         "level": cmp_level,
@@ -1282,11 +1310,27 @@ pub fn compare_diagnoses_with_lang(
             "blocking": blocking,
             "caveats": caveats,
         },
+        "parameter_changes": parameter_changes,
         "deltas": Value::Object(deltas),
         "regressions": regressions,
         "improvements": improvements,
         "retest_plan": retest_plan,
     }))
+}
+
+fn extract_runtime_params(diag: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = diag
+        .pointer("/facts/runtime_params")
+        .and_then(|v| v.as_object())
+    {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    out
 }
 
 pub fn fmt_signed_delta(val: f64) -> String {
@@ -1378,6 +1422,25 @@ pub fn comparison_markdown_lang(result: &Value, lang: Lang) -> String {
                     item["code"].as_str().unwrap_or(""),
                     item["dimension"].as_str().unwrap_or(""),
                     item["message"].as_str().unwrap_or(""),
+                ));
+            }
+        }
+    }
+
+    if let Some(pchanges) = result.get("parameter_changes").and_then(|v| v.as_array()) {
+        if !pchanges.is_empty() {
+            lines.push(String::new());
+            lines.push(i18n::cmp_md_str("h_params", lang).into());
+            lines.push(String::new());
+            lines.push(i18n::cmp_md_str("param_hdr", lang).into());
+            lines.push("| --- | --- | --- | --- |".into());
+            for item in pchanges {
+                lines.push(format!(
+                    "| `{}` | {} | {} | `{}` |",
+                    item["key"].as_str().unwrap_or(""),
+                    item["baseline"].as_str().unwrap_or("—"),
+                    item["candidate"].as_str().unwrap_or("—"),
+                    item["status"].as_str().unwrap_or(""),
                 ));
             }
         }

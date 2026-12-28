@@ -1,8 +1,11 @@
 //! Command-line interface for LoadCompass (`lc` / `loadcompass`).
 
 use crate::cluster::{self, CollectArgs};
-use crate::diagnosis::{diagnose_run_with_traces_and_lang, diagnosis_markdown_lang};
-use crate::engine::{load_execution_plan, required_env_headers, run_execution, RunPolicy};
+use crate::diagnosis::{diagnose_run_with_options, diagnosis_markdown_lang, DiagnoseOptions};
+use crate::engine::{
+    collect_runtime_params, load_execution_plan, required_env_headers, run_execution,
+    validate_runtime_param, RunPolicy,
+};
 use crate::i18n::{resolve_lang, Lang};
 use crate::observations::{
     analyze_l0, demo_data, history_from_dir, read_json, snapshot_from_dir, validate_config,
@@ -163,6 +166,9 @@ enum Commands {
         /// Disable automatic W3C traceparent header injection and slow trace_id capture
         #[arg(long = "no-trace-w3c")]
         no_trace_w3c: bool,
+        /// Optional sanitized experiment parameters (repeatable KEY=VALUE, e.g. --param worker_capacity=12)
+        #[arg(long = "param", value_parser = validate_runtime_param)]
+        params: Vec<(String, String)>,
         /// New output directory (refuses existing paths)
         #[arg(long)]
         out: PathBuf,
@@ -217,6 +223,9 @@ enum Commands {
         /// Optional collected traces.json from `lc traces` (for SQL / downstream RPC span attribution)
         #[arg(long)]
         traces: Option<PathBuf>,
+        /// Optional sanitized experiment parameters (repeatable KEY=VALUE; merges with execution.json)
+        #[arg(long = "param", value_parser = validate_runtime_param)]
+        params: Vec<(String, String)>,
         /// New output directory (refuses existing paths)
         #[arg(long)]
         out: PathBuf,
@@ -516,11 +525,16 @@ where
             poll_interval,
             no_keepalive,
             no_trace_w3c,
+            params,
             out,
         } => {
             if let Err(m) = ensure_new_out_dir(&out) {
                 return cli_err(m);
             }
+            let runtime_params = match collect_runtime_params(&params) {
+                Ok(m) => m,
+                Err(e) => return cli_err(&e),
+            };
             let execution = match load_execution_plan(
                 &plan,
                 &scenario,
@@ -569,6 +583,7 @@ where
                 min_latency_samples: 20,
                 keep_alive: !no_keepalive,
                 trace_w3c: !no_trace_w3c,
+                runtime_params,
             };
 
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -650,19 +665,25 @@ where
             dependencies,
             criteria,
             traces,
+            params,
             out,
         } => {
             if let Err(m) = ensure_new_out_dir(&out) {
                 return cli_err(m);
             }
-            let result = match diagnose_run_with_traces_and_lang(
-                &execution,
-                service.as_deref(),
-                dependencies.as_deref(),
-                criteria.as_deref(),
-                traces.as_deref(),
+            let runtime_params = match collect_runtime_params(&params) {
+                Ok(m) => m,
+                Err(e) => return cli_err(&e),
+            };
+            let opts = DiagnoseOptions {
+                service_path: service.as_deref(),
+                dependencies_path: dependencies.as_deref(),
+                criteria_path: criteria.as_deref(),
+                traces_path: traces.as_deref(),
+                runtime_params: &runtime_params,
                 lang,
-            ) {
+            };
+            let result = match diagnose_run_with_options(&execution, &opts) {
                 Ok(v) => v,
                 Err(_) => {
                     return cli_err(

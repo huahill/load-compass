@@ -2400,3 +2400,335 @@ fn w3c_traceparent_injection_tempo_jaeger_zipkin_parsing_and_diagnose_report_e2e
     assert_safe_html(&html_nt);
     assert!(html_nt.contains("lc traces --execution execution.json"));
 }
+
+#[test]
+fn tuning_levers_and_runtime_params_compare_diff_e2e() {
+    let tmp = TempDir::new("tuning-levers");
+
+    // Build a synthetic L2 execution + service pair with async backlog & healthy resource headroom.
+    let start_ts = 1_700_000_100i64;
+    let end_ts = start_ts + 30;
+    let mut buckets = Vec::new();
+    for i in 0..30 {
+        let ts = start_ts + i;
+        buckets.push(json!({
+            "ts": ts,
+            "iterations": 2,
+            "dropped_iterations": 0,
+            "requests": 2,
+            "http_failed": 0,
+            "business_ok_requests": 2,
+            "business_failed_requests": 0,
+            "business_ok_iterations": 2,
+            "business_failed_iterations": 0,
+            "peak_vus": 6,
+            "latency_ms": {"observed": 2, "p50": 80.0, "p95": 160.0, "p99": 160.0, "max": 160.0}
+        }));
+    }
+    let metrics_doc = json!({
+        "schema": 1,
+        "run": "11111111222222223333333344444455",
+        "bucket_seconds": 1,
+        "started_unix": start_ts,
+        "ended_unix": end_ts,
+        "units": {"latency_ms": "ms", "cpu_ratio": "ratio_0_1", "memory_ratio": "ratio_0_1"},
+        "buckets": buckets,
+        "generator_headroom": {
+            "source": "synthetic",
+            "samples": [{"ts": start_ts + 10, "cpu_ratio": 0.2, "memory_ratio": 0.3}]
+        }
+    });
+    let base_dir = tmp.path().join("exec-base");
+    fs::create_dir_all(&base_dir).unwrap();
+    fs::write(
+        base_dir.join("metrics.json"),
+        serde_json::to_string_pretty(&metrics_doc).unwrap(),
+    )
+    .unwrap();
+    let exec_doc = json!({
+        "schema": 1,
+        "level": "L2",
+        "run": "11111111222222223333333344444455",
+        "target": {"service": "order-async", "environment": "staging", "revision": "rev-1"},
+        "scenario": "create-order",
+        "base_url": "http://127.0.0.1:8787",
+        "status": "passed",
+        "reason": "process_exit",
+        "exit_code": 0,
+        "load": {
+            "iterations_per_second": 3,
+            "requests_per_iteration": 1,
+            "duration_seconds": 30,
+            "iterations": 90,
+            "request_count": 90,
+            "max_total_requests": 100,
+            "max_concurrency": 20,
+            "retries": 0,
+            "redirects": 0
+        },
+        "steps": [
+            {"name": "create-order", "method": "POST", "path": "/api/orders", "effect": "write", "assertions": [{"kind": "status", "equals": 202}]}
+        ],
+        "window": {
+            "started_at": "2025-01-01T00:00:00+00:00",
+            "ended_at": "2025-01-01T00:00:30+00:00",
+            "started_unix": start_ts,
+            "ended_unix": end_ts,
+            "actual_duration_seconds": 30.0
+        },
+        "metrics_file": "metrics.json",
+        "summary": {
+            "planned_iterations": 90,
+            "completed_iterations": 60,
+            "dropped_iterations": 0,
+            "planned_requests": 90,
+            "actual_requests": 60,
+            "http_failed_requests": 0,
+            "business_ok_requests": 60,
+            "business_failed_requests": 0,
+            "business_ok_iterations": 54,
+            "business_failed_iterations": 6,
+            "peak_vus": 6,
+            "latency_ms": {"observed": 60, "p50": 80.0, "p95": 160.0, "p99": 180.0, "max": 195.0},
+            "l2_metrics": {
+                "submit_ok": 60,
+                "submit_failed": 0,
+                "submit_success_rate": 1.0,
+                "terminal_ok": 54,
+                "terminal_failed": 6,
+                "terminal_success_rate": 0.90,
+                "submit_latency_ms": {"observed": 60, "p50": 80.0, "p95": 160.0, "p99": 180.0, "max": 195.0},
+                "completion_latency_ms": {"observed": 60, "p50": 6000.0, "p95": 30000.0, "p99": 30500.0, "max": 31000.0}
+            }
+        },
+        "l2_lifecycle": {
+            "misrouting_probe": {"attempted": true, "passed": true, "status": 403, "expected_statuses": [400, 403]},
+            "drain": {"drained_cleanly": true, "drain_timeout_seconds": 45},
+            "cleanup": {"attempted": true, "passed": true, "status": 200, "duration_seconds": 0.2},
+            "residue_check": {"attempted": true, "passed": true, "status": 200, "remaining": 0},
+            "isolation_dependencies": {
+                "credentials": "isolated",
+                "database": "isolated",
+                "cache": "isolated",
+                "queue": "isolated",
+                "scheduler": "blocked",
+                "external_calls": "mock"
+            }
+        }
+    });
+    fs::write(
+        base_dir.join("execution.json"),
+        serde_json::to_string_pretty(&exec_doc).unwrap(),
+    )
+    .unwrap();
+
+    // Service summary with ample CPU (33%) & DB pool (45%, 0 pending) headroom
+    let mut cpu_vals = Vec::new();
+    let mut mem_vals = Vec::new();
+    let mut hikari_act = Vec::new();
+    let mut hikari_pend = Vec::new();
+    for step in 0..8 {
+        let ts = start_ts - 10 + step * 10;
+        let in_load = ts >= start_ts && ts <= end_ts;
+        cpu_vals.push(if in_load { 0.66 } else { 0.10 });
+        mem_vals.push(420.0);
+        hikari_act.push(if in_load { 0.45 } else { 0.05 });
+        hikari_pend.push(0.0);
+    }
+    let svc_headroom = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "source": "synthetic",
+        "target": {"service": "order-async", "environment": "staging", "revision": "rev-1"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 2.0, "memory": 1024.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": cpu_vals},
+            "memory": {"values": mem_vals}
+        },
+        "diagnostics": {
+            "app_runtime": {
+                "hikaricp_active_ratio": hikari_act,
+                "hikaricp_pending": hikari_pend
+            }
+        },
+        "gaps": []
+    });
+    let svc_headroom_path = tmp.path().join("svc-headroom.json");
+    fs::write(
+        &svc_headroom_path,
+        serde_json::to_string_pretty(&svc_headroom).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Reject sensitive runtime parameter keys
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "diagnose",
+            "--execution",
+            base_dir.join("execution.json").to_str().unwrap(),
+            "--param",
+            "db_password=secret",
+            "--out",
+            tmp.path().join("diag-secret-reject").to_str().unwrap(),
+        ]),
+        2
+    );
+
+    // 2. Diagnose baseline with custom `--param` values
+    let diag_base_dir = tmp.path().join("diag-base");
+    let code = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_headroom_path.to_str().unwrap(),
+        "--param",
+        "worker_capacity=8",
+        "--param",
+        "poll_interval=PT1S",
+        "--out",
+        diag_base_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 3);
+    let diag_base = read_json_file(&diag_base_dir.join("diagnosis.json"));
+    assert_eq!(diag_base["facts"]["runtime_params"]["worker_capacity"], "8");
+    assert_eq!(
+        diag_base["facts"]["runtime_params"]["poll_interval"],
+        "PT1S"
+    );
+    let wc = &diag_base["facts"]["write_lifecycle"]["worker_concurrency"];
+    assert_eq!(wc["status"], "underprovisioned");
+    assert!(wc["recommended_per_replica"].as_i64().unwrap() >= 12);
+    assert!(diag_base["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["code"] == "ASYNC_WORKER_CONCURRENCY_UNDERPROVISIONED"));
+    assert!(diag_base["retest_plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["action"] == "tune_async_worker_concurrency"));
+    let tunings = diag_base["tuning_recommendations"].as_array().unwrap();
+    assert!(tunings
+        .iter()
+        .any(|t| t["category"] == "concurrency_sizing" && t["direction"] == "increase"));
+
+    let html_en =
+        loadcompass::report::render_diagnosis_lang(&diag_base, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_en);
+    assert!(html_en.contains("Experiment Parameter Snapshot"));
+    assert!(html_en.contains("worker_capacity"));
+    assert!(html_en.contains("Parameter &amp; Mechanism Tuning Levers"));
+    assert!(html_en.contains("Concurrency / Worker Pool"));
+    assert!(!html_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let html_zh =
+        loadcompass::report::render_diagnosis_lang(&diag_base, None, loadcompass::i18n::Lang::Zh);
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("本次压测关键参数快照"));
+    assert!(html_zh.contains("机制与参数调优建议"));
+    assert!(html_zh.contains("并发度 / 消费槽位"));
+
+    // 3. Constrained DB pool switches concurrency_sizing to `hold` and adds `connection_pool` lever
+    let mut svc_constrained = svc_headroom.clone();
+    svc_constrained["diagnostics"]["app_runtime"]["hikaricp_active_ratio"] =
+        json!([0.1, 0.95, 0.98, 0.95, 0.96, 0.2, 0.1, 0.1]);
+    svc_constrained["diagnostics"]["app_runtime"]["hikaricp_pending"] =
+        json!([0.0, 4.0, 6.0, 4.0, 3.0, 0.0, 0.0, 0.0]);
+    let svc_con_path = tmp.path().join("svc-constrained.json");
+    fs::write(
+        &svc_con_path,
+        serde_json::to_string_pretty(&svc_constrained).unwrap(),
+    )
+    .unwrap();
+    let diag_con_dir = tmp.path().join("diag-constrained");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_con_path.to_str().unwrap(),
+        "--out",
+        diag_con_dir.to_str().unwrap(),
+    ]);
+    let diag_con = read_json_file(&diag_con_dir.join("diagnosis.json"));
+    assert_eq!(
+        diag_con["facts"]["write_lifecycle"]["worker_concurrency"]["status"],
+        "resource_constrained"
+    );
+    let con_tunings = diag_con["tuning_recommendations"].as_array().unwrap();
+    assert!(con_tunings
+        .iter()
+        .any(|t| t["category"] == "concurrency_sizing" && t["direction"] == "hold"));
+    assert!(con_tunings
+        .iter()
+        .any(|t| t["category"] == "connection_pool" && t["direction"] == "optimize"));
+
+    // 4. Candidate run with updated `--param` values produces `parameter_changes` in `lc compare`
+    let diag_cand_dir = tmp.path().join("diag-cand");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_headroom_path.to_str().unwrap(),
+        "--param",
+        "worker_capacity=12",
+        "--param",
+        "poll_interval=PT1S",
+        "--param",
+        "batch_size=50",
+        "--out",
+        diag_cand_dir.to_str().unwrap(),
+    ]);
+    let cmp_dir = tmp.path().join("cmp-params");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "zh",
+        "compare",
+        "--baseline",
+        diag_base_dir.join("diagnosis.json").to_str().unwrap(),
+        "--candidate",
+        diag_cand_dir.join("diagnosis.json").to_str().unwrap(),
+        "--allow-unverified-scale",
+        "--out",
+        cmp_dir.to_str().unwrap(),
+    ]);
+    let cmp_doc = read_json_file(&cmp_dir.join("comparison.json"));
+    let pchanges = cmp_doc["parameter_changes"].as_array().unwrap();
+    assert_eq!(pchanges.len(), 3);
+    assert!(pchanges.iter().any(|p| p["key"] == "worker_capacity"
+        && p["baseline"] == "8"
+        && p["candidate"] == "12"
+        && p["status"] == "changed"));
+    assert!(pchanges
+        .iter()
+        .any(|p| p["key"] == "batch_size" && p["candidate"] == "50" && p["status"] == "added"));
+    assert!(pchanges
+        .iter()
+        .any(|p| p["key"] == "poll_interval" && p["status"] == "unchanged"));
+
+    let cmp_html = fs::read_to_string(cmp_dir.join("report.html")).unwrap();
+    assert_safe_html(&cmp_html);
+    assert!(cmp_html.contains("调参变更对照"));
+    assert!(cmp_html.contains("worker_capacity"));
+    assert!(cmp_html.contains("batch_size"));
+}

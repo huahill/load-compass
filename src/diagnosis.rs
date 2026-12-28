@@ -1245,6 +1245,15 @@ pub fn diagnose_run_with_lang(
     )
 }
 
+pub struct DiagnoseOptions<'a> {
+    pub service_path: Option<&'a Path>,
+    pub dependencies_path: Option<&'a Path>,
+    pub criteria_path: Option<&'a Path>,
+    pub traces_path: Option<&'a Path>,
+    pub runtime_params: &'a BTreeMap<String, String>,
+    pub lang: Lang,
+}
+
 pub fn diagnose_run_with_traces_and_lang(
     execution_path: &Path,
     service_path: Option<&Path>,
@@ -1253,8 +1262,49 @@ pub fn diagnose_run_with_traces_and_lang(
     traces_path: Option<&Path>,
     lang: Lang,
 ) -> Result<Value> {
+    let empty_params = BTreeMap::new();
+    let opts = DiagnoseOptions {
+        service_path,
+        dependencies_path,
+        criteria_path,
+        traces_path,
+        runtime_params: &empty_params,
+        lang,
+    };
+    diagnose_run_with_options(execution_path, &opts)
+}
+
+pub fn diagnose_run_with_options(
+    execution_path: &Path,
+    opts: &DiagnoseOptions<'_>,
+) -> Result<Value> {
+    let service_path = opts.service_path;
+    let dependencies_path = opts.dependencies_path;
+    let criteria_path = opts.criteria_path;
+    let traces_path = opts.traces_path;
+    let lang = opts.lang;
+
     let criteria = load_criteria(criteria_path)?;
     let (execution, metrics_doc) = validate_execution(execution_path)?;
+    let mut merged_runtime_params: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(obj) = execution.get("runtime_params").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let val_s = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            if let Ok((vk, vv)) = crate::engine::validate_runtime_param(&format!("{k}={val_s}")) {
+                merged_runtime_params.insert(vk, vv);
+            }
+        }
+    }
+    for (k, v) in opts.runtime_params {
+        let (vk, vv) = crate::engine::validate_runtime_param(&format!("{k}={v}"))
+            .map_err(DiagnosisInputError)?;
+        merged_runtime_params.insert(vk, vv);
+    }
     let service_doc = match service_path {
         Some(p) => Some(validate_service(p, &execution["target"])?),
         None => None,
@@ -2755,7 +2805,202 @@ pub fn diagnose_run_with_traces_and_lang(
             }
         }
     }
-    if terminal_breached || drain_incomplete {
+    let mut async_worker_sizing: Option<Value> = None;
+    if let Some(wl) = write_lifecycle.as_mut() {
+        let submit_ok_cnt = wl["submit_ok"].as_i64().unwrap_or(0);
+        let submit_rate_val = wl["submit_success_rate"].as_f64().unwrap_or(0.0);
+        let comp_obs = wl["completion_latency_ms"]["observed"]
+            .as_i64()
+            .unwrap_or(0);
+        let comp_p50_ms = wl["completion_latency_ms"]["p50"].as_f64();
+        let comp_p95_ms = wl["completion_latency_ms"]["p95"].as_f64();
+        if submit_ok_cnt > 0 && submit_rate_val >= 0.5 && comp_obs > 0 {
+            if let Some(p50_ms) = comp_p50_ms.filter(|&v| v > 0.0) {
+                let replicas = service_facts["replica_count"]
+                    .as_i64()
+                    .filter(|&r| r > 0)
+                    .unwrap_or(1);
+                let eff_rps = steady_rps
+                    .filter(|&v| v > 0.0)
+                    .or_else(|| {
+                        actual_duration
+                            .filter(|&d| d > 0.0)
+                            .map(|d| (actual_requests as f64) / d)
+                    })
+                    .unwrap_or(0.0);
+                if eff_rps > 0.0 {
+                    let target_rps = (planned_rps as f64).max(eff_rps);
+                    let q_amp = comp_p95_ms.map(|p95| p95 / p50_ms);
+                    let backlog_signal = terminal_breached
+                        || drain_incomplete
+                        || q_amp.is_some_and(|q| q >= 2.5 && comp_p95_ms.unwrap_or(0.0) >= 2000.0);
+
+                    let db_pool_constrained =
+                        hikari_blocked || hikari_active_ratio.is_some_and(|r| r >= 0.70);
+                    let cpu_constrained = service_cpu_ratio.is_some_and(|r| r >= 0.70);
+                    let mem_constrained =
+                        service_mem_ratio.is_some_and(|r| r >= 0.80) || oom_detected;
+                    let lock_constrained = jvm_locked;
+                    let resource_constrained = db_pool_constrained
+                        || cpu_constrained
+                        || mem_constrained
+                        || lock_constrained;
+
+                    let (limiting_resource, safe_scale) = if db_pool_constrained {
+                        ("db_pool", 1.0)
+                    } else if cpu_constrained {
+                        ("cpu", 1.0)
+                    } else if mem_constrained {
+                        ("memory", 1.0)
+                    } else if lock_constrained {
+                        ("locks", 1.0)
+                    } else {
+                        let mut lim = "unobserved";
+                        let mut min_scale = f64::INFINITY;
+                        if let Some(hr) = hikari_active_ratio.filter(|&r| r > 0.05) {
+                            let s = 0.70 / hr;
+                            if s < min_scale {
+                                min_scale = s;
+                                lim = "db_pool";
+                            }
+                        }
+                        if let Some(cr) = service_cpu_ratio.filter(|&r| r > 0.05) {
+                            let s = 0.70 / cr;
+                            if s < min_scale {
+                                min_scale = s;
+                                lim = "cpu";
+                            }
+                        }
+                        if let Some(mr) = service_mem_ratio.filter(|&r| r > 0.10) {
+                            let s = 0.80 / mr;
+                            if s < min_scale {
+                                min_scale = s;
+                                lim = "memory";
+                            }
+                        }
+                        let scale = if min_scale.is_finite() {
+                            min_scale.clamp(1.0, 2.0)
+                        } else {
+                            1.5
+                        };
+                        (lim, scale)
+                    };
+
+                    let inflight_total = eff_rps * (p50_ms / 1000.0);
+                    let inflight_per_replica = inflight_total / (replicas as f64);
+                    let target_per_replica = (target_rps * (p50_ms / 1000.0)) / (replicas as f64);
+
+                    let mut headroom_parts: Vec<String> = Vec::new();
+                    if let Some(cr) = service_cpu_ratio {
+                        headroom_parts.push(format!("CPU {:.1}%", cr * 100.0));
+                    }
+                    if let Some(mr) = service_mem_ratio {
+                        headroom_parts.push(format!("Mem {:.1}%", mr * 100.0));
+                    }
+                    if let Some(hr) = hikari_active_ratio {
+                        let p_txt = hikari_pending
+                            .map(|p| format!("/pending={p:.0}"))
+                            .unwrap_or_default();
+                        headroom_parts.push(format!("DB pool {:.0}%{p_txt}", hr * 100.0));
+                    }
+                    let headroom_summary = if headroom_parts.is_empty() {
+                        i18n::unknown_label(lang).to_string()
+                    } else {
+                        headroom_parts.join(", ")
+                    };
+
+                    let status = if !backlog_signal {
+                        "healthy"
+                    } else if resource_constrained {
+                        "resource_constrained"
+                    } else {
+                        "underprovisioned"
+                    };
+
+                    let (rec_per_replica, min_rec, max_rec, rec_total) =
+                        if status == "underprovisioned" {
+                            let min_r = (inflight_per_replica.ceil() as i64).max(1);
+                            let raw_target = (target_per_replica.ceil() as i64).max(min_r);
+                            let headroom_cap =
+                                ((inflight_per_replica * safe_scale).floor() as i64).max(min_r);
+                            let max_r = raw_target.min(headroom_cap).max(min_r);
+                            let step = if max_r > min_r {
+                                ((max_r - min_r) / 3).max(1)
+                            } else {
+                                0
+                            };
+                            let rec = (min_r + step).min(max_r);
+                            (Some(rec), Some(min_r), Some(max_r), Some(rec * replicas))
+                        } else {
+                            (None, None, None, None)
+                        };
+
+                    let summary_txt = i18n::rpt_l2_worker_detail(
+                        status,
+                        inflight_per_replica,
+                        q_amp,
+                        replicas,
+                        rec_per_replica,
+                        min_rec,
+                        max_rec,
+                        rec_total,
+                        limiting_resource,
+                        &headroom_summary,
+                        lang,
+                    );
+
+                    let sizing = json!({
+                        "status": status,
+                        "replicas": replicas,
+                        "observed_rps": round_val(Some(eff_rps), 3),
+                        "target_rps": round_val(Some(target_rps), 3),
+                        "completion_p50_ms": round_val(Some(p50_ms), 3),
+                        "completion_p95_ms": round_val(comp_p95_ms, 3),
+                        "queue_amplification_ratio": round_val(q_amp, 2),
+                        "observed_inflight_total": round_val(Some(inflight_total), 2),
+                        "observed_inflight_per_replica": round_val(Some(inflight_per_replica), 2),
+                        "recommended_per_replica": rec_per_replica,
+                        "recommended_min_per_replica": min_rec,
+                        "recommended_max_per_replica": max_rec,
+                        "recommended_total": rec_total,
+                        "limiting_resource": limiting_resource,
+                        "headroom_summary": headroom_summary,
+                        "summary": summary_txt,
+                    });
+                    wl["worker_concurrency"] = sizing.clone();
+                    async_worker_sizing = Some(sizing);
+                }
+            }
+        }
+    }
+
+    if let Some(ws) = async_worker_sizing
+        .as_ref()
+        .filter(|v| v["status"].as_str() == Some("underprovisioned"))
+    {
+        let rec_r = ws["recommended_per_replica"].as_i64().unwrap_or(1);
+        let min_r = ws["recommended_min_per_replica"].as_i64().unwrap_or(rec_r);
+        let max_r = ws["recommended_max_per_replica"].as_i64().unwrap_or(rec_r);
+        let rec_tot = ws["recommended_total"].as_i64().unwrap_or(rec_r);
+        let reps = ws["replicas"].as_i64().unwrap_or(1);
+        let inf_r = ws["observed_inflight_per_replica"].as_f64().unwrap_or(0.0);
+        let q_amp = ws["queue_amplification_ratio"].as_f64();
+        let hr_sum = ws["headroom_summary"].as_str().unwrap_or("");
+        hypotheses.push(json!({
+            "code": "ASYNC_WORKER_CONCURRENCY_UNDERPROVISIONED",
+            "confidence": "high",
+            "summary": i18n::hyp_worker_concurrency_summary(
+                rec_r, min_r, max_r, rec_tot, reps, inf_r, q_amp, hr_sum, lang,
+            ),
+            "supporting_evidence": [
+                format!("observed_inflight_per_replica={inf_r:.2}"),
+                format!("queue_amplification_ratio={}", fmt_opt_str(&ws["queue_amplification_ratio"])),
+                format!("recommended_per_replica={rec_r} (range={min_r}-{max_r}, total={rec_tot})"),
+                format!("headroom={hr_sum}"),
+            ],
+            "missing_evidence": [i18n::hyp_missing_evidence("worker_logs", lang)],
+        }));
+    } else if terminal_breached || drain_incomplete {
         hypotheses.push(json!({
             "code": "ASYNC_TERMINAL_OR_BACKLOG_BOTTLENECK",
             "confidence": "high",
@@ -2930,6 +3175,192 @@ pub fn diagnose_run_with_traces_and_lang(
         }
     }
 
+    // Unified framework-agnostic Parameter & Mechanism Tuning Levers (5 universal archetypes)
+    let mut tuning_recommendations: Vec<Value> = Vec::new();
+    // 1. Concurrency / Worker Pool lever
+    if let Some(ws) = async_worker_sizing.as_ref() {
+        let st = ws["status"].as_str().unwrap_or("healthy");
+        if st == "underprovisioned" {
+            let rec_r = ws["recommended_per_replica"].as_i64().unwrap_or(1);
+            let min_r = ws["recommended_min_per_replica"].as_i64().unwrap_or(rec_r);
+            let max_r = ws["recommended_max_per_replica"].as_i64().unwrap_or(rec_r);
+            let rec_tot = ws["recommended_total"].as_i64().unwrap_or(rec_r);
+            let reps = ws["replicas"].as_i64().unwrap_or(1);
+            let lim = ws["limiting_resource"].as_str().unwrap_or("unobserved");
+            let hr_sum = ws["headroom_summary"].as_str().unwrap_or("");
+            tuning_recommendations.push(json!({
+                "category": "concurrency_sizing",
+                "priority": "high",
+                "direction": "increase",
+                "title": i18n::tuning_category_label("concurrency_sizing", lang),
+                "summary": ws["summary"].clone(),
+                "suggested_value": {
+                    "per_replica": rec_r,
+                    "range_per_replica": [min_r, max_r],
+                    "total": rec_tot,
+                    "replicas": reps,
+                    "unit": "concurrency_slots",
+                },
+                "evidence": [
+                    format!("observed_inflight_per_replica={}", fmt_opt_str(&ws["observed_inflight_per_replica"])),
+                    format!("queue_amplification_ratio={}", fmt_opt_str(&ws["queue_amplification_ratio"])),
+                    format!("headroom={hr_sum}"),
+                ],
+                "guardrails": i18n::tuning_guardrails("async_worker_concurrency", lim, lang),
+                "typical_knobs": i18n::tuning_knobs("async_worker_concurrency", lang),
+            }));
+        } else if st == "resource_constrained" {
+            let lim = ws["limiting_resource"].as_str().unwrap_or("unobserved");
+            let hr_sum = ws["headroom_summary"].as_str().unwrap_or("");
+            tuning_recommendations.push(json!({
+                "category": "concurrency_sizing",
+                "priority": "high",
+                "direction": "hold",
+                "title": i18n::tuning_category_label("concurrency_sizing", lang),
+                "summary": ws["summary"].clone(),
+                "suggested_value": Value::Null,
+                "evidence": [
+                    format!("observed_inflight_per_replica={}", fmt_opt_str(&ws["observed_inflight_per_replica"])),
+                    format!("limiting_resource={lim}"),
+                    format!("headroom={hr_sum}"),
+                ],
+                "guardrails": i18n::tuning_guardrails("async_worker_hold", lim, lang),
+                "typical_knobs": i18n::tuning_knobs("async_worker_concurrency", lang),
+            }));
+        }
+    }
+    // 2. Batching, Fan-Out & Caching lever (from distributed trace breakdown)
+    if let Some((op, kind, avg_calls, tot_ms, share, n_plus_one)) = dominant_trace_span.as_ref() {
+        tuning_recommendations.push(json!({
+            "category": "batching_and_caching",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("batching_and_caching", lang),
+            "summary": i18n::retest_trace_span_reason(
+                op, kind, *avg_calls, *tot_ms, *share, *n_plus_one, lang
+            ),
+            "suggested_value": {
+                "operation": op,
+                "avg_calls_per_trace": round_val(Some(*avg_calls), 2),
+                "share_of_trace_avg": round_val(Some(*share), 4),
+                "total_ms_per_trace_avg": round_val(Some(*tot_ms), 1),
+            },
+            "evidence": [
+                format!("operation={op}"),
+                format!("avg_calls_per_trace={avg_calls:.1}"),
+                format!("share_of_trace={:.1}%", share * 100.0),
+            ],
+            "guardrails": i18n::tuning_guardrails("batching_and_caching", "", lang),
+            "typical_knobs": i18n::tuning_knobs("batching_and_caching", lang),
+        }));
+    }
+    // 3. Connection Pool & Keep-Alive lever
+    if hikari_blocked || hikari_active_ratio.is_some_and(|r| r >= 0.80) {
+        let hr_txt = hikari_active_ratio
+            .map(|r| format!("{:.0}%", r * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let pend_txt = hikari_pending
+            .map(|p| format!("{p:.0}"))
+            .unwrap_or_else(|| "0".into());
+        tuning_recommendations.push(json!({
+            "category": "connection_pool",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("connection_pool", lang),
+            "summary": i18n::hyp_summary("CONNECTION_POOL_EXHAUSTION", lang),
+            "suggested_value": Value::Null,
+            "evidence": [
+                format!("db_pool_active_ratio_peak={hr_txt}"),
+                format!("db_pool_pending_peak={pend_txt}"),
+            ],
+            "guardrails": i18n::tuning_guardrails("db_connection_pool", "db_pool", lang),
+            "typical_knobs": i18n::tuning_knobs("db_connection_pool", lang),
+        }));
+    }
+    if connect_tls_share.is_some_and(|s| s >= 0.25)
+        && (connect_tls_p95_ms.is_some_and(|ms| ms >= 20.0) || p95_ms.is_some_and(|ms| ms >= 50.0))
+    {
+        tuning_recommendations.push(json!({
+            "category": "connection_pool",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("connection_pool", lang),
+            "summary": i18n::hyp_summary("NETWORK_OR_TLS_BOTTLENECK", lang),
+            "suggested_value": Value::Null,
+            "evidence": [
+                format!("connect_tls_p95_ms={}", fmt_opt_str(&json!(connect_tls_p95_ms))),
+                format!("connect_tls_share={:.1}%", connect_tls_share.unwrap_or(0.0) * 100.0),
+            ],
+            "guardrails": i18n::tuning_guardrails("http_keepalive_pool", "", lang),
+            "typical_knobs": i18n::tuning_knobs("http_keepalive_pool", lang),
+        }));
+    }
+    // 4. Gateway Queue & Timeouts lever
+    if ingress_queued {
+        tuning_recommendations.push(json!({
+            "category": "gateway_and_timeout",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("gateway_and_timeout", lang),
+            "summary": i18n::hyp_summary("INGRESS_OR_GATEWAY_QUEUEING", lang),
+            "suggested_value": Value::Null,
+            "evidence": [
+                format!("client_ttfb_p95_ms={}", fmt_opt_str(&json!(ttfb_p95_ms))),
+                format!("server_http_avg_ms_peak={}", fmt_opt_str(&json!(server_http_avg_ms))),
+            ],
+            "guardrails": i18n::tuning_guardrails("gateway_and_timeout", "", lang),
+            "typical_knobs": i18n::tuning_knobs("gateway_and_timeout", lang),
+        }));
+    }
+    // 5. Container Quota & Runtime lever
+    if service_saturated {
+        tuning_recommendations.push(json!({
+            "category": "runtime_and_quota",
+            "priority": "high",
+            "direction": "increase",
+            "title": i18n::tuning_category_label("runtime_and_quota", lang),
+            "summary": i18n::hyp_summary("SERVICE_RESOURCE_SATURATION", lang),
+            "suggested_value": Value::Null,
+            "evidence": [
+                format!("cpu_limit_ratio_peak={}", fmt_opt_str(&round_val(service_cpu_ratio, 4))),
+                format!("memory_limit_ratio_peak={}", fmt_opt_str(&round_val(service_mem_ratio, 4))),
+                format!("oom_detected={oom_detected}"),
+            ],
+            "guardrails": i18n::tuning_guardrails("container_capacity_quota", "cpu", lang),
+            "typical_knobs": i18n::tuning_knobs("container_capacity_quota", lang),
+        }));
+    } else if pod_throttled {
+        tuning_recommendations.push(json!({
+            "category": "runtime_and_quota",
+            "priority": "medium",
+            "direction": "increase",
+            "title": i18n::tuning_category_label("runtime_and_quota", lang),
+            "summary": i18n::hyp_summary("CONTAINER_CPU_THROTTLING", lang),
+            "suggested_value": Value::Null,
+            "evidence": [
+                format!("cpu_throttling_peak={:.1}%", throttle_peak.unwrap_or(0.0) * 100.0),
+                format!("cpu_limit_ratio_peak={}", fmt_opt_str(&round_val(service_cpu_ratio, 4))),
+            ],
+            "guardrails": i18n::tuning_guardrails("cpu_cfs_quota", "cpu", lang),
+            "typical_knobs": i18n::tuning_knobs("cpu_cfs_quota", lang),
+        }));
+    }
+    if gc_stalled {
+        tuning_recommendations.push(json!({
+            "category": "runtime_and_quota",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("runtime_and_quota", lang),
+            "summary": i18n::hyp_summary("JVM_GC_STALL", lang),
+            "suggested_value": Value::Null,
+            "evidence": [
+                format!("gc_pause_ratio_peak={:.1}%", gc_pause_peak.unwrap_or(0.0) * 100.0),
+            ],
+            "guardrails": i18n::tuning_guardrails("jvm_gc_tuning", "memory", lang),
+            "typical_knobs": i18n::tuning_knobs("jvm_gc_tuning", lang),
+        }));
+    }
+
     // Retest plan
     if let Some((op, kind, avg_calls, tot_ms, share, n_plus_one)) = dominant_trace_span.as_ref() {
         retest_plan.push(json!({
@@ -2948,6 +3379,34 @@ pub fn diagnose_run_with_traces_and_lang(
                 "kind": kind,
                 "avg_calls_per_trace": round_val(Some(*avg_calls), 2),
                 "total_ms_per_trace_avg": round_val(Some(*tot_ms), 1),
+            },
+        }));
+    }
+    if let Some(ws) = async_worker_sizing
+        .as_ref()
+        .filter(|v| v["status"].as_str() == Some("underprovisioned"))
+    {
+        let rec_r = ws["recommended_per_replica"].as_i64().unwrap_or(1);
+        let min_r = ws["recommended_min_per_replica"].as_i64().unwrap_or(rec_r);
+        let max_r = ws["recommended_max_per_replica"].as_i64().unwrap_or(rec_r);
+        let rec_tot = ws["recommended_total"].as_i64().unwrap_or(rec_r);
+        let reps = ws["replicas"].as_i64().unwrap_or(1);
+        let lim = ws["limiting_resource"].as_str().unwrap_or("unobserved");
+        let hr_sum = ws["headroom_summary"].as_str().unwrap_or("");
+        retest_plan.push(json!({
+            "action": "tune_async_worker_concurrency",
+            "reason": i18n::retest_worker_concurrency_reason(
+                rec_r, min_r, max_r, rec_tot, reps, lim, hr_sum, lang,
+            ),
+            "parameters": {
+                "recommended_per_replica": rec_r,
+                "recommended_min_per_replica": min_r,
+                "recommended_max_per_replica": max_r,
+                "recommended_total": rec_tot,
+                "replicas": reps,
+                "observed_inflight_per_replica": ws["observed_inflight_per_replica"].clone(),
+                "queue_amplification_ratio": ws["queue_amplification_ratio"].clone(),
+                "limiting_resource": lim,
             },
         }));
     }
@@ -3208,6 +3667,9 @@ pub fn diagnose_run_with_traces_and_lang(
     if let Some(tb) = trace_breakdown {
         facts.insert("trace_breakdown".into(), tb);
     }
+    if !merged_runtime_params.is_empty() {
+        facts.insert("runtime_params".into(), json!(merged_runtime_params));
+    }
 
     let sorted_gaps: Vec<String> = gaps.into_iter().collect();
 
@@ -3237,6 +3699,7 @@ pub fn diagnose_run_with_traces_and_lang(
         "layer_audit": layer_audit,
         "counterexamples": counterexamples,
         "hypotheses": hypotheses,
+        "tuning_recommendations": tuning_recommendations,
         "capacity_lower_bound": capacity_lower_bound,
         "retest_plan": retest_plan,
     }))
@@ -3414,6 +3877,18 @@ pub fn diagnosis_markdown_lang(result: &Value, lang: Lang) -> String {
             &res_str,
             lang,
         ));
+        if let Some(ws) = wl.get("worker_concurrency").filter(|v| v.is_object()) {
+            lines.push(i18n::diag_md_lines(
+                "l2_worker",
+                ws["status"].as_str().unwrap_or(""),
+                ws["summary"].as_str().unwrap_or(""),
+                "",
+                "",
+                "",
+                "",
+                lang,
+            ));
+        }
         if let Some(iso) = wl.get("isolation_dependencies").and_then(|v| v.as_object()) {
             if !iso.is_empty() {
                 let mut pairs: Vec<String> = iso
@@ -3641,6 +4116,39 @@ pub fn diagnosis_markdown_lang(result: &Value, lang: Lang) -> String {
                     "",
                     "",
                     lang,
+                ));
+            }
+        }
+    }
+
+    if let Some(rp_obj) = facts.get("runtime_params").and_then(|v| v.as_object()) {
+        if !rp_obj.is_empty() {
+            lines.push(String::new());
+            lines.push(i18n::diag_md_params_heading(lang).into());
+            lines.push(String::new());
+            for (k, v) in rp_obj {
+                lines.push(format!("- `{k}` = `{}`", v.as_str().unwrap_or("")));
+            }
+        }
+    }
+
+    if let Some(tunings) = result
+        .get("tuning_recommendations")
+        .and_then(|v| v.as_array())
+    {
+        if !tunings.is_empty() {
+            lines.push(String::new());
+            lines.push(i18n::diag_md_tuning_heading(lang).into());
+            lines.push(String::new());
+            for item in tunings {
+                lines.push(format!(
+                    "- **{}** (`{}` · `{}`): {} | {}: {}",
+                    item["title"].as_str().unwrap_or(""),
+                    item["category"].as_str().unwrap_or(""),
+                    item["direction"].as_str().unwrap_or(""),
+                    item["summary"].as_str().unwrap_or(""),
+                    i18n::rpt("tuning_guard_lbl", lang),
+                    item["guardrails"].as_str().unwrap_or(""),
                 ));
             }
         }

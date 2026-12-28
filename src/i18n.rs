@@ -314,6 +314,10 @@ pub fn action_label(a: &str, lang: Lang) -> &str {
             "Optimize Dominant Bottleneck Span & Retest",
             "优化链路热点瓶颈并同条件复测",
         ),
+        "tune_async_worker_concurrency" => lang.t(
+            "Tune Async Worker / Consumer Concurrency & Retest",
+            "调整异步 Worker / 消费并发度并同档复测",
+        ),
         "raise_max_concurrency_and_replan" => lang.t(
             "Raise max_concurrency & Re-review Plan",
             "调高并发上限并重审计划",
@@ -390,6 +394,10 @@ pub fn hyp_label(c: &str, lang: Lang) -> &str {
             "Internal Contention or Unobserved Dependency",
             "应用内部阻塞或未观测依赖",
         ),
+        "ASYNC_WORKER_CONCURRENCY_UNDERPROVISIONED" => lang.t(
+            "Async Worker / Consumer Concurrency Underprovisioned",
+            "异步 Worker / 消费并发度偏低导致本地排队",
+        ),
         "ASYNC_TERMINAL_OR_BACKLOG_BOTTLENECK" => lang.t(
             "Async Worker Consumption or Write-Lock Backlog",
             "后台异步消费或写锁积压瓶颈",
@@ -462,6 +470,10 @@ pub fn hyp_next_step(c: &str, lang: Lang) -> Option<&'static str> {
         "INTERNAL_CONTENTION_OR_LOGIC_DEFECT" => Some(lang.t(
             "Inspect application error logs, internal locks, and unobserved downstream calls during failing buckets.",
             "按失败或慢响应时间桶排查应用错误日志、内部锁及未观测下游。",
+        )),
+        "ASYNC_WORKER_CONCURRENCY_UNDERPROVISIONED" => Some(lang.t(
+            "Increase your service's async worker / consumer concurrency setting to the suggested range below (reserving DB pool and CPU headroom for synchronous APIs), then retest under the same tier.",
+            "将目标服务的异步 Worker / 消费并发度配置上调至下方建议区间（同时为同步接口预留连接池与 CPU 余量），随后按同档负载复测验证队列是否消退。",
         )),
         "ASYNC_TERMINAL_OR_BACKLOG_BOTTLENECK" => Some(lang.t(
             "Inspect async worker throughput, queue backlog, DB write-lock contention, and retry/DLQ logs.",
@@ -1372,6 +1384,11 @@ pub fn cmp_md_str(key: &str, lang: Lang) -> &'static str {
         "h_dims" => lang.t("## 6-Dimension Comparability Gate", "## 六维可比性审查"),
         "h_blocking" => lang.t("### Blocking Differences (Regression Verdict Refused)", "### 阻断项（拒绝直接判定回归）"),
         "h_caveats" => lang.t("### Caveats", "### 边界提示"),
+        "h_params" => lang.t("## Experiment Parameter Changes", "## 调参变更对照"),
+        "param_hdr" => lang.t(
+            "| Parameter | Baseline | Candidate | Change |",
+            "| 参数 | 基线 | 候选 | 变更 |",
+        ),
         "h_deltas" => lang.t("## Key Metric Deltas", "## 关键指标变化"),
         "not_comp_quote" => lang.t(
             "> Conditions are not comparable; the objective deltas below are informational only and must not be used for regression verdicts.",
@@ -1575,6 +1592,28 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         "cmp_dim_h" => lang.t("6-Dimension Comparability Gate", "六维可比性审查"),
         "cmp_dim_cols" => lang.t("<tr><th>Dimension</th><th>Status</th><th>Baseline</th><th>Candidate</th><th>Notes</th></tr>", "<tr><th>维度</th><th>状态</th><th>基线</th><th>候选</th><th>核验说明</th></tr>"),
         "cmp_dim_match" => lang.t("Match", "一致"),
+        "cmp_param_h" => lang.t("Experiment Parameter Changes", "调参变更对照"),
+        "cmp_param_cols" => lang.t(
+            "<tr><th>Parameter</th><th>Baseline</th><th>Candidate</th><th>Change</th></tr>",
+            "<tr><th>参数名</th><th>基线</th><th>候选</th><th>变更状态</th></tr>",
+        ),
+        "param_changed" => lang.t("Changed", "已变更"),
+        "param_added" => lang.t("Added", "新增"),
+        "param_removed" => lang.t("Removed", "移除"),
+        "param_unchanged" => lang.t("Unchanged", "未变"),
+        "diag_params_h" => lang.t("Experiment Parameter Snapshot", "本次压测关键参数快照"),
+        "diag_tuning_h" => lang.t(
+            "Parameter & Mechanism Tuning Levers",
+            "机制与参数调优建议",
+        ),
+        "diag_tuning_sub" => lang.t(
+            "Framework-agnostic tuning levers inferred from load, runtime, and trace evidence; map each lever to your service's own configuration keys.",
+            "基于压测、运行时与链路证据推导的通用调优杠杆，请映射到目标服务对应的具体配置项。",
+        ),
+        "tuning_ev_lbl" => lang.t("Evidence", "实测证据"),
+        "tuning_knobs_lbl" => lang.t("Typical config knobs", "常见对应配置"),
+        "tuning_guard_lbl" => lang.t("Stop guardrails", "复测护栏"),
+        "tuning_target_lbl" => lang.t("Suggested target", "量化参考"),
         "cmp_delta_h" => lang.t("Key Metric Deltas", "关键指标对比"),
         "cmp_delta_cols" => lang.t(
             "<tr><th>Metric</th><th class=\"num\">Baseline</th><th class=\"num\">Candidate</th><th class=\"num\">Delta</th><th class=\"num\">Relative</th><th>Status</th></tr>",
@@ -1941,6 +1980,340 @@ pub fn rpt_l2_mock_warn(mocks_esc: &str, lang: Lang) -> String {
         Lang::Zh => format!(
             "<aside>隔离声明包含模拟依赖（{mocks_esc}）：<strong>模拟下游的容量表现不能外推到真实生产环境。</strong></aside>"
         ),
+    }
+}
+
+pub fn worker_limiting_label(res: &str, lang: Lang) -> &'static str {
+    match res {
+        "db_pool" => lang.t("DB connection pool", "数据库连接池"),
+        "cpu" => lang.t("Pod CPU", "容器 CPU"),
+        "memory" => lang.t("Pod memory", "容器内存"),
+        "locks" => lang.t("thread locks", "应用线程锁"),
+        _ => lang.t("unobserved resource ceiling", "未观测资源上限"),
+    }
+}
+
+pub fn tuning_category_label(cat: &str, lang: Lang) -> &'static str {
+    match cat {
+        "concurrency_sizing" => lang.t("Concurrency / Worker Pool", "并发度 / 消费槽位"),
+        "connection_pool" => lang.t("Connection Pool & Keep-Alive", "连接池与连接复用"),
+        "batching_and_caching" => lang.t("Batching, Fan-Out & Caching", "批处理、并行与缓存"),
+        "gateway_and_timeout" => lang.t("Gateway Queue & Timeouts", "入口队列与超时"),
+        "runtime_and_quota" => lang.t("Container Quota & Runtime", "容器配额与运行时"),
+        _ => lang.t("Mechanism Tuning", "机制调优"),
+    }
+}
+
+pub fn tuning_direction_meta(dir: &str, lang: Lang) -> (&'static str, &'static str) {
+    match dir {
+        "increase" => (lang.t("Increase", "建议调大"), "warn"),
+        "decrease" => (lang.t("Decrease", "建议调小"), "warn"),
+        "hold" => (lang.t("Do Not Increase", "暂勿调大"), "bad"),
+        _ => (lang.t("Optimize", "建议优化"), "warn"),
+    }
+}
+
+pub fn tuning_knobs(kind: &str, lang: Lang) -> &'static str {
+    match kind {
+        "async_worker_concurrency" => lang.t(
+            "Async worker / consumer concurrency, MQ prefetch count, background thread/virtual-thread semaphore, or bulkhead limit",
+            "异步 Worker / 消费并发度、MQ prefetch、后台线程池 / 虚拟线程信号量或 Bulkhead 并发上限",
+        ),
+        "db_connection_pool" => lang.t(
+            "DB connection pool max size / timeout (e.g. HikariCP maximum-pool-size, pgpool), transaction scope, and upstream worker-to-pool ratio",
+            "数据库连接池上限与等待超时（如 HikariCP maximum-pool-size / pgpool）、长事务范围及上游 Worker 与连接池配比",
+        ),
+        "http_keepalive_pool" => lang.t(
+            "Client/gateway HTTP Keep-Alive connection pool size, max connections per route, and idle keep-alive timeout",
+            "客户端 / 网关 HTTP Keep-Alive 连接池上限、单路由最大连接数及空闲保活超时",
+        ),
+        "batching_and_caching" => lang.t(
+            "JDBC/ORM batch write size, IN-clause batch query size, downstream fan-out parallelism, or short-TTL response caching",
+            "JDBC/ORM 批量写大小（batch size）、IN 批量查询合并、下游并行调用或短 TTL 缓存",
+        ),
+        "gateway_and_timeout" => lang.t(
+            "Ingress/API gateway upstream connection pool, rate-limit burst quota, keep-alive, and upstream read/connect timeouts",
+            "Ingress / 网关上游连接池、限流突发配额、Keep-Alive 与上游读写超时",
+        ),
+        "cpu_cfs_quota" => lang.t(
+            "Container CPU limit (Kubernetes limits.cpu), runtime parallelism (e.g. GOMAXPROCS / GC threads), and burst smoothing",
+            "容器 CPU Limit（Kubernetes limits.cpu）、运行时并行度（如 GOMAXPROCS / GC 线程数）与突发并发平滑",
+        ),
+        "container_capacity_quota" => lang.t(
+            "Container CPU/memory limits, horizontal replica count, and CPU/allocation hotspots",
+            "容器 CPU / 内存 Limit、水平副本数以及热点计算 / 内存分配优化",
+        ),
+        "jvm_gc_tuning" => lang.t(
+            "Runtime heap sizing (-Xmx vs container memory limit), GC algorithm / max pause target, and object allocation rate",
+            "运行时堆配比（-Xmx 与容器内存上限）、GC 策略与最大停顿目标、热点对象分配速率",
+        ),
+        _ => "",
+    }
+}
+
+pub fn tuning_guardrails(kind: &str, lim: &str, lang: Lang) -> String {
+    let lim_lbl = worker_limiting_label(lim, lang);
+    match (kind, lang) {
+        ("async_worker_concurrency", Lang::En) => format!(
+            "Watch {lim_lbl}; stop raising concurrency if DB pool pending > 0, DB pool active > 70%, CPU > 75%, or downstream 429/5xx rises."
+        ),
+        ("async_worker_concurrency", Lang::Zh) => format!(
+            "重点盯防 {lim_lbl}；若复测出现 DB 连接池 pending > 0、活跃率 > 70%、CPU > 75% 或下游 429/5xx 上升，立即停止上调。"
+        ),
+        ("async_worker_hold", Lang::En) => format!(
+            "Do not raise worker concurrency until {lim_lbl} utilization drops below 65% with zero queueing/waits."
+        ),
+        ("async_worker_hold", Lang::Zh) => format!(
+            "在 {lim_lbl} 占用回落到 65% 以下且无排队等待之前，禁止调高异步 Worker 并发度。"
+        ),
+        ("db_connection_pool", Lang::En) => {
+            "Fix slow SQL/long transactions before raising max pool size; verify DB server CPU/locks and keep worker concurrency <= 60–70% of pool.".into()
+        }
+        ("db_connection_pool", Lang::Zh) => {
+            "先排查慢 SQL 与长事务再评估上调连接池；同步观察数据库 CPU/行锁，并保持异步并发不超过连接池的 60%–70%。".into()
+        }
+        ("http_keepalive_pool", Lang::En) => {
+            "Retest and confirm connect + TLS P95 share drops below 10% without exhausting ephemeral ports or upstream idle limits.".into()
+        }
+        ("http_keepalive_pool", Lang::Zh) => {
+            "复测核验建连 + TLS P95 占比降至 10% 以下，同时避免上游空闲连接超时早于客户端导致半开连接重置。".into()
+        }
+        ("batching_and_caching", Lang::En) => {
+            "Bound batch size (e.g. 50–500 rows) to avoid oversized transactions/locks and validate cache staleness/memory bounds via `lc compare`.".into()
+        }
+        ("batching_and_caching", Lang::Zh) => {
+            "控制单批大小（避免大事务长锁）与缓存 TTL/内存上限，改动后用 `lc compare` 同条件核验收益。".into()
+        }
+        ("gateway_and_timeout", Lang::En) => {
+            "Verify Ingress/gateway upstream latency matches app server_http_avg_ms before scaling application Pods.".into()
+        }
+        ("gateway_and_timeout", Lang::Zh) => {
+            "先核验网关转发耗时回落至接近应用内部处理耗时，再决定是否扩容应用 Pod。".into()
+        }
+        ("cpu_cfs_quota", Lang::En) => {
+            "Retest under identical load and confirm CFS throttled period ratio falls below 10% without host node CPU saturation.".into()
+        }
+        ("cpu_cfs_quota", Lang::Zh) => {
+            "同条件复测确认 CFS 限流比例降至 10% 以下，且宿主机 CPU 未出现过载。".into()
+        }
+        ("container_capacity_quota", Lang::En) => {
+            "Confirm container CPU/memory stays below 75% with zero OOM/restarts on retest.".into()
+        }
+        ("container_capacity_quota", Lang::Zh) => {
+            "复测确认容器 CPU/内存峰值控制在 75% 以下且无 OOM/重启。".into()
+        }
+        ("jvm_gc_tuning", Lang::En) => {
+            "Confirm GC pause ratio drops below 5% while retaining >= 25% container memory headroom above max heap.".into()
+        }
+        ("jvm_gc_tuning", Lang::Zh) => {
+            "复测确认 GC 停顿占比降至 5% 以下，且堆上限相对容器内存保留至少 25% 堆外安全余量。".into()
+        }
+        _ => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hyp_worker_concurrency_summary(
+    rec_per_replica: i64,
+    min_rec: i64,
+    max_rec: i64,
+    rec_total: i64,
+    replicas: i64,
+    inflight_per_replica: f64,
+    q_amp: Option<f64>,
+    headroom_summary: &str,
+    lang: Lang,
+) -> String {
+    let amp_txt = q_amp
+        .map(|q| format!("{q:.1}x"))
+        .unwrap_or_else(|| "—".into());
+    match lang {
+        Lang::En => {
+            let range_part = if min_rec == max_rec {
+                format!("total {rec_total} across {replicas} replica(s)")
+            } else {
+                format!("reference range {min_rec}–{max_rec}, total {rec_total} across {replicas} replica(s)")
+            };
+            format!(
+                "Async tasks queued locally (observed in-flight ~{inflight_per_replica:.1}/replica, completion P95/P50 {amp_txt}) while pod/DB resources still have headroom ({headroom_summary}). Suggest raising your service's async worker/consumer concurrency to ~{rec_per_replica}/replica ({range_part}) and retesting."
+            )
+        }
+        Lang::Zh => {
+            let range_part = if min_rec == max_rec {
+                format!("{replicas} 副本总并发 {rec_total}")
+            } else {
+                format!("参考区间 {min_rec}–{max_rec}，{replicas} 副本总并发 {rec_total}")
+            };
+            format!(
+                "异步任务出现本地排队积压（实测在途约 {inflight_per_replica:.1}/副本，完成耗时 P95/P50 放大 {amp_txt}），但容器与数据库连接池仍有余量（{headroom_summary}）。建议将目标服务的异步 Worker / 消费并发度配置调至约 {rec_per_replica}/副本（{range_part}）后同档复测。"
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn retest_worker_concurrency_reason(
+    rec_per_replica: i64,
+    min_rec: i64,
+    max_rec: i64,
+    rec_total: i64,
+    replicas: i64,
+    limiting_resource: &str,
+    headroom_summary: &str,
+    lang: Lang,
+) -> String {
+    let lim = worker_limiting_label(limiting_resource, lang);
+    match lang {
+        Lang::En => {
+            let range_part = if min_rec == max_rec {
+                format!("total {rec_total} across {replicas} replica(s)")
+            } else {
+                format!("reference range {min_rec}–{max_rec}; total {rec_total} across {replicas} replica(s)")
+            };
+            format!(
+                "Raise your service's async worker / consumer concurrency parameter to ~{rec_per_replica} per replica ({range_part}) and retest under the same load tier. Current headroom: {headroom_summary}; primary constraint to watch: {lim} (stop increasing if DB pool pending > 0, active > 70%, CPU > 75%, or downstream 429/5xx rises)."
+            )
+        }
+        Lang::Zh => {
+            let range_part = if min_rec == max_rec {
+                format!("{replicas} 副本合计 {rec_total}")
+            } else {
+                format!("参考区间 {min_rec}–{max_rec}，{replicas} 副本合计 {rec_total}")
+            };
+            format!(
+                "将目标服务的异步 Worker / 消费并发度配置上调至约 {rec_per_replica}/副本（{range_part}），随后按同档负载复测。当前资源余量：{headroom_summary}；首要关注约束：{lim}（若复测出现 DB 连接池等待 pending > 0、活跃率 > 70%、CPU > 75% 或下游 429/5xx 上升，则停止上调）。"
+            )
+        }
+    }
+}
+
+pub fn rpt_l2_worker_meta(status: &str, lang: Lang) -> (&'static str, &'static str, &'static str) {
+    match status {
+        "underprovisioned" => (
+            lang.t("Suggest Raising Concurrency", "建议调高并发度"),
+            "warn",
+            "suspect",
+        ),
+        "resource_constrained" => (
+            lang.t("Do Not Raise — Resource Bound", "受限于底层资源，暂不调高"),
+            "bad",
+            "suspect",
+        ),
+        _ => (lang.t("Healthy", "并发余量正常"), "ok", "cleared"),
+    }
+}
+
+pub fn rpt_l2_worker_title(lang: Lang) -> &'static str {
+    lang.t(
+        "Async Worker / Consumer Concurrency Sizing",
+        "异步 Worker / 消费并发度评估",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rpt_l2_worker_detail(
+    status: &str,
+    inflight_per_replica: f64,
+    q_amp: Option<f64>,
+    replicas: i64,
+    rec_per_replica: Option<i64>,
+    min_rec: Option<i64>,
+    max_rec: Option<i64>,
+    rec_total: Option<i64>,
+    limiting_resource: &str,
+    headroom_summary: &str,
+    lang: Lang,
+) -> String {
+    let amp_txt = q_amp
+        .map(|q| format!("{q:.1}x"))
+        .unwrap_or_else(|| "—".into());
+    let lim = worker_limiting_label(limiting_resource, lang);
+    match (status, lang) {
+        ("underprovisioned", Lang::En) => {
+            let min_v = min_rec.unwrap_or(1);
+            let max_v = max_rec.unwrap_or(1);
+            let range_part = if min_v == max_v {
+                format!("total {} across {replicas} replica(s)", rec_total.unwrap_or(1))
+            } else {
+                format!(
+                    "range {min_v}–{max_v}, total {} across {replicas} replica(s)",
+                    rec_total.unwrap_or(1)
+                )
+            };
+            format!(
+                "Observed in-flight ~{inflight_per_replica:.1}/replica (E2E P95/P50 {amp_txt}) with resource headroom ({headroom_summary}). Recommended async worker/consumer concurrency for next retest: ~{}/replica ({range_part}); watch {lim} guardrails.",
+                rec_per_replica.unwrap_or(1),
+            )
+        }
+        ("underprovisioned", Lang::Zh) => {
+            let min_v = min_rec.unwrap_or(1);
+            let max_v = max_rec.unwrap_or(1);
+            let range_part = if min_v == max_v {
+                format!("{replicas} 副本总并发 {}", rec_total.unwrap_or(1))
+            } else {
+                format!(
+                    "参考区间 {min_v}–{max_v}，{replicas} 副本总并发 {}",
+                    rec_total.unwrap_or(1)
+                )
+            };
+            format!(
+                "实测在途并发约 {inflight_per_replica:.1}/副本（端到端完成 P95/P50 放大 {amp_txt}），且服务仍有资源余量（{headroom_summary}）。建议将目标服务的异步 Worker / 消费并发配置调至约 {}/副本（{range_part}）后同档复测；重点盯防 {lim} 护栏。",
+                rec_per_replica.unwrap_or(1),
+            )
+        }
+        ("resource_constrained", Lang::En) => format!(
+            "Observed in-flight ~{inflight_per_replica:.1}/replica (E2E P95/P50 {amp_txt}), but {lim} is already constrained ({headroom_summary}). Do not increase async worker concurrency yet—relieve {lim} saturation first.",
+        ),
+        ("resource_constrained", Lang::Zh) => format!(
+            "实测在途并发约 {inflight_per_replica:.1}/副本（端到端完成 P95/P50 放大 {amp_txt}），但 {lim} 已先触及瓶颈（{headroom_summary}）。暂不建议调高异步 Worker 并发度，应优先解除 {lim} 饱和。",
+        ),
+        (_, Lang::En) => format!(
+            "Observed in-flight ~{inflight_per_replica:.1}/replica across {replicas} replica(s) (E2E P95/P50 {amp_txt}); no local worker-cap queueing detected ({headroom_summary})."
+        ),
+        (_, Lang::Zh) => format!(
+            "实测在途并发约 {inflight_per_replica:.1}/副本（共 {replicas} 副本，端到端完成 P95/P50 为 {amp_txt}），未观测到明显的本地 Worker 并发上限排队（{headroom_summary}）。"
+        ),
+    }
+}
+
+pub fn diag_md_tuning_heading(lang: Lang) -> &'static str {
+    lang.t(
+        "## Parameter & Mechanism Tuning Levers",
+        "## 机制与参数调优建议",
+    )
+}
+
+pub fn diag_md_params_heading(lang: Lang) -> &'static str {
+    lang.t(
+        "## Experiment Parameter Snapshot",
+        "## 本次压测关键参数快照",
+    )
+}
+
+pub fn rpt_tuning_target_val(
+    per_r: i64,
+    range_txt: &str,
+    total: i64,
+    reps: i64,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => {
+            if range_txt.is_empty() {
+                format!("~{per_r}/replica (total {total} across {reps} replica(s))")
+            } else {
+                format!(
+                    "~{per_r}/replica (range {range_txt}; total {total} across {reps} replica(s))"
+                )
+            }
+        }
+        Lang::Zh => {
+            if range_txt.is_empty() {
+                format!("约 {per_r}/副本（{reps} 副本总并发 {total}）")
+            } else {
+                format!("约 {per_r}/副本（参考区间 {range_txt}，{reps} 副本总并发 {total}）")
+            }
+        }
     }
 }
 
@@ -2313,6 +2686,8 @@ pub fn diag_md_lines(
         ("l2_term", Lang::Zh) => format!("- 终态完成率: {a} ({b}/{c}), 端到端完成 P95={d}ms"),
         ("l2_gates", Lang::En) => format!("- Misrouting probe: passed={a} (status={b}); Drain: drained={c}; Cleanup: passed={d} (status={e}); Residue: {f}"),
         ("l2_gates", Lang::Zh) => format!("- 防误路由探针: passed={a} (status={b}); 停压排空: drained={c}; 自动清理: passed={d} (status={e}); 残留核验: {f}"),
+        ("l2_worker", Lang::En) => format!("- Async worker concurrency sizing ({a}): {b}"),
+        ("l2_worker", Lang::Zh) => format!("- 异步 Worker 并发度评估 ({a}): {b}"),
         ("l2_iso", Lang::En) => format!("- Isolation dependencies: {a}"),
         ("l2_iso", Lang::Zh) => format!("- 隔离依赖边界: {a}"),
         ("l3_tr", Lang::En) => format!("- Correlated traces: {a} (completed {b}, failed {c}), E2E P95={d}ms"),

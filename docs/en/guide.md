@@ -147,7 +147,9 @@ Declare `"level": "L3"` with both `"isolation"` and `"chain"`:
 
 ---
 
-## 6. Key Diagnosis Verdicts & Comparability Rules
+## 6. Key Diagnosis Verdicts, Tuning Levers & Comparability Rules
 
 - **Verdicts**: `verified_lower_bound` (stable proven lower bound), `threshold_breached` (SLO/lifecycle threshold exceeded), `invalid_measurement` (generator saturated, concurrency capped, or safety probe failed), `inconclusive` (insufficient service/window coverage).
+- **Parameter & Mechanism Tuning Levers (`tuning_recommendations`)**: LoadCompass synthesizes framework-agnostic tuning guidance across five universal levers (`concurrency_sizing`, `connection_pool`, `batching_and_caching`, `gateway_and_timeout`, `runtime_and_quota`) directly in `diagnosis.json`, `diagnosis.md`, and `report.html`. For L2/L3 async workloads with local queueing and resource headroom, `concurrency_sizing` computes a Little's Law recommended per-replica concurrency range bounded by a 70% DB-pool/CPU safety guardrail (or explicitly advises `hold` when resources are already constrained).
+- **Experiment Parameter Snapshots & Diff (`--param KEY=VALUE`)**: Pass repeatable sanitized `--param KEY=VALUE` flags to `lc run` or `lc diagnose` (e.g. `--param worker_capacity=12 --param db_pool_max=20`; secret-like keys such as `password`, `token`, `secret`, `auth` are rejected). Parameters appear as a snapshot in diagnosis reports and are automatically diffed in `lc compare` (`parameter_changes`) without blocking comparability.
 - **6-Dimension Comparability (`lc compare`)**: verifies `scenario_and_load` (including `level`, weights, and L3 topology), `revision`, `quota_and_replicas`, `data_scale` (blocks by default when unverified unless `--allow-unverified-scale` is passed with both missing), `sampling`, and `dependencies`.

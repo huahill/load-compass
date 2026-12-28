@@ -3,9 +3,16 @@
 All notable changes to LoadCompass are documented in this file.
 Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0] - 2026-12-27
+## [Unreleased]
 
 ### Added
+- **Unified Parameter & Mechanism Tuning Levers (`tuning_recommendations`)**
+  - Framework-agnostic diagnosis engine (`src/diagnosis.rs`) covering five universal capacity tuning levers across L1–L3: `concurrency_sizing` (Little's Law + resource headroom ceiling for async worker / consumer pools, with `hold` guardrails when DB pools/CPU/memory/locks are constrained), `connection_pool` (DB pool saturation & HTTP Keep-Alive reuse), `batching_and_caching` (distributed trace `N+1` & duplicate-call consolidation), `gateway_and_timeout` (Ingress/gateway queueing), and `runtime_and_quota` (CFS CPU throttling, container limits, and GC pauses).
+  - Surfaces quantified targets where mathematically derivable (`ASYNC_WORKER_CONCURRENCY_UNDERPROVISIONED`, `tune_async_worker_concurrency`, and the L2 Async Worker Concurrency Sizing card) alongside stop guardrails and typical config knobs in both English and Simplified Chinese Markdown & HTML reports.
+- **Mechanism-Agnostic Experiment Parameter Snapshots & Compare Diff (`--param KEY=VALUE`)**
+  - Repeatable sanitized `--param KEY=VALUE` flag on `lc run` and `lc diagnose` (rejecting sensitive/secret-looking keys and credentials) to record arbitrary service tuning parameters (`facts.runtime_params`) in `execution.json`, `diagnosis.json`, and HTML/Markdown reports.
+  - Automatic `parameter_changes` diffing (`changed`, `added`, `removed`, `unchanged`) in `lc compare` (`comparison.json`, `comparison.md`, and `report.html`) without blocking comparability, closing the "diagnose → tune → compare" loop for any service-specific mechanism.
+
 - **Standalone Rust CLI & Built-In Native Async Load Engine**
   - Single-binary Rust executables (`lc` and `loadcompass`) powered by `tokio` + `hyper` + `native-tls` with zero Python, zero external `k6`, and zero external runtime dependencies (native macOS Security.framework & statically vendored OpenSSL on Linux).
   - Native constant-arrival-rate load engine (`src/engine.rs`) with HTTP/1.1 Keep-Alive connection pooling (default on, opt-out via `--no-keepalive`), microsecond HTTP phase timing (`blocked`, `connecting`, `tls_handshaking`, `sending`, `waiting` TTFB, `receiving`, total `duration`), smooth-weighted multi-endpoint scheduling, real-time stop guards, and cross-platform CI/Release workflows publishing standalone raw binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`).

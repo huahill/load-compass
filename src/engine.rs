@@ -390,6 +390,7 @@ pub struct RunPolicy {
     pub min_latency_samples: usize,
     pub keep_alive: bool,
     pub trace_w3c: bool,
+    pub runtime_params: BTreeMap<String, String>,
 }
 
 impl Default for RunPolicy {
@@ -404,8 +405,81 @@ impl Default for RunPolicy {
             min_latency_samples: 20,
             keep_alive: true,
             trace_w3c: true,
+            runtime_params: BTreeMap::new(),
         }
     }
+}
+
+const MAX_RUNTIME_PARAMS: usize = 32;
+const SENSITIVE_PARAM_SUBSTRINGS: [&str; 12] = [
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "auth",
+    "cookie",
+    "credential",
+    "private",
+    "bearer",
+    "session",
+];
+
+pub fn validate_runtime_param(raw: &str) -> std::result::Result<(String, String), String> {
+    let Some((k_raw, v_raw)) = raw.split_once('=') else {
+        return Err("runtime parameter must use KEY=VALUE format".into());
+    };
+    let key = k_raw.trim();
+    let val = v_raw.trim();
+    if key.is_empty() || key.len() > 64 {
+        return Err("runtime parameter key must be 1..64 characters".into());
+    }
+    if !key
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+    {
+        return Err("runtime parameter key may only contain [A-Za-z0-9._-/]".into());
+    }
+    let key_lower = key.to_ascii_lowercase();
+    if SENSITIVE_PARAM_SUBSTRINGS
+        .iter()
+        .any(|s| key_lower.contains(s))
+    {
+        return Err(
+            "runtime parameter key looks sensitive; never record secrets in LoadCompass artifacts"
+                .into(),
+        );
+    }
+    if val.is_empty() || val.len() > 64 {
+        return Err("runtime parameter value must be 1..64 characters".into());
+    }
+    if val.chars().any(|c| c.is_control())
+        || val.contains("://")
+        || val.to_ascii_lowercase().starts_with("bearer ")
+    {
+        return Err(
+            "runtime parameter value must be a short sanitized scalar without URLs or credentials"
+                .into(),
+        );
+    }
+    Ok((key.to_string(), val.to_string()))
+}
+
+pub fn collect_runtime_params(
+    pairs: &[(String, String)],
+) -> std::result::Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in pairs {
+        let (vk, vv) = validate_runtime_param(&format!("{k}={v}"))?;
+        map.insert(vk, vv);
+        if map.len() > MAX_RUNTIME_PARAMS {
+            return Err(format!(
+                "too many runtime parameters (max {MAX_RUNTIME_PARAMS})"
+            ));
+        }
+    }
+    Ok(map)
 }
 
 fn new_w3c_traceparent() -> (String, String) {
@@ -2157,6 +2231,9 @@ pub async fn run_execution(
     descriptor["engine"] = json!("loadcompass-native-rust");
     descriptor["keep_alive"] = json!(policy.keep_alive);
     descriptor["trace_w3c"] = json!(policy.trace_w3c);
+    if !policy.runtime_params.is_empty() {
+        descriptor["runtime_params"] = json!(policy.runtime_params);
+    }
     descriptor["monitoring"] = json!({
         "max_error_rate": policy.max_error_rate,
         "max_stale_seconds": policy.max_stale_seconds,
