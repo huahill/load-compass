@@ -2,6 +2,8 @@
 
 [English](README.md) | **简体中文**
 
+[![变更日志](https://img.shields.io/badge/Keep_a_Changelog-2.0.0-E05735)](CHANGELOG.md) [变更日志](CHANGELOG.md)
+
 [![Rust 1.80+](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](#兼容范围)
 [![单文件原生二进制](https://img.shields.io/badge/runtime%20deps-0%20(native%20engine)-brightgreen.svg)](#兼容范围)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)

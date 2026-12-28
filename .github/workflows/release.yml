@@ -53,6 +53,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Render release notes from the tagged changelog
+        run: python3 scripts/changelog.py notes "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -67,7 +72,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ steps.meta.outputs.title }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: false
           files: |
             dist/lc-*
             dist/SHA256SUMS.txt

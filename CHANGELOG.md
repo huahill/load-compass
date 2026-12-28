@@ -1,21 +1,34 @@
 # Changelog
 
-All notable changes to LoadCompass are documented in this file.
-Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+This file records notable changes to LoadCompass. It follows
+[Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/) and
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
 ### Changed
+
 - **Compile-Time HTML Report Templates (`askama`)**
   - Migrated top-level L0, L1–L3 diagnosis, and comparison HTML report layouts plus stylesheet from hardcoded string literals in `src/report.rs` into compile-time Askama templates (`templates/base.html`, `templates/report.css`, `templates/l0.html`, `templates/diagnosis.html`, `templates/comparison.html`), preserving the single standalone binary, zero-JS offline output, strict CSP, and automatic HTML escaping.
 
+### Fixed
+
+- `lc plan` accepts ordinary business field names and colons in URIs without
+  false positives and reports the specific reason for validation failures.
+
 ### Added
-- **Unified Parameter & Mechanism Tuning Levers (`tuning_recommendations`)**
-  - Framework-agnostic diagnosis engine (`src/diagnosis.rs`) covering five universal capacity tuning levers across L1–L3: `concurrency_sizing` (Little's Law + resource headroom ceiling for async worker / consumer pools, with `hold` guardrails when DB pools/CPU/memory/locks are constrained), `connection_pool` (DB pool saturation & HTTP Keep-Alive reuse), `batching_and_caching` (distributed trace `N+1` & duplicate-call consolidation), `gateway_and_timeout` (Ingress/gateway queueing), and `runtime_and_quota` (CFS CPU throttling, container limits, and GC pauses).
-  - Surfaces quantified targets where mathematically derivable (`ASYNC_WORKER_CONCURRENCY_UNDERPROVISIONED`, `tune_async_worker_concurrency`, and the L2 Async Worker Concurrency Sizing card) alongside stop guardrails and typical config knobs in both English and Simplified Chinese Markdown & HTML reports.
-- **Mechanism-Agnostic Experiment Parameter Snapshots & Compare Diff (`--param KEY=VALUE`)**
-  - Repeatable sanitized `--param KEY=VALUE` flag on `lc run` and `lc diagnose` (rejecting sensitive/secret-looking keys and credentials) to record arbitrary service tuning parameters (`facts.runtime_params`) in `execution.json`, `diagnosis.json`, and HTML/Markdown reports.
-  - Automatic `parameter_changes` diffing (`changed`, `added`, `removed`, `unchanged`) in `lc compare` (`comparison.json`, `comparison.md`, and `report.html`) without blocking comparability, closing the "diagnose → tune → compare" loop for any service-specific mechanism.
+
+- Reports show trace spans by endpoint. Diagnosis covers concurrency,
+  connection pools, batching and caching, gateway timeouts, and runtime quotas.
+  Worker sizing recommendations include resource guardrails.
+- `lc run` and `lc diagnose` accept repeated sanitized `--param KEY=VALUE`
+  snapshots. `lc compare` shows parameter changes separately from comparability.
+- L2 and L3 support templated request headers. The examples include a Kubernetes
+  sandbox with a write guard, mock services and cleanup, plus stepped load plans.
+
+## [0.1.0] - 2026-12-27
+
+### Added
 
 - **Standalone Rust CLI & Built-In Native Async Load Engine**
   - Single-binary Rust executables (`lc` and `loadcompass`) powered by `tokio` + `hyper` + `native-tls` with zero Python, zero external `k6`, and zero external runtime dependencies (native macOS Security.framework & statically vendored OpenSSL on Linux).
@@ -40,3 +53,6 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Documentation & Governance**
   - Bilingual English-first `README.md` & `README.zh-CN.md`, language-grouped `docs/en/` & `docs/zh-CN/` (`guide.md`, `architecture.md`, `roadmap.md`), `SECURITY.md`, `CHANGELOG.md`, `LICENSE` (Apache-2.0), and synthetic example suites (`examples/`).
   - Automatic OS/shell locale detection for Markdown & HTML report output (`--lang` > `LC_LANG` > POSIX locale env vars > OS preferred locale > `en`).
+
+[Unreleased]: https://github.com/huahill/load-compass/compare/4d935d14a38944fd66a6714f2cd28f0b9d6107f7...main
+[0.1.0]: https://github.com/huahill/load-compass/commit/4d935d14a38944fd66a6714f2cd28f0b9d6107f7
