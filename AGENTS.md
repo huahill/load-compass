@@ -10,3 +10,14 @@
 
 - Develop on `main` using small, independently verifiable commits, or isolate major refactors on temporary branches.
 - Tag official releases with semantic version tags (`vX.Y.Z`). Pushing, tagging, and publishing require explicit authorization.
+
+## Changelog
+
+Record notable user-facing changes in English in [CHANGELOG.md](CHANGELOG.md)
+under `Unreleased` in the same change. Use only populated sections in this order:
+`Security`, `Removed`, `Changed`, `Deprecated`, `Fixed`, `Added`. Describe the effect
+on users, mark incompatible entries with **Breaking:** and link substantial
+migration steps. Omit internal work and routine dependency updates unless users
+need to act. Run `python3 scripts/changelog.py check` before submitting.
+
+Follow [the release checklist](CONTRIBUTING.md#release-changelog) when preparing a stable tag.

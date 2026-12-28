@@ -30,3 +30,16 @@ git diff --check
 - `docs/en/` & `docs/zh-CN/`: complete user guide, architecture & key design decisions, and L0–L3 roadmap.
 - `examples/`: runnable synthetic JSON specifications and datasets only.
 - Keep temporary plans, scratch notes, and live run outputs outside the repository.
+
+## Release changelog
+
+Keep user-facing changes in [Unreleased](CHANGELOG.md#unreleased). Check the
+file with `python3 scripts/changelog.py check` and run `python3 -B scripts/test_changelog.py`.
+Python 3.9+ is only needed for these maintenance commands.
+
+For stable releases, run `python3 scripts/changelog.py prepare X.Y.Z` once
+before committing the version change. Review `python3 scripts/changelog.py notes vX.Y.Z`
+and include the dated changelog in the release commit.
+Use the same version as `Cargo.toml`. The tag workflow reads the tagged changelog
+and publishes the notes with the standalone binaries and checksums. These local
+steps do not authorize a push, tag or publication.
