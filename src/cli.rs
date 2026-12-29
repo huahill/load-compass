@@ -220,7 +220,7 @@ enum Commands {
         /// Optional sanitized dependency time-series JSON
         #[arg(long)]
         dependencies: Option<PathBuf>,
-        /// Optional L0 summary.json of a real dependency Pod/middleware (repeatable NAME[:KIND]=PATH, e.g. --dep-service mysql:db=mysql-summary.json)
+        /// Optional L0 summary.json of a real or mock dependency Pod (repeatable NAME[:KIND][:MODE]=PATH, e.g. --dep-service mysql:db=mysql-summary.json --dep-service wiremock:mock=wiremock-summary.json)
         #[arg(long = "dep-service", value_parser = parse_dep_service_spec)]
         dep_services: Vec<DepServiceSpec>,
         /// Optional acceptance criteria JSON

@@ -25,16 +25,28 @@ This file records notable changes to LoadCompass. It follows
   false positives and reports the specific reason for validation failures.
 - Stopped labeling normal JVM waiting-state thread counts as external downstream
   I/O bottlenecks, aligned HikariCP high-utilization (>=80%, 0 pending) messaging
-  between Layer 6 and tuning recommendations, and distinguished L2 async terminal
-  failures from HTTP business assertion failures.
+  between Layer 6 and tuning recommendations, raised the zero-pending DB pool
+  worker-hold threshold from 70% to 85% so non-queuing pools do not mask
+  background scheduling issues, and distinguished L2 async terminal failures from
+  HTTP business assertion failures.
 
 ### Added
 
-- `lc diagnose` accepts repeatable `--dep-service NAME[:KIND]=SUMMARY_JSON`
-  flags to align L0 `summary.json` telemetry of real middleware or downstream
-  Pods (such as MySQL, Redis, or MQ) to the load window, surfacing dependency
-  CPU/memory saturation and CFS throttling directly as `DEPENDENCY_BOTTLENECK`
-  before secondary app-side symptoms.
+- L2/L3 async runs now record per-step queue fairness telemetry
+  (`l2_metrics.async_fairness` and `terminal_timed_out`) tracking FIFO overtaking
+  and completion spread; `lc diagnose` and `lc report` surface suspected unfair
+  scheduling or task starvation directly via
+  `ASYNC_QUEUE_STARVATION_OR_UNFAIR_SCHEDULING` and a dedicated
+  `queue_scheduling` tuning lever.
+- `lc diagnose` accepts repeatable `--dep-service NAME[:KIND][:MODE]=SUMMARY_JSON`
+  flags (including `NAME:mock=SUMMARY_JSON` and inferred mock names) to align
+  L0 `summary.json` telemetry of both real middleware/downstream Pods (such as
+  MySQL, Redis, or MQ) and sandbox mock fixtures (such as WireMock) to the load
+  window. Real dependency saturation surfaces as `DEPENDENCY_BOTTLENECK` ahead
+  of secondary app-side symptoms, while saturated mock fixtures invalidate the
+  measurement as `MOCK_DEPENDENCY_SATURATED` (`invalid_measurement`, retest
+  action `relieve_mock_dependency_fixture`) instead of blaming the target
+  service.
 - `load.max_concurrency` in `lc plan` specs is now optional and auto-sized safely
   (accounting for L2/L3 async poll timeouts), with a non-blocking
   `MAX_CONCURRENCY_MAY_CAP_ASYNC` notice when an explicit value is too small.

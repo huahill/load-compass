@@ -27,7 +27,7 @@ flowchart LR
 | L1–L3 计划审查 | `src/planning.rs` | 零网络零子进程、仅允许 `LC_*` 运行时认证头、L2/L3 隔离与拓扑门禁 |
 | 原生发压引擎与守卫 | `src/engine.rs` | 内置 `tokio` + `hyper` + `native-tls` 恒定到达率引擎、Keep-Alive 连接池、W3C `traceparent` 自动注入与慢请求 `trace_id` 采集、微秒级阶段计时、实时停测守卫、防误路由与晚到回调探针、排空与残留归零核验 |
 | 分布式链路 Span 聚合 | `src/tracing.rs` | 只读经 K8s API Service Proxy 或直连 URL 拉取 Tempo（OTLP JSON）/ Jaeger / Zipkin v2 链路，脱敏聚合慢 SQL 与下游 RPC Span 并检出 `N+1` 循环 |
-| 离线性能诊断 | `src/diagnosis.rs` | 四层流量口径、六层排障排除矩阵、内部 Span 热点归因（`TRACE_SPAN_BOTTLENECK`）、五大通用机制调优杠杆（`tuning_recommendations`）、脱敏 `--param` 实验参数快照、L2 受理/终态双口径、L3 逐跳瓶颈定位 |
+| 离线性能诊断 | `src/diagnosis.rs` | 四层流量口径、六层排障排除矩阵、内部 Span 热点归因（`TRACE_SPAN_BOTTLENECK`）、六大通用机制调优杠杆（`tuning_recommendations`，含异步队列公平性 / 饥饿检测）、脱敏 `--param` 实验参数快照、L2 受理/终态双口径、L3 逐跳瓶颈定位 |
 | 报告、回归与国际化 | `src/report.rs`、`templates/*.html`、`templates/report.css`、`src/regression.rs`、`src/i18n.rs` | 编译期 Askama 模板直接内嵌于单二进制中，零 JS 严格 CSP 单文件 HTML、默认自动转义、六维可比性前置门禁、`parameter_changes` 调参变更对照、集中式 `--lang en\|zh` 双语渲染 |
 
 ## 多语言与观测标准适配原则

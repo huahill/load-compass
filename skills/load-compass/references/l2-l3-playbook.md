@@ -29,6 +29,7 @@ LoadCompass 的 L2 / L3 只依赖标准 HTTP 契约，背后可由 **K8s 压测�
 1. **禁止全 0ms 瞬回**：为外部同步接口配置贴近线上的固定或分布延迟（例如 `50ms ~ 200ms`），否则压测无法暴露真实连接池、线程池与事务锁争用。
 2. **模拟真实异步状态机**：对异步轮询类外部依赖，前 1~2 次轮询返回 `RUNNING`，后续返回 `SUCCEEDED`（也可按比例注入超时或失败验证补偿链路）。
 3. **关闭后台定时清理任务**：在压测实例中禁用定时清理/回收调度器，满足 `isolation.dependencies.scheduler: "blocked"`，避免定时任务与压测清理互相干扰。
+4. **纳入 Mock Pod 监控**：关闭无界请求日志留存（如 WireMock 的 `--no-request-journal`）并设置合理线程/容器配额；压测收尾时用 `lc collect` 一并采集 Mock Pod 的 L0 `summary.json`，通过 `--dep-service wiremock:mock=summary.json` 并入 `lc diagnose`，防止 Mock 过载污染压测结论。
 
 ---
 

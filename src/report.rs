@@ -1047,13 +1047,20 @@ fn render_app_subchecks(
                     .pointer("/metrics/restarts_delta")
                     .and_then(|v| v.as_f64())
                     .is_some_and(|r| r > 0.0);
+            let name_esc = escape_html(dep["name"].as_str().unwrap_or("dependency"));
+            let cpu_pct = pct(cpu_r);
+            let thr_pct = pct(thr);
+            let mem_pct = pct(mem_r);
             items.push(i18n::rpt_dep_subcheck_li(
-                &escape_html(dep["name"].as_str().unwrap_or("dependency")),
-                dep["kind"].as_str().unwrap_or("dep"),
-                &pct(cpu_r),
-                &pct(thr),
-                &pct(mem_r),
-                degraded,
+                &i18n::DepSubcheck {
+                    name_esc: &name_esc,
+                    kind: dep["kind"].as_str().unwrap_or("dep"),
+                    is_mock: dep["mode"].as_str() == Some("mock"),
+                    cpu_pct: &cpu_pct,
+                    thr_pct: &thr_pct,
+                    mem_pct: &mem_pct,
+                    degraded,
+                },
                 lang,
             ));
         }
@@ -1316,8 +1323,15 @@ fn render_l2_lifecycle_parts(facts: &Value, lang: Lang) -> (String, String, Stri
         stage_pill(i18n::rpt("l2_s3", lang), drained, &drain_detail),
         stage_pill(i18n::rpt("l2_s4", lang), Some(cln_res_ok), &cln_res_detail),
     );
+    let fairness_warn = wl
+        .get("async_fairness")
+        .filter(|v| v.get("starvation_suspected").and_then(|b| b.as_bool()) == Some(true))
+        .and_then(|v| v["summary"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| i18n::rpt_l2_fairness_warn(&escape_html(s), lang))
+        .unwrap_or_default();
     let strip = format!(
-        r#"<h2>{}</h2><div class="l2-strip">{pills}</div>"#,
+        r#"<h2>{}</h2><div class="l2-strip">{pills}</div>{fairness_warn}"#,
         i18n::rpt("l2_heading", lang)
     );
     (strip, mock_warn, dep_details)
@@ -2224,6 +2238,7 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
         // Deduplicate actions already surfaced as rich tuning lever cards right above.
         let duplicated_by_tuning = (act_code == "tune_async_worker_concurrency"
             && tuning_cats.contains("concurrency_sizing"))
+            || (act_code == "fix_async_queue_fairness" && tuning_cats.contains("queue_scheduling"))
             || (act_code == "inspect_trace_spans" && tuning_cats.contains("batching_and_caching"));
         if duplicated_by_tuning {
             continue;

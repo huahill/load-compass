@@ -318,6 +318,10 @@ pub fn action_label(a: &str, lang: Lang) -> &str {
             "Tune Async Worker / Consumer Concurrency & Retest",
             "调整异步 Worker / 消费并发度并同档复测",
         ),
+        "fix_async_queue_fairness" => lang.t(
+            "Fix Async Queue Scheduling Fairness & Retest",
+            "修复异步队列调度公平性 / 饥饿问题并复测",
+        ),
         "raise_max_concurrency_and_replan" => lang.t(
             "Raise max_concurrency & Re-review Plan",
             "调高并发上限并重审计划",
@@ -325,6 +329,10 @@ pub fn action_label(a: &str, lang: Lang) -> &str {
         "relieve_load_generator_headroom" => {
             lang.t("Relieve Load Generator Headroom", "释放压测机资源余量")
         }
+        "relieve_mock_dependency_fixture" => lang.t(
+            "Relieve Mock Dependency Fixture Overload",
+            "解除 Mock 依赖夹具过载",
+        ),
         "verify_steady_arrival_pacing" => lang.t(
             "Inspect Arrival Drops & Latency Spikes",
             "核查掉速与延迟尖峰时间桶",
@@ -362,6 +370,10 @@ pub fn action_label(a: &str, lang: Lang) -> &str {
 pub fn hyp_label(c: &str, lang: Lang) -> &str {
     match c {
         "GENERATOR_BOTTLENECK" => lang.t("Load Generator Bottleneck", "发压端受限"),
+        "MOCK_DEPENDENCY_SATURATED" => lang.t(
+            "Mock Dependency Fixture Overloaded (Measurement Distorted)",
+            "Mock 依赖夹具过载（测量失真）",
+        ),
         "CONTAINER_CPU_THROTTLING" => lang.t("Container CPU CFS Throttling", "容器 CPU CFS 限流"),
         "NODE_NOISY_NEIGHBOR" => lang.t("Host Node Noisy Neighbor", "宿主机节点邻居抢占"),
         "CONNECTION_POOL_EXHAUSTION" => {
@@ -397,6 +409,10 @@ pub fn hyp_label(c: &str, lang: Lang) -> &str {
         "INTERNAL_CONTENTION_OR_LOGIC_DEFECT" => lang.t(
             "Internal Contention or Unobserved Dependency",
             "应用内部阻塞或未观测依赖",
+        ),
+        "ASYNC_QUEUE_STARVATION_OR_UNFAIR_SCHEDULING" => lang.t(
+            "Async Queue Starvation or Unfair Scheduling",
+            "异步队列调度不公平 / 任务饥饿",
         ),
         "ASYNC_WORKER_CONCURRENCY_UNDERPROVISIONED" => lang.t(
             "Async Worker / Consumer Concurrency Underprovisioned",
@@ -471,9 +487,17 @@ pub fn hyp_next_step(c: &str, lang: Lang) -> Option<&'static str> {
             "Resolve load generator concurrency limits or host saturation before re-measuring service capacity.",
             "先解决发压机并发上限或宿主余量不足，再重新验证服务真实承载力。",
         )),
+        "MOCK_DEPENDENCY_SATURATED" => Some(lang.t(
+            "Relieve sandbox mock Pod CPU/memory pressure (disable unbounded request journals/logs, raise mock worker threads or container limits) before re-measuring target service capacity.",
+            "先解除沙盒 Mock Pod 的 CPU/内存过载（关闭无界请求日志留存、调大 Mock 线程数或容器限额），再重新验证被测服务真实承载力。",
+        )),
         "INTERNAL_CONTENTION_OR_LOGIC_DEFECT" => Some(lang.t(
             "Inspect application error logs, internal locks, and unobserved downstream calls during failing buckets.",
             "按失败或慢响应时间桶排查应用错误日志、内部锁及未观测下游。",
+        )),
+        "ASYNC_QUEUE_STARVATION_OR_UNFAIR_SCHEDULING" => Some(lang.t(
+            "Inspect task claim ordering keys, cursor advancement, priority aging, or shard/row-lock skew so earlier tasks are not starved by newly arriving tasks; fix scheduling fairness before raising worker concurrency.",
+            "优先排查异步任务拉取排序键（如随机 ID 字典序扫描）、游标轮转、优先级防饥饿或热点分片锁，先消除“后到先跑、先到饿死”的调度偏向，再评估并发度扩容。",
         )),
         "ASYNC_WORKER_CONCURRENCY_UNDERPROVISIONED" => Some(lang.t(
             "Increase your service's async worker / consumer concurrency setting to the suggested range below (reserving DB pool and CPU headroom for synchronous APIs), then retest under the same tier.",
@@ -964,6 +988,10 @@ pub fn hyp_summary(code: &str, lang: Lang) -> &'static str {
             "Load generator resources or concurrency limit capped the applied arrival rate.",
             "发压端资源或并发上限受限，导致目标到达率未能稳定施加到被测服务。",
         ),
+        "MOCK_DEPENDENCY_SATURATED" => lang.t(
+            "A sandbox mock dependency saturated CPU/memory, throttled, restarted, or errored during load, distorting measurement.",
+            "压测沙盒中的 Mock 依赖在主窗内发生 CPU/内存饱和、CFS 限流、重启或报错，导致本次测量失真。",
+        ),
         "CONTAINER_CPU_THROTTLING" => lang.t(
             "Significant container CFS CPU throttling occurred in the load window, which can inflate tail latency even at modest average CPU.",
             "容器在主窗内出现明显 CFS CPU 限流，即使平均 CPU 不高也可能导致尾延迟飙升。",
@@ -1078,6 +1106,10 @@ pub fn hyp_missing_evidence(key: &str, lang: Lang) -> &'static str {
             "Downstream call logs or traces during error buckets",
             "按错误时间桶核对下游调用日志或链路追踪",
         ),
+        "mock_fixture_logs" => lang.t(
+            "Mock Pod GC/heap logs, request journal settings, and worker thread/connection limits",
+            "Mock Pod 的 GC/堆内存日志、请求日志留存配置及工作线程/连接上限",
+        ),
         "cpu_mem_profile" => lang.t(
             "CPU/memory flamegraph profiling data",
             "热点 CPU/内存剖析数据",
@@ -1133,6 +1165,10 @@ pub fn retest_reason(action: &str, lang: Lang) -> &'static str {
         "relieve_load_generator_headroom" => lang.t(
             "Generator overload distorted sampling; reduce host interference or use a higher-headroom generator and retest.",
             "压测机过载导致采样失真，需降低宿主干扰或更换余量充足的发压机后重测。",
+        ),
+        "relieve_mock_dependency_fixture" => lang.t(
+            "Sandbox mock dependency overload distorted test latency/errors; disable unbounded mock request retention, raise mock threads/quotas, verify mock health, and rerun.",
+            "沙盒 Mock 依赖过载导致压测延迟与错误失真；请关闭无界请求日志留存、调整 Mock 线程数或容器配额，确认 Mock 自身健康后再同档复测。",
         ),
         "verify_steady_arrival_pacing" => lang.t(
             "Inspect latency spikes or generator pauses in slow buckets and confirm steady arrival pacing before claiming capacity.",
@@ -2023,6 +2059,7 @@ pub fn worker_limiting_label(res: &str, lang: Lang) -> &'static str {
 
 pub fn tuning_category_label(cat: &str, lang: Lang) -> &'static str {
     match cat {
+        "queue_scheduling" => lang.t("Queue Scheduling & Fairness", "队列调度与公平性"),
         "concurrency_sizing" => lang.t("Concurrency / Worker Pool", "并发度 / 消费槽位"),
         "connection_pool" => lang.t("Connection Pool & Keep-Alive", "连接池与连接复用"),
         "batching_and_caching" => lang.t("Batching, Fan-Out & Caching", "批处理、并行与缓存"),
@@ -2043,6 +2080,10 @@ pub fn tuning_direction_meta(dir: &str, lang: Lang) -> (&'static str, &'static s
 
 pub fn tuning_knobs(kind: &str, lang: Lang) -> &'static str {
     match kind {
+        "queue_scheduling" => lang.t(
+            "Task claim sort key (time-ordered ID / created_at), round-robin scan cursor, priority aging, or shard/partition fairness",
+            "异步任务拉取排序键（如时间递增主键 / 创建时间排序）、轮询游标推进、优先级防饥饿老化或分片均衡策略",
+        ),
         "async_worker_concurrency" => lang.t(
             "Async worker / consumer concurrency, MQ prefetch count, background thread/virtual-thread semaphore, or bulkhead limit",
             "异步 Worker / 消费并发度、MQ prefetch、后台线程池 / 虚拟线程信号量或 Bulkhead 并发上限",
@@ -2197,26 +2238,125 @@ pub fn hyp_dep_bottleneck_summary(degraded: &[serde_json::Value], lang: Lang) ->
     }
 }
 
-pub fn rpt_dep_subcheck_li(
-    name_esc: &str,
-    kind: &str,
-    cpu_pct: &str,
-    thr_pct: &str,
-    mem_pct: &str,
-    degraded: bool,
-    lang: Lang,
-) -> String {
-    match (degraded, lang) {
-        (true, Lang::En) => format!(
+pub fn hyp_mock_dep_saturated_summary(degraded: &[serde_json::Value], lang: Lang) -> String {
+    let parts: Vec<String> = degraded
+        .iter()
+        .map(|d| {
+            let name = d["name"].as_str().unwrap_or("mock");
+            let kind = d["kind"].as_str().unwrap_or("mock");
+            let mut details = Vec::new();
+            if let Some(t) = d["cpu_throttling_peak"].as_f64() {
+                if t >= 0.15 {
+                    details.push(match lang {
+                        Lang::En => format!("CFS throttle {:.1}%", t * 100.0),
+                        Lang::Zh => format!("CFS 限流 {:.1}%", t * 100.0),
+                    });
+                }
+            }
+            if let Some(c) = d["cpu_limit_ratio_peak"].as_f64() {
+                details.push(match lang {
+                    Lang::En => format!("CPU {:.1}%", c * 100.0),
+                    Lang::Zh => format!("CPU {:.1}%", c * 100.0),
+                });
+            }
+            if let Some(m) = d["memory_limit_ratio_peak"].as_f64() {
+                if m >= 0.70 {
+                    details.push(match lang {
+                        Lang::En => format!("Mem {:.1}%", m * 100.0),
+                        Lang::Zh => format!("内存 {:.1}%", m * 100.0),
+                    });
+                }
+            }
+            if let Some(r) = d["restarts_delta"].as_f64() {
+                if r > 0.0 {
+                    details.push(match lang {
+                        Lang::En => format!("restarts {r:.0}"),
+                        Lang::Zh => format!("重启 {r:.0} 次"),
+                    });
+                }
+            }
+            if let Some(e) = d["error_rate_peak"].as_f64() {
+                if e > 0.0 {
+                    details.push(match lang {
+                        Lang::En => format!("err {:.1}%", e * 100.0),
+                        Lang::Zh => format!("错误率 {:.1}%", e * 100.0),
+                    });
+                }
+            }
+            if details.is_empty() {
+                format!("{name} ({kind})")
+            } else {
+                format!("{name} ({kind}: {})", details.join(" · "))
+            }
+        })
+        .collect();
+    let joined = parts.join(list_sep(lang));
+    match lang {
+        Lang::En => format!(
+            "Sandbox mock fixture overloaded during the load window ({joined}), distorting test results. Relieve mock CPU/memory pressure (e.g. disable unbounded request retention, raise mock threads/limits) before evaluating the target service."
+        ),
+        Lang::Zh => format!(
+            "压测主窗内沙盒 Mock 夹具自身过载（{joined}），导致本次测量失真。请先解除 Mock 的 CPU/内存瓶颈（如关闭无界请求日志留存、调大线程数或容器限额），再评估被测服务真实性能。"
+        ),
+    }
+}
+
+pub fn ce_mock_dep_saturated_msg(degraded: &[serde_json::Value], lang: Lang) -> String {
+    let names: Vec<&str> = degraded.iter().filter_map(|d| d["name"].as_str()).collect();
+    let joined = names.join(", ");
+    match lang {
+        Lang::En => format!(
+            "Sandbox mock dependency ({joined}) saturated or restarted during load, invalidating target-service capacity conclusions."
+        ),
+        Lang::Zh => format!(
+            "压测沙盒中的 Mock 依赖（{joined}）在主窗内过载、限流或重启，导致被测服务容量结论失真。"
+        ),
+    }
+}
+
+pub struct DepSubcheck<'a> {
+    pub name_esc: &'a str,
+    pub kind: &'a str,
+    pub is_mock: bool,
+    pub cpu_pct: &'a str,
+    pub thr_pct: &'a str,
+    pub mem_pct: &'a str,
+    pub degraded: bool,
+}
+
+pub fn rpt_dep_subcheck_li(d: &DepSubcheck<'_>, lang: Lang) -> String {
+    let DepSubcheck {
+        name_esc,
+        kind,
+        is_mock,
+        cpu_pct,
+        thr_pct,
+        mem_pct,
+        degraded,
+    } = d;
+    match (*is_mock, *degraded, lang) {
+        (true, true, Lang::En) => format!(
+            r#"<li class="sub-bad">● Mock fixture <code>{name_esc}</code> ({kind} · mock) overloaded (distorts measurement): CPU {cpu_pct} · CFS throttle {thr_pct} · Mem {mem_pct}</li>"#
+        ),
+        (true, true, Lang::Zh) => format!(
+            r#"<li class="sub-bad">● Mock 夹具 <code>{name_esc}</code>（{kind} · mock）过载（导致测量失真）：CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}</li>"#
+        ),
+        (true, false, Lang::En) => format!(
+            r#"<li class="sub-ok">✓ Mock fixture <code>{name_esc}</code> ({kind} · mock) healthy (CPU {cpu_pct} · CFS {thr_pct} · Mem {mem_pct})</li>"#
+        ),
+        (true, false, Lang::Zh) => format!(
+            r#"<li class="sub-ok">✓ Mock 夹具 <code>{name_esc}</code>（{kind} · mock）健康（CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}）</li>"#
+        ),
+        (false, true, Lang::En) => format!(
             r#"<li class="sub-bad">● Dependency <code>{name_esc}</code> ({kind}) bottleneck: CPU {cpu_pct} · CFS throttle {thr_pct} · Mem {mem_pct}</li>"#
         ),
-        (true, Lang::Zh) => format!(
+        (false, true, Lang::Zh) => format!(
             r#"<li class="sub-bad">● 依赖 <code>{name_esc}</code>（{kind}）受限：CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}</li>"#
         ),
-        (false, Lang::En) => format!(
+        (false, false, Lang::En) => format!(
             r#"<li class="sub-ok">✓ Dependency <code>{name_esc}</code> ({kind}) healthy (CPU {cpu_pct} · CFS {thr_pct} · Mem {mem_pct})</li>"#
         ),
-        (false, Lang::Zh) => format!(
+        (false, false, Lang::Zh) => format!(
             r#"<li class="sub-ok">✓ 依赖 <code>{name_esc}</code>（{kind}）健康（CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}）</li>"#
         ),
     }
@@ -2225,6 +2365,12 @@ pub fn rpt_dep_subcheck_li(
 pub fn tuning_guardrails(kind: &str, lim: &str, lang: Lang) -> String {
     let lim_lbl = worker_limiting_label(lim, lang);
     match (kind, lang) {
+        ("queue_scheduling", Lang::En) => {
+            "Eliminate FIFO overtaking and early-task starvation first; retest at the same rate before raising worker concurrency or DB pool size.".into()
+        }
+        ("queue_scheduling", Lang::Zh) => {
+            "先消除队列超车与早到任务饥饿，再同档复测验证终态与长尾收口，切勿在调度不公未修复前盲目调大并发或连接池。".into()
+        }
         ("async_worker_concurrency", Lang::En) => format!(
             "Watch {lim_lbl}; stop raising concurrency if DB pool pending > 0, DB pool active > 70%, CPU > 75%, or downstream 429/5xx rises."
         ),
@@ -2280,6 +2426,80 @@ pub fn tuning_guardrails(kind: &str, lim: &str, lang: Lang) -> String {
             "复测确认 GC 停顿占比降至 5% 以下，且堆上限相对容器内存保留至少 25% 堆外安全余量。".into()
         }
         _ => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hyp_async_starvation_summary(
+    step: &str,
+    overtaken_timed_out: u64,
+    eligible_timed_out: u64,
+    timed_out_overtaken_ratio: Option<f64>,
+    ok_overtake_ratio: Option<f64>,
+    ok_p10_ms: Option<f64>,
+    ok_p90_ms: Option<f64>,
+    early_timeout_rate: f64,
+    late_timeout_rate: f64,
+    lang: Lang,
+) -> String {
+    let spread_en = match (ok_p10_ms, ok_p90_ms) {
+        (Some(p10), Some(p90)) if p10 > 0.0 => {
+            format!(
+                " (completed tasks P10 {:.1}s vs P90 {:.1}s, {:.1}x spread)",
+                p10 / 1000.0,
+                p90 / 1000.0,
+                p90 / p10
+            )
+        }
+        _ => String::new(),
+    };
+    let spread_zh = match (ok_p10_ms, ok_p90_ms) {
+        (Some(p10), Some(p90)) if p10 > 0.0 => {
+            format!(
+                "（已完成任务 P10 {:.1}s vs P90 {:.1}s，分化 {:.1}x）",
+                p10 / 1000.0,
+                p90 / 1000.0,
+                p90 / p10
+            )
+        }
+        _ => String::new(),
+    };
+    if let Some(ratio) =
+        timed_out_overtaken_ratio.filter(|_| eligible_timed_out > 0 && overtaken_timed_out > 0)
+    {
+        match lang {
+            Lang::En => format!(
+                "Later-submitted tasks on `{step}` repeatedly overtook earlier tasks: {overtaken_timed_out}/{eligible_timed_out} ({:.0}%) timed-out tasks were bypassed by later tasks that completed first (early-half timeout {:.0}% vs late-half {:.0}%){spread_en}. Strongly points to unfair queue scheduling, biased scan ordering, or shard starvation rather than pure throughput saturation.",
+                ratio * 100.0,
+                early_timeout_rate * 100.0,
+                late_timeout_rate * 100.0,
+            ),
+            Lang::Zh => format!(
+                "同一接口 `{step}` 出现显著“后提交反超先提交”现象：{overtaken_timed_out}/{eligible_timed_out}（{:.0}%）个超时任务被更晚提交且顺利完成的任务超车（前半程超时率 {:.0}% vs 后半程 {:.0}%）{spread_zh}。强烈指向后台队列调度不公平、扫描排序偏向或分片饥饿，而非单纯吞吐打满。",
+                ratio * 100.0,
+                early_timeout_rate * 100.0,
+                late_timeout_rate * 100.0,
+            ),
+        }
+    } else {
+        let ov_pct = ok_overtake_ratio.unwrap_or(0.0) * 100.0;
+        match lang {
+            Lang::En => format!(
+                "Completed tasks on `{step}` showed severe FIFO order inversion ({ov_pct:.0}% later-submitted pairs finished ahead of earlier ones){spread_en}, indicating unfair queue scheduling, biased claim order, or shard starvation."
+            ),
+            Lang::Zh => format!(
+                "同一接口 `{step}` 的异步完成顺序出现显著逆序超车（{ov_pct:.0}% 后提交任务比先提交任务更早完成）{spread_zh}，指向后台队列调度不公平、拉取排序偏向或热点分片饥饿。"
+            ),
+        }
+    }
+}
+
+pub fn rpt_l2_fairness_warn(summary_esc: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            format!("<aside><strong>Async queue fairness alert:</strong> {summary_esc}</aside>")
+        }
+        Lang::Zh => format!("<aside><strong>异步队列公平性告警：</strong>{summary_esc}</aside>"),
     }
 }
 
@@ -2929,6 +3149,8 @@ pub fn diag_md_lines(
         ("l2_gates", Lang::Zh) => format!("- 防误路由探针: passed={a} (status={b}); 停压排空: drained={c}; 自动清理: passed={d} (status={e}); 残留核验: {f}"),
         ("l2_worker", Lang::En) => format!("- Async worker concurrency sizing ({a}): {b}"),
         ("l2_worker", Lang::Zh) => format!("- 异步 Worker 并发度评估 ({a}): {b}"),
+        ("l2_fairness", Lang::En) => format!("- Async queue fairness alert ({a}): {b}"),
+        ("l2_fairness", Lang::Zh) => format!("- 异步队列公平性告警 ({a}): {b}"),
         ("l2_iso", Lang::En) => format!("- Isolation dependencies: {a}"),
         ("l2_iso", Lang::Zh) => format!("- 隔离依赖边界: {a}"),
         ("l3_tr", Lang::En) => format!("- Correlated traces: {a} (completed {b}, failed {c}), E2E P95={d}ms"),

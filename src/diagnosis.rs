@@ -14,13 +14,50 @@ use std::sync::OnceLock;
 
 const DEPENDENCY_KINDS: [&str; 4] = ["db", "cache", "downstream_http", "queue"];
 
-/// CLI specification for attaching an L0 `summary.json` of a real dependency (DB, cache, MQ, or
-/// downstream microservice) to `lc diagnose`.
+/// CLI specification for attaching an L0 `summary.json` of a dependency or sandbox mock Pod
+/// (DB, cache, MQ, downstream microservice, or mock fixture) to `lc diagnose`.
 #[derive(Debug, Clone)]
 pub struct DepServiceSpec {
     pub name: String,
     pub kind: String,
+    pub mode: String,
     pub path: PathBuf,
+}
+
+fn infer_dep_mode(name: &str) -> &'static str {
+    let low = name.to_lowercase();
+    if low.contains("wiremock")
+        || low.contains("mock")
+        || low.contains("stub")
+        || low.contains("mountebank")
+        || low.contains("hoverfly")
+    {
+        "mock"
+    } else {
+        "real"
+    }
+}
+
+fn normalize_dep_kind(raw: &str) -> std::result::Result<&'static str, String> {
+    match raw.trim().to_lowercase().as_str() {
+        "db" | "database" => Ok("db"),
+        "cache" => Ok("cache"),
+        "queue" | "mq" | "broker" => Ok("queue"),
+        "downstream_http" | "http" | "service" | "rpc" => Ok("downstream_http"),
+        other => Err(format!(
+            "unsupported dependency kind '{other}'; expected db, cache, queue, or downstream_http"
+        )),
+    }
+}
+
+fn normalize_dep_mode(raw: &str) -> std::result::Result<&'static str, String> {
+    match raw.trim().to_lowercase().as_str() {
+        "real" => Ok("real"),
+        "mock" => Ok("mock"),
+        other => Err(format!(
+            "unsupported dependency mode '{other}'; expected real or mock"
+        )),
+    }
 }
 
 fn infer_dep_kind(name: &str) -> &'static str {
@@ -59,28 +96,48 @@ fn infer_dep_kind(name: &str) -> &'static str {
 
 pub fn parse_dep_service_spec(raw: &str) -> std::result::Result<DepServiceSpec, String> {
     let Some((lhs, rhs)) = raw.split_once('=') else {
-        return Err("expected NAME=PATH or NAME:KIND=PATH (e.g. mysql:db=summary.json)".into());
+        return Err(
+            "expected NAME=PATH, NAME:KIND=PATH, NAME:mock=PATH, or NAME:KIND:MODE=PATH (e.g. mysql:db=summary.json or wiremock:mock=summary.json)".into(),
+        );
     };
     let lhs = lhs.trim();
     let rhs = rhs.trim();
     if lhs.is_empty() || rhs.is_empty() {
         return Err("dependency name and summary.json path must be non-empty".into());
     }
-    let (name, kind) = if let Some((n, k)) = lhs.split_once(':') {
-        let norm_k = match k.trim().to_lowercase().as_str() {
-            "db" | "database" => "db",
-            "cache" => "cache",
-            "queue" | "mq" | "broker" => "queue",
-            "downstream_http" | "http" | "service" | "rpc" => "downstream_http",
-            other => {
-                return Err(format!(
-                    "unsupported dependency kind '{other}'; expected db, cache, queue, or downstream_http"
-                ))
+    let parts: Vec<&str> = lhs.split(':').map(str::trim).collect();
+    let (name, kind, mode) = match parts.as_slice() {
+        [n] => (
+            (*n).to_string(),
+            infer_dep_kind(n).to_string(),
+            infer_dep_mode(n).to_string(),
+        ),
+        [n, tag] => {
+            if let Ok(m) = normalize_dep_mode(tag) {
+                (
+                    (*n).to_string(),
+                    infer_dep_kind(n).to_string(),
+                    m.to_string(),
+                )
+            } else {
+                let k = normalize_dep_kind(tag)?;
+                (
+                    (*n).to_string(),
+                    k.to_string(),
+                    infer_dep_mode(n).to_string(),
+                )
             }
-        };
-        (n.trim().to_string(), norm_k.to_string())
-    } else {
-        (lhs.to_string(), infer_dep_kind(lhs).to_string())
+        }
+        [n, k_raw, m_raw] => {
+            let k = normalize_dep_kind(k_raw)?;
+            let m = normalize_dep_mode(m_raw)?;
+            ((*n).to_string(), k.to_string(), m.to_string())
+        }
+        _ => {
+            return Err(
+                "expected NAME=PATH, NAME:KIND=PATH, NAME:mock=PATH, or NAME:KIND:MODE=PATH".into(),
+            );
+        }
     };
     if name.is_empty()
         || name.len() > 64
@@ -93,6 +150,7 @@ pub fn parse_dep_service_spec(raw: &str) -> std::result::Result<DepServiceSpec, 
     Ok(DepServiceSpec {
         name,
         kind,
+        mode,
         path: PathBuf::from(rhs),
     })
 }
@@ -1356,10 +1414,13 @@ fn analyze_dependencies(
             }
         }
 
+        if spec.mode == "mock" {
+            mock_names.push(spec.name.clone());
+        }
         items_out.push(json!({
             "name": spec.name,
             "kind": spec.kind,
-            "mode": "real",
+            "mode": spec.mode,
             "source": sdoc.get("source").cloned().unwrap_or(Value::Null),
             "replica_count": replicas as i64,
             "metrics": dep_metrics,
@@ -2134,7 +2195,7 @@ pub fn diagnose_run_with_options(
             }
         };
 
-        write_lifecycle = Some(json!({
+        let mut wl_obj = json!({
             "submit_ok": raw_l2m.get("submit_ok").and_then(|v| v.as_i64()).unwrap_or(0),
             "submit_failed": raw_l2m.get("submit_failed").and_then(|v| v.as_i64()).unwrap_or(0),
             "submit_success_rate": round_val(sub_rate, 4),
@@ -2148,7 +2209,14 @@ pub fn diagnose_run_with_options(
             "cleanup": cleanup,
             "residue_check": residue,
             "isolation_dependencies": iso_sorted,
-        }));
+        });
+        if let Some(to) = raw_l2m.get("terminal_timed_out").and_then(|v| v.as_i64()) {
+            wl_obj["terminal_timed_out"] = json!(to);
+        }
+        if let Some(af) = raw_l2m.get("async_fairness").filter(|v| v.is_object()) {
+            wl_obj["async_fairness"] = af.clone();
+        }
+        write_lifecycle = Some(wl_obj);
 
         if reason == Some("misrouting_probe_failed") || probe.get("passed") == Some(&json!(false)) {
             misrouting_failed = true;
@@ -2566,8 +2634,94 @@ pub fn diagnose_run_with_options(
         );
     }
 
-    let hard_invalid =
-        generator_saturated || concurrency_capped || misrouting_failed || late_cb_failed;
+    let mut degraded_deps = Vec::new();
+    let mut degraded_mock_deps = Vec::new();
+    let mut observed_mock_dep = false;
+    if let Some(items) = deps_facts["items"].as_array() {
+        for dep in items {
+            let is_mock = dep["mode"].as_str() == Some("mock");
+            if is_mock {
+                observed_mock_dep = true;
+            }
+            let err_peak = dep["metrics"]
+                .get("error_rate")
+                .and_then(|v| v["peak"].as_f64());
+            let sat_peak = dep["metrics"]
+                .get("saturation")
+                .and_then(|v| v["peak"].as_f64());
+            let lat_peak = dep["metrics"]
+                .get("latency_p95_ms")
+                .and_then(|v| v["peak"].as_f64());
+            let lat_pre = dep["pre_window"]
+                .get("latency_p95_ms")
+                .and_then(|v| v["mean"].as_f64());
+            let cpu_thr = dep["metrics"]
+                .get("cpu_throttling")
+                .and_then(|v| v["peak"].as_f64());
+            let cpu_rat = dep["metrics"]
+                .get("cpu")
+                .and_then(|v| v["peak_ratio_of_limit"].as_f64());
+            let mem_rat = dep["metrics"]
+                .get("memory")
+                .and_then(|v| v["peak_ratio_of_limit"].as_f64());
+            let rst = dep["metrics"]
+                .get("restarts_delta")
+                .and_then(|v| v.as_f64());
+            let lat_spike = matches!((lat_peak, lat_pre), (Some(lp), Some(pre)) if pre > 0.0 && lp >= pre * 2.0);
+            if err_peak.is_some_and(|e| e > 0.0)
+                || sat_peak.is_some_and(|s| s >= 0.85)
+                || lat_spike
+                || cpu_thr.is_some_and(|t| t >= 0.15)
+                || cpu_rat.is_some_and(|c| c >= 0.80)
+                || mem_rat.is_some_and(|m| m >= 0.85)
+                || rst.is_some_and(|r| r > 0.0)
+            {
+                let item = json!({
+                    "name": dep["name"],
+                    "kind": dep["kind"],
+                    "mode": dep["mode"],
+                    "error_rate_peak": err_peak,
+                    "saturation_peak": sat_peak,
+                    "latency_p95_ms_peak": lat_peak,
+                    "cpu_throttling_peak": cpu_thr,
+                    "cpu_limit_ratio_peak": cpu_rat,
+                    "memory_limit_ratio_peak": mem_rat,
+                    "restarts_delta": rst,
+                });
+                if is_mock {
+                    degraded_mock_deps.push(item);
+                } else {
+                    degraded_deps.push(item);
+                }
+            }
+        }
+    }
+    if (!l2_mock_domains.is_empty() || !l3_mock_services.is_empty()) && !observed_mock_dep {
+        gaps.insert("mock_dependency_unobserved".into());
+    }
+    let mock_dep_saturated = !degraded_mock_deps.is_empty();
+    if mock_dep_saturated {
+        gaps.insert("mock_dependency_saturated".into());
+        let mock_names_actual: Vec<String> = degraded_mock_deps
+            .iter()
+            .map(|d| d["name"].as_str().unwrap_or("mock").to_string())
+            .collect();
+        add_counterexample(
+            &mut counterexamples,
+            "MOCK_DEPENDENCY_SATURATED",
+            "invalidates_bound",
+            "dependencies.mock_saturation",
+            json!(mock_names_actual),
+            json!("cpu<80%, mem<85%, cfs_throttle<15%, restarts=0, errors=0"),
+            i18n::ce_mock_dep_saturated_msg(&degraded_mock_deps, lang),
+        );
+    }
+
+    let hard_invalid = generator_saturated
+        || concurrency_capped
+        || mock_dep_saturated
+        || misrouting_failed
+        || late_cb_failed;
     let soft_invalid = arrival_shortfall || arrival_unstable;
     let l2_breached = terminal_breached
         || drain_incomplete
@@ -2720,57 +2874,6 @@ pub fn diagnose_run_with_options(
     let transfer_heavy = receiving_share.is_some_and(|s| s >= 0.30);
     let ttfb_dominant = ttfb_share.is_some_and(|s| s >= 0.65);
 
-    let mut degraded_deps = Vec::new();
-    if let Some(items) = deps_facts["items"].as_array() {
-        for dep in items {
-            let err_peak = dep["metrics"]
-                .get("error_rate")
-                .and_then(|v| v["peak"].as_f64());
-            let sat_peak = dep["metrics"]
-                .get("saturation")
-                .and_then(|v| v["peak"].as_f64());
-            let lat_peak = dep["metrics"]
-                .get("latency_p95_ms")
-                .and_then(|v| v["peak"].as_f64());
-            let lat_pre = dep["pre_window"]
-                .get("latency_p95_ms")
-                .and_then(|v| v["mean"].as_f64());
-            let cpu_thr = dep["metrics"]
-                .get("cpu_throttling")
-                .and_then(|v| v["peak"].as_f64());
-            let cpu_rat = dep["metrics"]
-                .get("cpu")
-                .and_then(|v| v["peak_ratio_of_limit"].as_f64());
-            let mem_rat = dep["metrics"]
-                .get("memory")
-                .and_then(|v| v["peak_ratio_of_limit"].as_f64());
-            let rst = dep["metrics"]
-                .get("restarts_delta")
-                .and_then(|v| v.as_f64());
-            let lat_spike = matches!((lat_peak, lat_pre), (Some(lp), Some(pre)) if pre > 0.0 && lp >= pre * 2.0);
-            if err_peak.is_some_and(|e| e > 0.0)
-                || sat_peak.is_some_and(|s| s >= 0.85)
-                || lat_spike
-                || cpu_thr.is_some_and(|t| t >= 0.15)
-                || cpu_rat.is_some_and(|c| c >= 0.80)
-                || mem_rat.is_some_and(|m| m >= 0.85)
-                || rst.is_some_and(|r| r > 0.0)
-            {
-                degraded_deps.push(json!({
-                    "name": dep["name"],
-                    "kind": dep["kind"],
-                    "error_rate_peak": err_peak,
-                    "saturation_peak": sat_peak,
-                    "latency_p95_ms_peak": lat_peak,
-                    "cpu_throttling_peak": cpu_thr,
-                    "cpu_limit_ratio_peak": cpu_rat,
-                    "memory_limit_ratio_peak": mem_rat,
-                    "restarts_delta": rst,
-                }));
-            }
-        }
-    }
-
     // 6-layer elimination audit
     let gen_status = if generator_saturated || concurrency_capped {
         "suspect"
@@ -2875,6 +2978,52 @@ pub fn diagnose_run_with_options(
                 format!("generator_cpu_peak={}", fmt_opt_str(&round_val(gen_cpu_peak, 4))),
             ],
             "missing_evidence": if hr_samples.is_empty() { vec![i18n::hyp_missing_evidence("gen_headroom", lang)] } else { vec![] },
+        }));
+    }
+    if mock_dep_saturated {
+        let mock_ev: Vec<String> = degraded_mock_deps
+            .iter()
+            .map(|d| {
+                let mut parts = Vec::new();
+                if let Some(c) = d["cpu_limit_ratio_peak"].as_f64() {
+                    parts.push(format!("cpu={:.1}%", c * 100.0));
+                }
+                if let Some(t) = d["cpu_throttling_peak"].as_f64() {
+                    parts.push(format!("cfs_throttle={:.1}%", t * 100.0));
+                }
+                if let Some(m) = d["memory_limit_ratio_peak"].as_f64() {
+                    parts.push(format!("mem={:.1}%", m * 100.0));
+                }
+                if let Some(r) = d["restarts_delta"].as_f64() {
+                    if r > 0.0 {
+                        parts.push(format!("restarts={r:.0}"));
+                    }
+                }
+                if let Some(e) = d["error_rate_peak"].as_f64() {
+                    if e > 0.0 {
+                        parts.push(format!("err={e}"));
+                    }
+                }
+                if let Some(p) = d["latency_p95_ms_peak"].as_f64() {
+                    parts.push(format!("p95={p}ms"));
+                }
+                if parts.is_empty() {
+                    parts.push(format!("sat={}", fmt_opt_str(&d["saturation_peak"])));
+                }
+                format!(
+                    "{}({}/mock): {}",
+                    d["name"].as_str().unwrap_or(""),
+                    d["kind"].as_str().unwrap_or(""),
+                    parts.join(", ")
+                )
+            })
+            .collect();
+        hypotheses.push(json!({
+            "code": "MOCK_DEPENDENCY_SATURATED",
+            "confidence": "high",
+            "summary": i18n::hyp_mock_dep_saturated_summary(&degraded_mock_deps, lang),
+            "supporting_evidence": mock_ev,
+            "missing_evidence": [i18n::hyp_missing_evidence("mock_fixture_logs", lang)],
         }));
     }
     if pod_throttled {
@@ -2998,10 +3147,16 @@ pub fn diagnose_run_with_options(
             "missing_evidence": [i18n::hyp_missing_evidence("dep_logs", lang)],
         });
         // Surface concrete dependency saturation/throttling ahead of downstream app symptoms
-        // (such as connection pool queueing or async backlog) while keeping GENERATOR_BOTTLENECK first.
+        // (such as connection pool queueing or async backlog) while keeping measurement-invalidating
+        // harness bottlenecks (GENERATOR_BOTTLENECK / MOCK_DEPENDENCY_SATURATED) first.
         let insert_idx = hypotheses
             .iter()
-            .position(|h| h["code"].as_str() != Some("GENERATOR_BOTTLENECK"))
+            .position(|h| {
+                !matches!(
+                    h["code"].as_str(),
+                    Some("GENERATOR_BOTTLENECK" | "MOCK_DEPENDENCY_SATURATED")
+                )
+            })
             .unwrap_or(hypotheses.len());
         hypotheses.insert(insert_idx, dep_hyp);
     }
@@ -3102,7 +3257,7 @@ pub fn diagnose_run_with_options(
                         || q_amp.is_some_and(|q| q >= 2.5 && comp_p95_ms.unwrap_or(0.0) >= 2000.0);
 
                     let db_pool_constrained =
-                        hikari_blocked || hikari_active_ratio.is_some_and(|r| r >= 0.70);
+                        hikari_blocked || hikari_active_ratio.is_some_and(|r| r >= 0.85);
                     let cpu_constrained = service_cpu_ratio.is_some_and(|r| r >= 0.70);
                     let mem_constrained =
                         service_mem_ratio.is_some_and(|r| r >= 0.80) || oom_detected;
@@ -3240,7 +3395,58 @@ pub fn diagnose_run_with_options(
         }
     }
 
-    if let Some(ws) = async_worker_sizing
+    let async_fairness_starvation: Option<(String, Value)> = write_lifecycle
+        .as_ref()
+        .and_then(|wl| wl.get("async_fairness"))
+        .filter(|af| af.get("starvation_suspected").and_then(|v| v.as_bool()) == Some(true))
+        .map(|af| {
+            let step = af["step"].as_str().unwrap_or("async").to_string();
+            let summary = i18n::hyp_async_starvation_summary(
+                &step,
+                af["overtaken_timed_out"].as_u64().unwrap_or(0),
+                af["eligible_timed_out"].as_u64().unwrap_or(0),
+                af["timed_out_overtaken_ratio"].as_f64(),
+                af["ok_overtake_ratio"].as_f64(),
+                af["ok_p10_ms"].as_f64(),
+                af["ok_p90_ms"].as_f64(),
+                af["early_half_timeout_rate"].as_f64().unwrap_or(0.0),
+                af["late_half_timeout_rate"].as_f64().unwrap_or(0.0),
+                lang,
+            );
+            (summary, af.clone())
+        });
+
+    if let Some((ref summary_txt, ref af)) = async_fairness_starvation {
+        if let Some(wl) = write_lifecycle.as_mut() {
+            wl["async_fairness"]["summary"] = json!(summary_txt);
+        }
+        let mut ev = vec![
+            format!("step={}", af["step"].as_str().unwrap_or("async")),
+            format!(
+                "overtaken_timed_out={}/{}",
+                af["overtaken_timed_out"].as_u64().unwrap_or(0),
+                af["eligible_timed_out"].as_u64().unwrap_or(0)
+            ),
+            format!(
+                "timed_out_overtaken_ratio={}",
+                fmt_opt_str(&af["timed_out_overtaken_ratio"])
+            ),
+            format!(
+                "ok_overtake_ratio={}",
+                fmt_opt_str(&af["ok_overtake_ratio"])
+            ),
+        ];
+        if let (Some(p10), Some(p90)) = (af["ok_p10_ms"].as_f64(), af["ok_p90_ms"].as_f64()) {
+            ev.push(format!("ok_p10_ms={p10:.1}, ok_p90_ms={p90:.1}"));
+        }
+        hypotheses.push(json!({
+            "code": "ASYNC_QUEUE_STARVATION_OR_UNFAIR_SCHEDULING",
+            "confidence": "high",
+            "summary": summary_txt,
+            "supporting_evidence": ev,
+            "missing_evidence": [i18n::hyp_missing_evidence("worker_logs", lang)],
+        }));
+    } else if let Some(ws) = async_worker_sizing
         .as_ref()
         .filter(|v| v["status"].as_str() == Some("underprovisioned"))
     {
@@ -3441,20 +3647,43 @@ pub fn diagnose_run_with_options(
         }
     }
 
-    // Unified framework-agnostic Parameter & Mechanism Tuning Levers (5 universal archetypes)
+    // Unified framework-agnostic Parameter & Mechanism Tuning Levers (6 universal archetypes)
     let mut tuning_recommendations: Vec<Value> = Vec::new();
+    // 0. Queue Scheduling & Fairness lever (highest priority when FIFO overtaking / starvation is detected)
+    if let Some((ref summary_txt, ref af)) = async_fairness_starvation {
+        tuning_recommendations.push(json!({
+            "category": "queue_scheduling",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("queue_scheduling", lang),
+            "summary": summary_txt,
+            "suggested_value": Value::Null,
+            "evidence": [
+                format!("step={}", af["step"].as_str().unwrap_or("async")),
+                format!(
+                    "overtaken_timed_out={}/{}",
+                    af["overtaken_timed_out"].as_u64().unwrap_or(0),
+                    af["eligible_timed_out"].as_u64().unwrap_or(0)
+                ),
+                format!("ok_overtake_ratio={}", fmt_opt_str(&af["ok_overtake_ratio"])),
+            ],
+            "guardrails": i18n::tuning_guardrails("queue_scheduling", "", lang),
+            "typical_knobs": i18n::tuning_knobs("queue_scheduling", lang),
+        }));
+    }
     // 1. Concurrency / Worker Pool lever
-    if let Some(ws) = async_worker_sizing.as_ref() {
-        let st = ws["status"].as_str().unwrap_or("healthy");
-        if st == "underprovisioned" {
-            let rec_r = ws["recommended_per_replica"].as_i64().unwrap_or(1);
-            let min_r = ws["recommended_min_per_replica"].as_i64().unwrap_or(rec_r);
-            let max_r = ws["recommended_max_per_replica"].as_i64().unwrap_or(rec_r);
-            let rec_tot = ws["recommended_total"].as_i64().unwrap_or(rec_r);
-            let reps = ws["replicas"].as_i64().unwrap_or(1);
-            let lim = ws["limiting_resource"].as_str().unwrap_or("unobserved");
-            let hr_sum = ws["headroom_summary"].as_str().unwrap_or("");
-            tuning_recommendations.push(json!({
+    if async_fairness_starvation.is_none() {
+        if let Some(ws) = async_worker_sizing.as_ref() {
+            let st = ws["status"].as_str().unwrap_or("healthy");
+            if st == "underprovisioned" {
+                let rec_r = ws["recommended_per_replica"].as_i64().unwrap_or(1);
+                let min_r = ws["recommended_min_per_replica"].as_i64().unwrap_or(rec_r);
+                let max_r = ws["recommended_max_per_replica"].as_i64().unwrap_or(rec_r);
+                let rec_tot = ws["recommended_total"].as_i64().unwrap_or(rec_r);
+                let reps = ws["replicas"].as_i64().unwrap_or(1);
+                let lim = ws["limiting_resource"].as_str().unwrap_or("unobserved");
+                let hr_sum = ws["headroom_summary"].as_str().unwrap_or("");
+                tuning_recommendations.push(json!({
                 "category": "concurrency_sizing",
                 "priority": "high",
                 "direction": "increase",
@@ -3475,10 +3704,10 @@ pub fn diagnose_run_with_options(
                 "guardrails": i18n::tuning_guardrails("async_worker_concurrency", lim, lang),
                 "typical_knobs": i18n::tuning_knobs("async_worker_concurrency", lang),
             }));
-        } else if st == "resource_constrained" {
-            let lim = ws["limiting_resource"].as_str().unwrap_or("unobserved");
-            let hr_sum = ws["headroom_summary"].as_str().unwrap_or("");
-            tuning_recommendations.push(json!({
+            } else if st == "resource_constrained" {
+                let lim = ws["limiting_resource"].as_str().unwrap_or("unobserved");
+                let hr_sum = ws["headroom_summary"].as_str().unwrap_or("");
+                tuning_recommendations.push(json!({
                 "category": "concurrency_sizing",
                 "priority": "high",
                 "direction": "hold",
@@ -3493,6 +3722,7 @@ pub fn diagnose_run_with_options(
                 "guardrails": i18n::tuning_guardrails("async_worker_hold", lim, lang),
                 "typical_knobs": i18n::tuning_knobs("async_worker_concurrency", lang),
             }));
+            }
         }
     }
     // 2. Batching, Fan-Out & Caching lever (from distributed trace breakdown)
@@ -3682,6 +3912,19 @@ pub fn diagnose_run_with_options(
     }
 
     // Retest plan
+    if mock_dep_saturated {
+        let mocks: Vec<String> = degraded_mock_deps
+            .iter()
+            .map(|d| d["name"].as_str().unwrap_or("mock").to_string())
+            .collect();
+        retest_plan.push(json!({
+            "action": "relieve_mock_dependency_fixture",
+            "reason": i18n::retest_reason("relieve_mock_dependency_fixture", lang),
+            "parameters": {
+                "saturated_mocks": mocks,
+            },
+        }));
+    }
     if let Some((op, kind, avg_calls, tot_ms, share, n_plus_one)) = dominant_trace_span.as_ref() {
         retest_plan.push(json!({
             "action": "optimize_dominant_trace_span",
@@ -3702,7 +3945,19 @@ pub fn diagnose_run_with_options(
             },
         }));
     }
-    if let Some(ws) = async_worker_sizing
+    if let Some((ref summary_txt, ref af)) = async_fairness_starvation {
+        retest_plan.push(json!({
+            "action": "fix_async_queue_fairness",
+            "reason": summary_txt,
+            "parameters": {
+                "step": af["step"].clone(),
+                "overtaken_timed_out": af["overtaken_timed_out"].clone(),
+                "eligible_timed_out": af["eligible_timed_out"].clone(),
+                "timed_out_overtaken_ratio": af["timed_out_overtaken_ratio"].clone(),
+                "ok_overtake_ratio": af["ok_overtake_ratio"].clone(),
+            },
+        }));
+    } else if let Some(ws) = async_worker_sizing
         .as_ref()
         .filter(|v| v["status"].as_str() == Some("underprovisioned"))
     {
@@ -4203,6 +4458,21 @@ pub fn diagnosis_markdown_lang(result: &Value, lang: Lang) -> String {
             &res_str,
             lang,
         ));
+        if let Some(af) = wl
+            .get("async_fairness")
+            .filter(|v| v.get("starvation_suspected").and_then(|b| b.as_bool()) == Some(true))
+        {
+            lines.push(i18n::diag_md_lines(
+                "l2_fairness",
+                af["step"].as_str().unwrap_or("async"),
+                af["summary"].as_str().unwrap_or(""),
+                "",
+                "",
+                "",
+                "",
+                lang,
+            ));
+        }
         if let Some(ws) = wl.get("worker_concurrency").filter(|v| v.is_object()) {
             lines.push(i18n::diag_md_lines(
                 "l2_worker",

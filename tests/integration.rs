@@ -2853,4 +2853,257 @@ fn tuning_levers_and_runtime_params_compare_diff_e2e() {
     assert_safe_html(&dep_html_zh);
     assert!(dep_html_zh.contains("依赖 <code>mysql</code>（db）受限"));
     assert!(dep_html_zh.contains("72.0%"));
+
+    // 8. L2 async queue starvation / FIFO overtaking surfaces as primary diagnosis & tuning lever
+    //    even when DB pool active ratio is 82% with 0 pending.
+    let mut exec_starved = read_json_file(&base_dir.join("execution.json"));
+    exec_starved["summary"]["l2_metrics"]["terminal_ok"] = json!(84);
+    exec_starved["summary"]["l2_metrics"]["terminal_failed"] = json!(57);
+    exec_starved["summary"]["l2_metrics"]["terminal_timed_out"] = json!(57);
+    exec_starved["summary"]["l2_metrics"]["terminal_success_rate"] = json!(0.5957);
+    exec_starved["summary"]["l2_metrics"]["completion_latency_ms"] = json!({
+        "observed": 141, "p50": 21205.0, "p95": 30483.0, "p99": 30562.0, "max": 30638.0
+    });
+    exec_starved["summary"]["l2_metrics"]["async_fairness"] = json!({
+        "step": "submit-work",
+        "observed": 141,
+        "ok_count": 84,
+        "timed_out_count": 57,
+        "explicit_failed_count": 0,
+        "ok_p10_ms": 9100.0,
+        "ok_p50_ms": 14500.0,
+        "ok_p90_ms": 27200.0,
+        "ok_spread_ratio": 2.99,
+        "gap_ms": 3625.0,
+        "eligible_timed_out": 42,
+        "overtaken_timed_out": 39,
+        "timed_out_overtaken_ratio": 0.9286,
+        "ok_compared_pairs": 1800,
+        "ok_overtake_pairs": 540,
+        "ok_overtake_ratio": 0.30,
+        "early_half_timeout_rate": 0.41,
+        "late_half_timeout_rate": 0.39,
+        "starvation_suspected": true
+    });
+    let exec_starved_path = base_dir.join("exec-starved.json");
+    write_json_file(&exec_starved_path, &exec_starved);
+    let mut svc_mid_pool = svc_headroom.clone();
+    svc_mid_pool["diagnostics"]["app_runtime"]["hikaricp_active_ratio"] =
+        json!([0.1, 0.82, 0.825, 0.80, 0.78, 0.2, 0.1, 0.1]);
+    svc_mid_pool["diagnostics"]["app_runtime"]["hikaricp_pending"] =
+        json!([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let svc_mid_path = tmp.path().join("svc-mid-pool.json");
+    write_json_file(&svc_mid_path, &svc_mid_pool);
+
+    let diag_starved_dir = tmp.path().join("diag-starved");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        exec_starved_path.to_str().unwrap(),
+        "--service",
+        svc_mid_path.to_str().unwrap(),
+        "--out",
+        diag_starved_dir.to_str().unwrap(),
+    ]);
+    let diag_starved = read_json_file(&diag_starved_dir.join("diagnosis.json"));
+    assert_eq!(
+        diag_starved["hypotheses"][0]["code"],
+        "ASYNC_QUEUE_STARVATION_OR_UNFAIR_SCHEDULING"
+    );
+    let st_tunings = diag_starved["tuning_recommendations"].as_array().unwrap();
+    assert_eq!(st_tunings[0]["category"], "queue_scheduling");
+    assert_eq!(st_tunings[0]["direction"], "optimize");
+    assert!(diag_starved["retest_plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["action"] == "fix_async_queue_fairness"));
+    let st_html_en = loadcompass::report::render_diagnosis_lang(
+        &diag_starved,
+        None,
+        loadcompass::i18n::Lang::En,
+    );
+    assert_safe_html(&st_html_en);
+    assert!(st_html_en.contains("Async Queue Starvation or Unfair Scheduling"));
+    assert!(st_html_en.contains("Queue Scheduling &amp; Fairness"));
+    assert!(st_html_en.contains("Async queue fairness alert:"));
+    assert!(!st_html_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let diag_starved_zh_dir = tmp.path().join("diag-starved-zh");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "zh",
+        "diagnose",
+        "--execution",
+        exec_starved_path.to_str().unwrap(),
+        "--service",
+        svc_mid_path.to_str().unwrap(),
+        "--out",
+        diag_starved_zh_dir.to_str().unwrap(),
+    ]);
+    let diag_starved_zh = read_json_file(&diag_starved_zh_dir.join("diagnosis.json"));
+    let st_html_zh = loadcompass::report::render_diagnosis_lang(
+        &diag_starved_zh,
+        None,
+        loadcompass::i18n::Lang::Zh,
+    );
+    assert_safe_html(&st_html_zh);
+    assert!(st_html_zh.contains("异步队列调度不公平 / 任务饥饿"));
+    assert!(st_html_zh.contains("队列调度与公平性"));
+    assert!(st_html_zh.contains("异步队列公平性告警："));
+
+    // 9. Saturated sandbox mock Pod via --dep-service NAME:mock=SUMMARY_JSON invalidates measurement
+    //    as MOCK_DEPENDENCY_SATURATED rather than blaming the target service or real dependencies.
+    let parsed_shorthand =
+        loadcompass::diagnosis::parse_dep_service_spec("wiremock:mock=/tmp/wm.json").unwrap();
+    assert_eq!(parsed_shorthand.name, "wiremock");
+    assert_eq!(parsed_shorthand.kind, "downstream_http");
+    assert_eq!(parsed_shorthand.mode, "mock");
+    let parsed_inferred =
+        loadcompass::diagnosis::parse_dep_service_spec("wiremock=/tmp/wm.json").unwrap();
+    assert_eq!(parsed_inferred.mode, "mock");
+    let parsed_explicit =
+        loadcompass::diagnosis::parse_dep_service_spec("fake-cache:cache:mock=/tmp/c.json")
+            .unwrap();
+    assert_eq!(parsed_explicit.kind, "cache");
+    assert_eq!(parsed_explicit.mode, "mock");
+    let parsed_real_override =
+        loadcompass::diagnosis::parse_dep_service_spec("mock-like-svc:http:real=/tmp/s.json")
+            .unwrap();
+    assert_eq!(parsed_real_override.mode, "real");
+    assert!(
+        loadcompass::diagnosis::parse_dep_service_spec("wiremock:http:invalid=/tmp/w.json")
+            .is_err()
+    );
+
+    let dep_mock_hot = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "dddddddddddddddddddddddddddddddd",
+        "source": "prometheus-live",
+        "target": {"service": "wiremock", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 1.0, "memory": 512.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.05, 0.99, 1.00, 0.98, 0.99, 0.2, 0.1, 0.05]},
+            "memory": {"values": [120.0, 460.0, 495.0, 502.0, 490.0, 480.0, 470.0, 460.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling": [0.0, 0.45, 0.60, 0.55, 0.50, 0.05, 0.0, 0.0],
+            "restarts_delta": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+    });
+    let dep_mock_hot_path = tmp.path().join("dep-wiremock-hot.json");
+    write_json_file(&dep_mock_hot_path, &dep_mock_hot);
+    let diag_mock_hot_dir = tmp.path().join("diag-mock-hot");
+    let mock_hot_code = run_from_args([
+        "lc",
+        "--lang",
+        "zh",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_headroom_path.to_str().unwrap(),
+        "--dep-service",
+        &format!("wiremock:mock={}", dep_mock_hot_path.to_str().unwrap()),
+        "--out",
+        diag_mock_hot_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(mock_hot_code, 3);
+    let diag_mock_hot = read_json_file(&diag_mock_hot_dir.join("diagnosis.json"));
+    assert_eq!(diag_mock_hot["verdict"], "invalid_measurement");
+    assert_eq!(
+        diag_mock_hot["hypotheses"][0]["code"],
+        "MOCK_DEPENDENCY_SATURATED"
+    );
+    assert!(!diag_mock_hot["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["code"] == "DEPENDENCY_BOTTLENECK"));
+    assert!(diag_mock_hot["counterexamples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["code"] == "MOCK_DEPENDENCY_SATURATED" && c["severity"] == "invalidates_bound"));
+    assert!(diag_mock_hot["retest_plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["action"] == "relieve_mock_dependency_fixture"));
+    let mock_hot_html_zh = loadcompass::report::render_diagnosis_lang(
+        &diag_mock_hot,
+        None,
+        loadcompass::i18n::Lang::Zh,
+    );
+    assert_safe_html(&mock_hot_html_zh);
+    assert!(mock_hot_html_zh.contains("Mock 依赖夹具过载"));
+    assert!(mock_hot_html_zh.contains("wiremock"));
+
+    // Healthy mock Pod does NOT trigger MOCK_DEPENDENCY_SATURATED and clears mock_dependency_unobserved.
+    let dep_mock_ok = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source": "prometheus-live",
+        "target": {"service": "wiremock", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 2.0, "memory": 1024.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.02, 0.06, 0.07, 0.06, 0.05, 0.02, 0.01, 0.01]},
+            "memory": {"values": [110.0, 120.0, 125.0, 122.0, 120.0, 118.0, 116.0, 115.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "restarts_delta": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+    });
+    let dep_mock_ok_path = tmp.path().join("dep-wiremock-ok.json");
+    write_json_file(&dep_mock_ok_path, &dep_mock_ok);
+    let diag_mock_ok_dir = tmp.path().join("diag-mock-ok");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_headroom_path.to_str().unwrap(),
+        "--dep-service",
+        &format!("wiremock:mock={}", dep_mock_ok_path.to_str().unwrap()),
+        "--out",
+        diag_mock_ok_dir.to_str().unwrap(),
+    ]);
+    let diag_mock_ok = read_json_file(&diag_mock_ok_dir.join("diagnosis.json"));
+    assert!(!diag_mock_ok["counterexamples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["code"] == "MOCK_DEPENDENCY_SATURATED"));
+    assert!(!diag_mock_ok["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g == "mock_dependency_unobserved"));
+    let mock_ok_html_en = loadcompass::report::render_diagnosis_lang(
+        &diag_mock_ok,
+        None,
+        loadcompass::i18n::Lang::En,
+    );
+    assert_safe_html(&mock_ok_html_en);
+    assert!(!mock_ok_html_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
 }

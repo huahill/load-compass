@@ -1542,6 +1542,182 @@ struct SlowTraceSample {
     ts: i64,
 }
 
+#[derive(Clone)]
+struct AsyncTaskSample {
+    step: String,
+    submit_ms: f64,
+    finish_ms: f64,
+    duration_ms: f64,
+    ok: bool,
+    timed_out: bool,
+}
+
+fn round_metric(val: f64, digits: i32) -> f64 {
+    let scale = 10_f64.powi(digits);
+    (val * scale).round() / scale
+}
+
+fn compute_async_fairness(samples: &[AsyncTaskSample]) -> Option<Value> {
+    let mut by_step: BTreeMap<&str, Vec<&AsyncTaskSample>> = BTreeMap::new();
+    for s in samples {
+        by_step.entry(s.step.as_str()).or_default().push(s);
+    }
+
+    let mut best: Option<(bool, f64, f64, usize, Value)> = None;
+    for (step, mut list) in by_step {
+        let observed = list.len();
+        if observed < 10 {
+            continue;
+        }
+        list.sort_by(|a, b| {
+            a.submit_ms
+                .total_cmp(&b.submit_ms)
+                .then_with(|| a.finish_ms.total_cmp(&b.finish_ms))
+        });
+
+        let mut ok_durs: Vec<f64> = Vec::new();
+        let mut timed_out_count: usize = 0;
+        let mut explicit_failed_count: usize = 0;
+        for s in &list {
+            if s.ok {
+                ok_durs.push(s.duration_ms);
+            } else if s.timed_out {
+                timed_out_count += 1;
+            } else {
+                explicit_failed_count += 1;
+            }
+        }
+        let ok_count = ok_durs.len();
+        ok_durs.sort_by(|a, b| a.total_cmp(b));
+        let pct_of = |sorted: &[f64], p: f64| -> Option<f64> {
+            if sorted.is_empty() {
+                return None;
+            }
+            let idx = ((sorted.len() as f64 * p).ceil() as usize)
+                .saturating_sub(1)
+                .min(sorted.len() - 1);
+            Some(sorted[idx])
+        };
+        let ok_p10_ms = pct_of(&ok_durs, 0.10);
+        let ok_p50_ms = pct_of(&ok_durs, 0.50);
+        let ok_p90_ms = pct_of(&ok_durs, 0.90);
+        let ok_spread_ratio = match (ok_p10_ms, ok_p90_ms) {
+            (Some(p10), Some(p90)) if p10 > 0.0 => Some(p90 / p10),
+            _ => None,
+        };
+        let gap_ms = (ok_p50_ms.unwrap_or(4000.0) * 0.25).clamp(1000.0, 5000.0);
+
+        let mid = observed / 2;
+        let early_timeouts = list[..mid].iter().filter(|s| s.timed_out).count();
+        let late_timeouts = list[mid..].iter().filter(|s| s.timed_out).count();
+        let early_half_timeout_rate = early_timeouts as f64 / mid.max(1) as f64;
+        let late_half_timeout_rate = late_timeouts as f64 / (observed - mid).max(1) as f64;
+
+        // Bound pairwise comparison to <= 1000 uniformly sampled tasks (preserving submit order).
+        let max_eval = 1000usize;
+        let eval: Vec<&AsyncTaskSample> = if observed <= max_eval {
+            list.clone()
+        } else {
+            (0..max_eval)
+                .map(|i| {
+                    let idx = (i * (observed - 1)) / (max_eval - 1);
+                    list[idx]
+                })
+                .collect()
+        };
+
+        let mut eligible_timed_out: usize = 0;
+        let mut overtaken_timed_out: usize = 0;
+        let mut ok_compared_pairs: usize = 0;
+        let mut ok_overtake_pairs: usize = 0;
+        for i in 0..eval.len() {
+            let si = eval[i];
+            if si.timed_out {
+                let mut has_later = false;
+                let mut overtaken = false;
+                for sj in &eval[(i + 1)..] {
+                    if sj.submit_ms >= si.submit_ms + gap_ms {
+                        has_later = true;
+                        if sj.ok && sj.finish_ms < si.finish_ms {
+                            overtaken = true;
+                            break;
+                        }
+                    }
+                }
+                if has_later {
+                    eligible_timed_out += 1;
+                    if overtaken {
+                        overtaken_timed_out += 1;
+                    }
+                }
+            } else if si.ok {
+                for sj in &eval[(i + 1)..] {
+                    if sj.ok && sj.submit_ms >= si.submit_ms + gap_ms {
+                        ok_compared_pairs += 1;
+                        if sj.finish_ms + gap_ms < si.finish_ms {
+                            ok_overtake_pairs += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let timed_out_overtaken_ratio = if eligible_timed_out > 0 {
+            Some(overtaken_timed_out as f64 / eligible_timed_out as f64)
+        } else {
+            None
+        };
+        let ok_overtake_ratio = if ok_compared_pairs > 0 {
+            Some(ok_overtake_pairs as f64 / ok_compared_pairs as f64)
+        } else {
+            None
+        };
+
+        let starvation_suspected = (overtaken_timed_out >= 3
+            && timed_out_overtaken_ratio.is_some_and(|r| r >= 0.35))
+            || (ok_compared_pairs >= 20
+                && ok_overtake_ratio.is_some_and(|r| r >= 0.25)
+                && ok_spread_ratio.is_some_and(|s| s >= 2.5)
+                && ok_p90_ms.is_some_and(|p90| p90 >= 5000.0));
+
+        let payload = json!({
+            "step": step,
+            "observed": observed,
+            "ok_count": ok_count,
+            "timed_out_count": timed_out_count,
+            "explicit_failed_count": explicit_failed_count,
+            "ok_p10_ms": ok_p10_ms.map(|v| round_metric(v, 3)),
+            "ok_p50_ms": ok_p50_ms.map(|v| round_metric(v, 3)),
+            "ok_p90_ms": ok_p90_ms.map(|v| round_metric(v, 3)),
+            "ok_spread_ratio": ok_spread_ratio.map(|v| round_metric(v, 2)),
+            "gap_ms": round_metric(gap_ms, 1),
+            "eligible_timed_out": eligible_timed_out,
+            "overtaken_timed_out": overtaken_timed_out,
+            "timed_out_overtaken_ratio": timed_out_overtaken_ratio.map(|v| round_metric(v, 4)),
+            "ok_compared_pairs": ok_compared_pairs,
+            "ok_overtake_pairs": ok_overtake_pairs,
+            "ok_overtake_ratio": ok_overtake_ratio.map(|v| round_metric(v, 4)),
+            "early_half_timeout_rate": round_metric(early_half_timeout_rate, 4),
+            "late_half_timeout_rate": round_metric(late_half_timeout_rate, 4),
+            "starvation_suspected": starvation_suspected,
+        });
+
+        let score_a = timed_out_overtaken_ratio.unwrap_or(0.0);
+        let score_b = ok_overtake_ratio.unwrap_or(0.0);
+        let replace = match &best {
+            None => true,
+            Some((b_sus, b_a, b_b, b_obs, _)) => {
+                (starvation_suspected, score_a, score_b, observed) > (*b_sus, *b_a, *b_b, *b_obs)
+            }
+        };
+        if replace {
+            best = Some((starvation_suspected, score_a, score_b, observed, payload));
+        }
+    }
+
+    best.map(|(_, _, _, _, val)| val)
+}
+
 struct AggState {
     buckets: BTreeMap<i64, Bucket>,
     steps_order: Vec<String>,
@@ -1566,9 +1742,12 @@ struct AggState {
     submit_failed: u64,
     terminal_ok: u64,
     terminal_failed: u64,
+    terminal_timed_out: u64,
     submit_latencies: Vec<f64>,
     completion_latencies: Vec<f64>,
+    async_samples: Vec<AsyncTaskSample>,
     peak_vus: Option<usize>,
+    run_started: Instant,
     last_http_event: Instant,
     headroom_source: String,
     headroom_samples: BTreeMap<i64, Value>,
@@ -1600,9 +1779,12 @@ impl AggState {
             submit_failed: 0,
             terminal_ok: 0,
             terminal_failed: 0,
+            terminal_timed_out: 0,
             submit_latencies: Vec::new(),
             completion_latencies: Vec::new(),
+            async_samples: Vec::new(),
             peak_vus: None,
+            run_started: now,
             last_http_event: now,
             headroom_source: "unavailable".into(),
             headroom_samples: BTreeMap::new(),
@@ -1737,6 +1919,31 @@ impl AggState {
         self.completion_latencies.push(completion_ms);
     }
 
+    fn record_l2_async_terminal(
+        &mut self,
+        step: &str,
+        submit_ok: bool,
+        submit_offset_ms: f64,
+        term_ok: bool,
+        timed_out: bool,
+        completion_ms: f64,
+    ) {
+        self.record_l2_terminal(term_ok, completion_ms);
+        if timed_out {
+            self.terminal_timed_out += 1;
+        }
+        if submit_ok {
+            self.async_samples.push(AsyncTaskSample {
+                step: step.to_string(),
+                submit_ms: submit_offset_ms,
+                finish_ms: submit_offset_ms + completion_ms,
+                duration_ms: completion_ms,
+                ok: term_ok,
+                timed_out,
+            });
+        }
+    }
+
     fn check_guards(&self, policy: &RunPolicy) -> Option<&'static str> {
         if let Some(max_err) = policy.max_error_rate {
             if self.actual_requests > 0
@@ -1840,16 +2047,21 @@ impl AggState {
         if self.submit_ok + self.submit_failed + self.terminal_ok + self.terminal_failed > 0 {
             let sub_tot = self.submit_ok + self.submit_failed;
             let term_tot = self.terminal_ok + self.terminal_failed;
-            summary["l2_metrics"] = json!({
+            let mut l2m = json!({
                 "submit_ok": self.submit_ok,
                 "submit_failed": self.submit_failed,
                 "submit_success_rate": if sub_tot > 0 { Some((self.submit_ok as f64 / sub_tot as f64 * 10000.0).round() / 10000.0) } else { None },
                 "terminal_ok": self.terminal_ok,
                 "terminal_failed": self.terminal_failed,
+                "terminal_timed_out": self.terminal_timed_out,
                 "terminal_success_rate": if term_tot > 0 { Some((self.terminal_ok as f64 / term_tot as f64 * 10000.0).round() / 10000.0) } else { None },
                 "submit_latency_ms": latency_summary(&self.submit_latencies),
                 "completion_latency_ms": latency_summary(&self.completion_latencies),
             });
+            if let Some(fairness) = compute_async_fairness(&self.async_samples) {
+                l2m["async_fairness"] = fairness;
+            }
+            summary["l2_metrics"] = l2m;
         }
         let buckets: Vec<Value> = self
             .buckets
@@ -2101,11 +2313,16 @@ async fn execute_step(
     }
     if eff == "async" {
         if let Some(poll) = step.get("poll").and_then(|v| v.as_object()) {
-            {
+            let submit_offset_ms = {
                 let mut st = agg.lock().unwrap();
                 st.record_l2_submit(ok, resp.duration_ms);
-            }
+                t_submit
+                    .saturating_duration_since(st.run_started)
+                    .as_secs_f64()
+                    * 1000.0
+            };
             let mut term_ok = false;
+            let mut timed_out = false;
             if ok {
                 let interval_ms = poll["interval_ms"].as_u64().unwrap_or(200);
                 let timeout_ms = poll["timeout_ms"].as_u64().unwrap_or(10_000);
@@ -2164,6 +2381,7 @@ async fn execute_step(
                     tokio::time::sleep(Duration::from_millis(interval_ms)).await;
                 }
                 if !settled {
+                    timed_out = true;
                     if let Some(cancel) = poll.get("cancel").and_then(|v| v.as_object()) {
                         let c_path = fill_template_str(
                             cancel["path"].as_str().unwrap_or("/"),
@@ -2206,7 +2424,14 @@ async fn execute_step(
             }
             let comp_ms = t_submit.elapsed().as_secs_f64() * 1000.0;
             let mut st = agg.lock().unwrap();
-            st.record_l2_terminal(term_ok, comp_ms);
+            st.record_l2_async_terminal(
+                step_name,
+                ok,
+                submit_offset_ms,
+                term_ok,
+                timed_out,
+                comp_ms,
+            );
             return term_ok;
         }
     }
@@ -2659,5 +2884,84 @@ pub async fn run_execution(
         descriptor,
         metrics_doc: Some(metrics_doc),
         exit_code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_async_fairness, AsyncTaskSample};
+
+    #[test]
+    fn async_fairness_clears_healthy_and_fair_fifo_overload() {
+        // 1. Healthy FIFO: every task finishes in ~4s in submission order.
+        let healthy: Vec<AsyncTaskSample> = (0..30)
+            .map(|i| {
+                let submit = i as f64 * 500.0;
+                let dur = 4000.0 + (i % 3) as f64 * 100.0;
+                AsyncTaskSample {
+                    step: "create-job".into(),
+                    submit_ms: submit,
+                    finish_ms: submit + dur,
+                    duration_ms: dur,
+                    ok: true,
+                    timed_out: false,
+                }
+            })
+            .collect();
+        let hf = compute_async_fairness(&healthy).expect("fairness computed");
+        assert_eq!(hf["starvation_suspected"], false);
+        assert_eq!(hf["overtaken_timed_out"], 0);
+        assert_eq!(hf["ok_overtake_ratio"], 0.0);
+
+        // 2. Fair FIFO overload: early tasks succeed while late tasks queue past 30s timeout.
+        let fair_overload: Vec<AsyncTaskSample> = (0..30)
+            .map(|i| {
+                let submit = i as f64 * 500.0;
+                let ok = i < 18;
+                let dur = if ok {
+                    6000.0 + i as f64 * 1000.0
+                } else {
+                    30_000.0
+                };
+                AsyncTaskSample {
+                    step: "create-job".into(),
+                    submit_ms: submit,
+                    finish_ms: submit + dur,
+                    duration_ms: dur,
+                    ok,
+                    timed_out: !ok,
+                }
+            })
+            .collect();
+        let fof = compute_async_fairness(&fair_overload).expect("fairness computed");
+        assert_eq!(fof["starvation_suspected"], false);
+        assert_eq!(fof["overtaken_timed_out"], 0);
+        assert!(fof["late_half_timeout_rate"].as_f64().unwrap() > 0.5);
+        assert!(fof["early_half_timeout_rate"].as_f64().unwrap() < 0.1);
+    }
+
+    #[test]
+    fn async_fairness_detects_starvation_when_later_tasks_overtake_early_timeouts() {
+        // Simulated unfair queue (e.g. biased key scan): even indices finish in 9s,
+        // odd indices starve until the 30s timeout even when submitted early.
+        let starved: Vec<AsyncTaskSample> = (0..40)
+            .map(|i| {
+                let submit = i as f64 * 500.0;
+                let ok = i % 2 == 0;
+                let dur = if ok { 9000.0 } else { 30_000.0 };
+                AsyncTaskSample {
+                    step: "create-job".into(),
+                    submit_ms: submit,
+                    finish_ms: submit + dur,
+                    duration_ms: dur,
+                    ok,
+                    timed_out: !ok,
+                }
+            })
+            .collect();
+        let sf = compute_async_fairness(&starved).expect("fairness computed");
+        assert_eq!(sf["starvation_suspected"], true);
+        assert!(sf["overtaken_timed_out"].as_u64().unwrap() >= 10);
+        assert!(sf["timed_out_overtaken_ratio"].as_f64().unwrap() >= 0.8);
     }
 }
