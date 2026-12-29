@@ -3206,3 +3206,255 @@ fn trace_backend_outage_surfaces_in_diagnose_and_report() {
         .chars()
         .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
 }
+
+#[test]
+fn db_engine_diagnostics_detects_mysql_and_postgres_bottlenecks_with_sql_trace_correlation() {
+    let tmp = TempDir::new("db-engine-diag");
+    let base_dir = repo_root().join("examples/l1.4-synthetic");
+    let exec_doc = read_json_file(&base_dir.join("execution.json"));
+    let start_ts = exec_doc["window"]["started_unix"].as_i64().unwrap();
+
+    // 1. Target service has ample CPU/memory headroom (bottleneck is inside DB engine)
+    let svc_doc = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "11111111111111111111111111111111",
+        "source": "prometheus-live",
+        "target": exec_doc["target"],
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 2048.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.2, 0.8, 0.9, 0.85, 0.9, 0.3, 0.2, 0.15]},
+            "memory": {"values": [400.0, 500.0, 520.0, 510.0, 500.0, 490.0, 480.0, 470.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling": [0.0, 0.01, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "restarts_delta": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+    });
+    let svc_path = tmp.path().join("svc.json");
+    write_json_file(&svc_path, &svc_doc);
+
+    // 2. MySQL dependency with severe full-table scans, disk tmp spills, and row-lock waits
+    let mysql_bad = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "22222222222222222222222222222222",
+        "source": "prometheus-live",
+        "target": {"service": "mysql", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 2048.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.1, 1.8, 2.2, 2.1, 1.9, 0.3, 0.1, 0.1]},
+            "memory": {"values": [500.0, 620.0, 640.0, 630.0, 625.0, 610.0, 600.0, 595.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "restarts_delta": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "host_node_iowait_ratio": [0.01, 0.04, 0.05, 0.04, 0.03, 0.01, 0.01, 0.01],
+            "db_engine": {
+                "engine": "mysql",
+                "connections_active_ratio": [0.1, 0.55, 0.62, 0.60, 0.58, 0.2, 0.1, 0.1],
+                "threads_running": [1.0, 38.0, 52.0, 48.0, 44.0, 3.0, 1.0, 1.0],
+                "full_scan_rows_per_sec": [100.0, 420000.0, 890000.0, 750000.0, 610000.0, 500.0, 100.0, 100.0],
+                "disk_tmp_spills_per_sec": [0.0, 28.0, 45.5, 41.0, 36.0, 0.0, 0.0, 0.0],
+                "lock_wait_ms_per_sec": [0.0, 380.0, 620.0, 510.0, 440.0, 0.0, 0.0, 0.0],
+                "disk_fsyncs_per_sec": [2.0, 110.0, 130.0, 120.0, 115.0, 5.0, 2.0, 2.0],
+                "commits_per_sec": [5.0, 180.0, 210.0, 200.0, 195.0, 10.0, 5.0, 5.0]
+            }
+        }
+    });
+    let mysql_bad_path = tmp.path().join("dep-mysql-bad.json");
+    write_json_file(&mysql_bad_path, &mysql_bad);
+
+    // 3. Distributed trace breakdown with a dominant DB SQL span for cross-correlation
+    let traces_doc = json!({
+        "schema": 1,
+        "level": "traces",
+        "run": exec_doc["run"],
+        "target": exec_doc["target"],
+        "scenario": exec_doc["scenario"],
+        "backend": "tempo",
+        "backend_status": "ok",
+        "queried_traces": 5,
+        "found_traces": 5,
+        "total_spans": 120,
+        "top_spans": [
+            {
+                "operation": "SELECT workflow_task_attempt JOIN workflow_task",
+                "service": "orders-api",
+                "kind": "db",
+                "calls_per_trace": 8.0,
+                "single_p50_ms": 140.0,
+                "single_p95_ms": 380.0,
+                "avg_total_per_trace_ms": 1120.0,
+                "share_of_trace": 0.68
+            }
+        ],
+        "by_step": {},
+        "n_plus_one_suspects": [],
+        "traces": []
+    });
+    let traces_path = tmp.path().join("traces-sql.json");
+    write_json_file(&traces_path, &traces_doc);
+
+    let diag_zh_dir = tmp.path().join("diag-mysql-zh");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "zh",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_path.to_str().unwrap(),
+        "--dep-service",
+        &format!("mysql:db={}", mysql_bad_path.to_str().unwrap()),
+        "--traces",
+        traces_path.to_str().unwrap(),
+        "--out",
+        diag_zh_dir.to_str().unwrap(),
+    ]);
+    let diag_zh = read_json_file(&diag_zh_dir.join("diagnosis.json"));
+    let hyps = diag_zh["hypotheses"].as_array().unwrap();
+    let db_hyp = hyps
+        .iter()
+        .find(|h| h["code"] == "DB_ENGINE_BOTTLENECK")
+        .expect("expected DB_ENGINE_BOTTLENECK hypothesis");
+    assert!(db_hyp["summary"]
+        .as_str()
+        .unwrap()
+        .contains("SELECT workflow_task_attempt JOIN workflow_task"));
+    let levers = diag_zh["tuning_recommendations"].as_array().unwrap();
+    assert!(levers.iter().any(|l| l["category"] == "database_engine"));
+
+    let html_zh =
+        loadcompass::report::render_diagnosis_lang(&diag_zh, None, loadcompass::i18n::Lang::Zh);
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("数据库引擎"));
+    assert!(html_zh.contains("SELECT workflow_task_attempt JOIN workflow_task"));
+
+    // 4. PostgreSQL dependency with high host iowait + fsyncs + deadlocks (EN report, zero Chinese)
+    let pg_bad = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "33333333333333333333333333333333",
+        "source": "prometheus-live",
+        "target": {"service": "orders-pg", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 4096.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.1, 0.9, 1.0, 0.95, 0.9, 0.2, 0.1, 0.1]},
+            "memory": {"values": [900.0, 1024.0, 1050.0, 1040.0, 1020.0, 980.0, 960.0, 950.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "restarts_delta": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "host_node_iowait_ratio": [0.01, 0.22, 0.28, 0.25, 0.19, 0.02, 0.01, 0.01],
+            "db_engine": {
+                "engine": "postgresql",
+                "connections_active_ratio": [0.1, 0.88, 0.92, 0.90, 0.86, 0.2, 0.1, 0.1],
+                "full_scan_rows_per_sec": [50.0, 400.0, 500.0, 450.0, 420.0, 50.0, 50.0, 50.0],
+                "disk_tmp_spills_per_sec": [0.0, 1.0, 2.0, 1.5, 1.0, 0.0, 0.0, 0.0],
+                "lock_wait_ms_per_sec": [0.0, 50.0, 80.0, 60.0, 40.0, 0.0, 0.0, 0.0],
+                "disk_fsyncs_per_sec": [5.0, 280.0, 340.0, 310.0, 290.0, 10.0, 5.0, 5.0],
+                "deadlocks_per_sec": [0.0, 0.2, 0.4, 0.2, 0.0, 0.0, 0.0, 0.0]
+            }
+        }
+    });
+    let pg_bad_path = tmp.path().join("dep-pg-bad.json");
+    write_json_file(&pg_bad_path, &pg_bad);
+
+    let diag_pg_dir = tmp.path().join("diag-pg-en");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_path.to_str().unwrap(),
+        "--dep-service",
+        &format!("orders-pg:db={}", pg_bad_path.to_str().unwrap()),
+        "--out",
+        diag_pg_dir.to_str().unwrap(),
+    ]);
+    let diag_pg = read_json_file(&diag_pg_dir.join("diagnosis.json"));
+    assert!(diag_pg["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["code"] == "DB_ENGINE_BOTTLENECK"));
+    let html_pg_en =
+        loadcompass::report::render_diagnosis_lang(&diag_pg, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_pg_en);
+    assert!(html_pg_en.contains("postgresql"));
+    assert!(html_pg_en.contains("Database Engine"));
+    assert!(!html_pg_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    // 5. Healthy DB engine emits no DB_ENGINE_BOTTLENECK hypothesis
+    let mysql_ok = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "44444444444444444444444444444444",
+        "source": "prometheus-live",
+        "target": {"service": "mysql", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 2048.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.1, 0.5, 0.6, 0.55, 0.5, 0.2, 0.1, 0.1]},
+            "memory": {"values": [500.0, 520.0, 525.0, 522.0, 520.0, 515.0, 510.0, 505.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "restarts_delta": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "host_node_iowait_ratio": [0.01, 0.02, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01],
+            "db_engine": {
+                "engine": "mysql",
+                "connections_active_ratio": [0.1, 0.25, 0.28, 0.26, 0.24, 0.1, 0.1, 0.1],
+                "full_scan_rows_per_sec": [10.0, 200.0, 250.0, 210.0, 180.0, 10.0, 10.0, 10.0],
+                "disk_tmp_spills_per_sec": [0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "lock_wait_ms_per_sec": [0.0, 5.0, 8.0, 6.0, 4.0, 0.0, 0.0, 0.0],
+                "disk_fsyncs_per_sec": [2.0, 40.0, 45.0, 42.0, 38.0, 4.0, 2.0, 2.0]
+            }
+        }
+    });
+    let mysql_ok_path = tmp.path().join("dep-mysql-ok.json");
+    write_json_file(&mysql_ok_path, &mysql_ok);
+    let diag_ok_dir = tmp.path().join("diag-mysql-ok");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_path.to_str().unwrap(),
+        "--dep-service",
+        &format!("mysql:db={}", mysql_ok_path.to_str().unwrap()),
+        "--out",
+        diag_ok_dir.to_str().unwrap(),
+    ]);
+    let diag_ok = read_json_file(&diag_ok_dir.join("diagnosis.json"));
+    assert!(!diag_ok["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["code"] == "DB_ENGINE_BOTTLENECK"));
+    let html_ok_en =
+        loadcompass::report::render_diagnosis_lang(&diag_ok, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_ok_en);
+    assert!(html_ok_en.contains("✓ DB engine"));
+}

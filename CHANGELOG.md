@@ -32,6 +32,13 @@ This file records notable changes to LoadCompass. It follows
 
 ### Added
 
+- Generic, zero-credential database engine diagnostics across MySQL/MariaDB
+  (`mysqld_exporter`) and PostgreSQL (`postgres_exporter`): `lc collect`
+  auto-discovers sidecar or standalone exporter metrics (normalized into full
+  table/index scan rows/s, on-disk temp/filesort spills/s, row-lock wait ms/s,
+  disk fsyncs/s, active connection ratio, deadlocks/s, and host `iowait`), and
+  `lc diagnose` / `lc report` surface `DB_ENGINE_BOTTLENECK` with automatic
+  cross-correlation to slow SQL spans from `lc traces`.
 - `lc traces` now distinguishes unreachable/crashed tracing backends
   (`backend_status: "unreachable"` with sanitized `backend_error` and
   consecutive-failure short-circuiting) from empty lookups (`"empty"`);

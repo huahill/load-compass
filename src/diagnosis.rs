@@ -864,9 +864,11 @@ fn analyze_service_diagnostics(
             "network_drops_peak": Value::Null,
             "restarts_delta": Value::Null,
             "host_node_cpu_peak": Value::Null,
+            "host_node_iowait_peak": Value::Null,
             "host_node_count": 0,
             "limits_source": Value::Null,
             "capability_coverage": {},
+            "db_engine": Value::Null,
             "hikaricp_pending_peak": Value::Null,
             "hikaricp_active_ratio_peak": Value::Null,
             "jvm_gc_pause_peak": Value::Null,
@@ -905,15 +907,35 @@ fn analyze_service_diagnostics(
         }
     }
 
+    let db_eng_summary = diag
+        .get("db_engine")
+        .and_then(|v| v.as_object())
+        .map(|db| {
+            json!({
+                "engine": db.get("engine").cloned().unwrap_or(Value::Null),
+                "connections_active_ratio_peak": peak_of(db.get("connections_active_ratio")),
+                "threads_running_peak": peak_of(db.get("threads_running")),
+                "full_scan_rows_per_sec_peak": peak_of(db.get("full_scan_rows_per_sec")),
+                "disk_tmp_spills_per_sec_peak": peak_of(db.get("disk_tmp_spills_per_sec")),
+                "lock_wait_ms_per_sec_peak": peak_of(db.get("lock_wait_ms_per_sec")),
+                "disk_fsyncs_per_sec_peak": peak_of(db.get("disk_fsyncs_per_sec")),
+                "commits_per_sec_peak": peak_of(db.get("commits_per_sec")),
+                "deadlocks_per_sec_peak": peak_of(db.get("deadlocks_per_sec")),
+            })
+        })
+        .unwrap_or(Value::Null);
+
     json!({
         "available": true,
         "cpu_throttling_peak": peak_of(diag.get("cpu_throttling_ratio")),
         "network_drops_peak": peak_of(diag.get("network_drops_per_second")),
         "restarts_delta": restarts_delta,
         "host_node_cpu_peak": peak_of(diag.get("host_node_cpu_ratio")),
+        "host_node_iowait_peak": peak_of(diag.get("host_node_iowait_ratio")),
         "host_node_count": diag.get("host_node_count").and_then(|v| v.as_i64()).unwrap_or(0),
         "limits_source": diag.get("limits_source").cloned().unwrap_or(Value::Null),
         "capability_coverage": cap_cov,
+        "db_engine": db_eng_summary,
         "hikaricp_pending_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_pending"))),
         "hikaricp_active_ratio_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_active_ratio"))),
         "jvm_gc_pause_peak": peak_of(app_rt.and_then(|a| a.get("jvm_gc_pause_ratio"))),
@@ -1399,11 +1421,18 @@ fn analyze_dependencies(
                 analyze_service_diagnostics(sdoc.get("diagnostics"), start, step, ls, cadvisor_end);
             let thr_peak = ddiag.get("cpu_throttling_peak").and_then(|v| v.as_f64());
             let restarts_delta = ddiag.get("restarts_delta").and_then(|v| v.as_f64());
+            let host_iowait_peak = ddiag.get("host_node_iowait_peak").and_then(|v| v.as_f64());
             if let Some(tp) = thr_peak {
                 dep_metrics.insert("cpu_throttling".into(), json!({"peak": tp}));
             }
             if let Some(rd) = restarts_delta {
                 dep_metrics.insert("restarts_delta".into(), json!(rd));
+            }
+            if let Some(io) = host_iowait_peak {
+                dep_metrics.insert("host_iowait".into(), json!({"peak": io}));
+            }
+            if let Some(dbe) = ddiag.get("db_engine").filter(|v| v.is_object()) {
+                dep_metrics.insert("db_engine".into(), dbe.clone());
             }
             let sat = [cpu_ratio_peak, mem_ratio_peak, thr_peak]
                 .into_iter()
@@ -3606,6 +3635,176 @@ pub fn diagnose_run_with_options(
         }
     }
 
+    // Generic database engine bottleneck attribution (engine-neutral: MySQL/MariaDB, PostgreSQL, etc.)
+    // with automatic cross-correlation against slow SQL spans from `lc traces`.
+    let top_db_sql_span: Option<String> = trace_breakdown
+        .as_ref()
+        .and_then(|tb| tb["top_spans"].as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|sp| sp["kind"].as_str() == Some("db"))
+                .and_then(|sp| sp["operation"].as_str())
+                .map(|s| s.to_string())
+        });
+    let l2_term_failed_any = write_lifecycle
+        .as_ref()
+        .and_then(|wl| wl.get("terminal_failed"))
+        .and_then(|v| v.as_u64())
+        .is_some_and(|n| n > 0);
+    let mut db_engine_issues: Vec<Value> = Vec::new();
+    if let Some(items) = deps_facts["items"].as_array() {
+        for dep in items {
+            if dep["mode"].as_str() == Some("mock") {
+                continue;
+            }
+            let dbe = dep
+                .pointer("/metrics/db_engine")
+                .and_then(|v| v.as_object());
+            let host_io = dep
+                .pointer("/metrics/host_iowait/peak")
+                .and_then(|v| v.as_f64());
+            let cpu_rat = dep
+                .pointer("/metrics/cpu/peak_ratio_of_limit")
+                .and_then(|v| v.as_f64());
+            if dbe.is_none()
+                && !(dep["kind"].as_str() == Some("db") && host_io.is_some_and(|v| v >= 0.15))
+            {
+                continue;
+            }
+            let engine = dbe
+                .and_then(|m| m.get("engine"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("db");
+            let conn_r = dbe
+                .and_then(|m| m.get("connections_active_ratio_peak"))
+                .and_then(|v| v.as_f64());
+            let full_scan = dbe
+                .and_then(|m| m.get("full_scan_rows_per_sec_peak"))
+                .and_then(|v| v.as_f64());
+            let tmp_spill = dbe
+                .and_then(|m| m.get("disk_tmp_spills_per_sec_peak"))
+                .and_then(|v| v.as_f64());
+            let lock_ms = dbe
+                .and_then(|m| m.get("lock_wait_ms_per_sec_peak"))
+                .and_then(|v| v.as_f64());
+            let fsyncs = dbe
+                .and_then(|m| m.get("disk_fsyncs_per_sec_peak"))
+                .and_then(|v| v.as_f64());
+            let deadlocks = dbe
+                .and_then(|m| m.get("deadlocks_per_sec_peak"))
+                .and_then(|v| v.as_f64());
+
+            let mut symptoms: Vec<&str> = Vec::new();
+            if tmp_spill.is_some_and(|v| v >= 10.0) {
+                symptoms.push("tmp_spill");
+            }
+            if full_scan.is_some_and(|v| v >= 50_000.0) {
+                symptoms.push("full_scan");
+            }
+            if lock_ms.is_some_and(|v| v >= 250.0) || deadlocks.is_some_and(|v| v > 0.0) {
+                symptoms.push("lock_wait");
+            }
+            if host_io.is_some_and(|v| v >= 0.15)
+                || (fsyncs.is_some_and(|v| v >= 200.0)
+                    && cpu_rat.unwrap_or(0.0) < 0.65
+                    && (http_breached
+                        || business_breached
+                        || latency_breached
+                        || l2_term_failed_any))
+            {
+                symptoms.push("disk_fsync");
+            }
+            if conn_r.is_some_and(|v| v >= 0.85) {
+                symptoms.push("conn_sat");
+            }
+            if !symptoms.is_empty() {
+                db_engine_issues.push(json!({
+                    "name": dep["name"],
+                    "engine": engine,
+                    "symptoms": symptoms,
+                    "connections_active_ratio_peak": conn_r,
+                    "full_scan_rows_per_sec_peak": full_scan,
+                    "disk_tmp_spills_per_sec_peak": tmp_spill,
+                    "lock_wait_ms_per_sec_peak": lock_ms,
+                    "disk_fsyncs_per_sec_peak": fsyncs,
+                    "deadlocks_per_sec_peak": deadlocks,
+                    "host_iowait_peak": host_io,
+                    "cpu_limit_ratio_peak": cpu_rat,
+                    "slow_sql_span": top_db_sql_span,
+                }));
+            }
+        }
+    }
+
+    if !db_engine_issues.is_empty() {
+        let mut ev: Vec<String> = Vec::new();
+        for iss in &db_engine_issues {
+            let name = iss["name"].as_str().unwrap_or("db");
+            let eng = iss["engine"].as_str().unwrap_or("db");
+            let mut parts = Vec::new();
+            if let Some(v) = iss["disk_tmp_spills_per_sec_peak"].as_f64() {
+                if v >= 10.0 {
+                    parts.push(format!("disk_tmp_spills={v:.1}/s"));
+                }
+            }
+            if let Some(v) = iss["full_scan_rows_per_sec_peak"].as_f64() {
+                if v >= 50_000.0 {
+                    parts.push(format!("full_scan_rows={v:.0}/s"));
+                }
+            }
+            if let Some(v) = iss["lock_wait_ms_per_sec_peak"].as_f64() {
+                if v >= 250.0 {
+                    parts.push(format!("lock_wait={v:.1}ms/s"));
+                }
+            }
+            if let Some(v) = iss["deadlocks_per_sec_peak"].as_f64() {
+                if v > 0.0 {
+                    parts.push(format!("deadlocks={v:.2}/s"));
+                }
+            }
+            if let Some(v) = iss["disk_fsyncs_per_sec_peak"].as_f64() {
+                if v >= 200.0 {
+                    parts.push(format!("disk_fsyncs={v:.0}/s"));
+                }
+            }
+            if let Some(v) = iss["host_iowait_peak"].as_f64() {
+                if v >= 0.15 {
+                    parts.push(format!("host_iowait={:.1}%", v * 100.0));
+                }
+            }
+            if let Some(v) = iss["connections_active_ratio_peak"].as_f64() {
+                if v >= 0.85 {
+                    parts.push(format!("connections={:.1}%", v * 100.0));
+                }
+            }
+            ev.push(format!("{name}({eng}): {}", parts.join(", ")));
+        }
+        if let Some(ref sql) = top_db_sql_span {
+            ev.push(format!("correlated_slow_sql={sql}"));
+        }
+        let db_hyp = json!({
+            "code": "DB_ENGINE_BOTTLENECK",
+            "confidence": "high",
+            "summary": i18n::hyp_db_engine_summary(&db_engine_issues, top_db_sql_span.as_deref(), lang),
+            "supporting_evidence": ev,
+            "missing_evidence": [],
+        });
+        let insert_idx = hypotheses
+            .iter()
+            .position(|h| {
+                !matches!(
+                    h["code"].as_str(),
+                    Some(
+                        "GENERATOR_BOTTLENECK"
+                            | "MOCK_DEPENDENCY_SATURATED"
+                            | "DEPENDENCY_BOTTLENECK"
+                    )
+                )
+            })
+            .unwrap_or(hypotheses.len());
+        hypotheses.insert(insert_idx, db_hyp);
+    }
+
     if breached
         && !trace_span_dominant
         && degraded_deps.is_empty()
@@ -3897,6 +4096,34 @@ pub fn diagnose_run_with_options(
             "typical_knobs": i18n::tuning_knobs("gateway_and_timeout", lang),
         }));
     }
+    // 4b. Database Engine & Query Plan lever (generic across MySQL, PostgreSQL, etc.)
+    if !db_engine_issues.is_empty() {
+        let mut ev = Vec::new();
+        for iss in &db_engine_issues {
+            let name = iss["name"].as_str().unwrap_or("db");
+            let eng = iss["engine"].as_str().unwrap_or("db");
+            let syms: Vec<&str> = iss["symptoms"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            ev.push(format!("{name}({eng}): {}", syms.join("+")));
+        }
+        if let Some(ref sql) = top_db_sql_span {
+            ev.push(format!("slow_sql={sql}"));
+        }
+        tuning_recommendations.push(json!({
+            "category": "database_engine",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("database_engine", lang),
+            "summary": i18n::hyp_db_engine_summary(&db_engine_issues, top_db_sql_span.as_deref(), lang),
+            "suggested_value": Value::Null,
+            "evidence": ev,
+            "guardrails": i18n::tuning_db_engine_guardrail(top_db_sql_span.as_deref(), lang),
+            "typical_knobs": i18n::tuning_knobs("db_engine_and_query", lang),
+        }));
+    }
+
     // 5. Container Quota & Runtime lever
     if service_saturated {
         tuning_recommendations.push(json!({

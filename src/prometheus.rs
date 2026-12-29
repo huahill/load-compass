@@ -463,6 +463,7 @@ where
         }
     }
     let mut node_cpu_series = Value::Null;
+    let mut node_iowait_series = Value::Null;
     if !host_nodes.is_empty() {
         let mut instances: BTreeSet<String> = BTreeSet::new();
         for row in safe_instant("node_uname_info") {
@@ -484,6 +485,16 @@ where
             if !node_rows.is_empty() {
                 node_cpu_series = json!(round_series(
                     grid_series(start, end, step, &node_rows, false),
+                    4,
+                    true
+                ));
+            }
+            let iowait_rows = safe_range(&format!(
+                "avg by(instance)(rate(node_cpu_seconds_total{{mode=\"iowait\",instance=~\"{joined}\"}}[{rate_window}]))"
+            ));
+            if !iowait_rows.is_empty() {
+                node_iowait_series = json!(round_series(
+                    grid_series(start, end, step, &iowait_rows, false),
                     4,
                     true
                 ));
@@ -633,16 +644,38 @@ where
         }
     }
 
+    let db_engine = if capability_coverage
+        .get("database_exporter")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        collect_db_engine_diagnostics(
+            &safe_range,
+            &discovered_metrics,
+            &args.namespace,
+            args.deployment.as_deref().unwrap_or(""),
+            scope,
+            rate_window,
+            start,
+            end,
+            step,
+        )
+    } else {
+        Value::Null
+    };
+
     json!({
         "cpu_throttling_ratio": cpu_throttling,
         "network_drops_per_second": network_drops,
         "restarts_total": restarts_total,
         "host_node_cpu_ratio": node_cpu_series,
+        "host_node_iowait_ratio": node_iowait_series,
         "host_node_count": host_nodes.len(),
         "limits_source": limits_source,
         "capability_coverage": capability_coverage,
         "http_metrics_adapter": http_adapter.map(|a| a.name),
         "read_endpoint_shares": read_endpoint_shares,
+        "db_engine": db_engine,
         "app_runtime": {
             "hikaricp_pending": hikari_pending,
             "hikaricp_active_ratio": hikari_active_ratio,
@@ -652,6 +685,348 @@ where
             "server_http_avg_ms": server_http_avg_ms,
         }
     })
+}
+
+/// Auto-detect and normalize generic database engine diagnostics from standard Prometheus
+/// exporters (`mysqld_exporter` for MySQL/MariaDB, `postgres_exporter` for PostgreSQL).
+/// Matches both sidecar exporters in the DB Pod and standalone `<deployment>-exporter` Pods
+/// in the same namespace without ever requiring database credentials.
+#[allow(clippy::too_many_arguments)]
+fn collect_db_engine_diagnostics<F>(
+    safe_range: &F,
+    discovered: &HashSet<String>,
+    namespace: &str,
+    deployment: &str,
+    scope: &str,
+    rate_window: &str,
+    start: i64,
+    end: i64,
+    step: i64,
+) -> Value
+where
+    F: Fn(&str) -> Vec<Value>,
+{
+    let has_mysql = discovered
+        .iter()
+        .any(|m| m.starts_with("mysql_global_status_") || m == "mysql_up");
+    let has_pg = discovered.iter().any(|m| {
+        m.starts_with("pg_stat_database_") || m.starts_with("pg_stat_activity_") || m == "pg_up"
+    });
+    if !has_mysql && !has_pg {
+        return Value::Null;
+    }
+
+    let ns_esc = namespace.replace('\\', "\\\\").replace('"', "\\\"");
+    let dep_esc = escape_promql_regex(deployment);
+    let mut candidate_scopes = vec![scope.to_string()];
+    if !deployment.is_empty() {
+        candidate_scopes.push(format!("namespace=\"{ns_esc}\",pod=~\".*{dep_esc}.*\""));
+        candidate_scopes.push(format!("namespace=\"{ns_esc}\",service=~\".*{dep_esc}.*\""));
+    }
+
+    let query_series = |expr_fn: &dyn Fn(&str) -> String, clamp01: bool| -> Value {
+        for sc in &candidate_scopes {
+            let expr = expr_fn(sc);
+            if expr.is_empty() {
+                continue;
+            }
+            let rows = safe_range(&expr);
+            if !rows.is_empty() {
+                return json!(round_series(
+                    grid_series(start, end, step, &rows, false),
+                    4,
+                    clamp01
+                ));
+            }
+        }
+        Value::Null
+    };
+
+    let sum_rates_expr = |metrics: &[&str], sc: &str| -> String {
+        let present: Vec<String> = metrics
+            .iter()
+            .filter(|m| discovered.contains(**m))
+            .map(|m| format!("sum(rate({m}{{{sc}}}[{rate_window}]))"))
+            .collect();
+        present.join(" + ")
+    };
+
+    // Prefer the engine whose metrics actually return data for this deployment's scope.
+    let engines_to_try: Vec<&str> = {
+        let dep_low = deployment.to_ascii_lowercase();
+        let mut order = Vec::new();
+        if dep_low.contains("pg") || dep_low.contains("postgres") {
+            if has_pg {
+                order.push("postgresql");
+            }
+            if has_mysql {
+                order.push("mysql");
+            }
+        } else {
+            if has_mysql {
+                order.push("mysql");
+            }
+            if has_pg {
+                order.push("postgresql");
+            }
+        }
+        order
+    };
+
+    for engine in engines_to_try {
+        let (
+            conn_ratio,
+            threads_running,
+            full_scan_rows,
+            disk_tmp_spills,
+            lock_wait_ms,
+            disk_fsyncs,
+            commits,
+            deadlocks,
+        ) = match engine {
+            "mysql" => {
+                let conn = if discovered.contains("mysql_global_status_threads_connected")
+                    && discovered.contains("mysql_global_variables_max_connections")
+                {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(mysql_global_status_threads_connected{{{sc}}}) / clamp_min(sum(mysql_global_variables_max_connections{{{sc}}}), 1)"
+                            )
+                        },
+                        true,
+                    )
+                } else {
+                    Value::Null
+                };
+                let running = if discovered.contains("mysql_global_status_threads_running") {
+                    query_series(
+                        &|sc| format!("sum(mysql_global_status_threads_running{{{sc}}})"),
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                let full_scan = if discovered.contains("mysql_global_status_handlers_total") {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(rate(mysql_global_status_handlers_total{{{sc},handler=\"read_rnd_next\"}}[{rate_window}]))"
+                            )
+                        },
+                        false,
+                    )
+                } else if discovered.contains("mysql_global_status_handler_read_rnd_next") {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(rate(mysql_global_status_handler_read_rnd_next{{{sc}}}[{rate_window}]))"
+                            )
+                        },
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                let tmp_spills = query_series(
+                    &|sc| {
+                        sum_rates_expr(
+                            &[
+                                "mysql_global_status_created_tmp_files",
+                                "mysql_global_status_created_tmp_disk_tables",
+                                "mysql_global_status_sort_merge_passes",
+                            ],
+                            sc,
+                        )
+                    },
+                    false,
+                );
+                let lock_ms = if discovered.contains("mysql_global_status_innodb_row_lock_time") {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(rate(mysql_global_status_innodb_row_lock_time{{{sc}}}[{rate_window}]))"
+                            )
+                        },
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                let fsyncs = query_series(
+                    &|sc| {
+                        sum_rates_expr(
+                            &[
+                                "mysql_global_status_innodb_os_log_fsyncs",
+                                "mysql_global_status_innodb_data_fsyncs",
+                            ],
+                            sc,
+                        )
+                    },
+                    false,
+                );
+                let comm = if discovered.contains("mysql_global_status_commands_total") {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(rate(mysql_global_status_commands_total{{{sc},command=\"commit\"}}[{rate_window}]))"
+                            )
+                        },
+                        false,
+                    )
+                } else if discovered.contains("mysql_global_status_com_commit") {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(rate(mysql_global_status_com_commit{{{sc}}}[{rate_window}]))"
+                            )
+                        },
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                let dlocks = if discovered
+                    .contains("mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total")
+                {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(rate(mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total{{{sc}}}[{rate_window}]))"
+                            )
+                        },
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                (
+                    conn, running, full_scan, tmp_spills, lock_ms, fsyncs, comm, dlocks,
+                )
+            }
+            "postgresql" => {
+                let conn = if discovered.contains("pg_stat_activity_count")
+                    && discovered.contains("pg_settings_max_connections")
+                {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(pg_stat_activity_count{{{sc}}}) / clamp_min(sum(pg_settings_max_connections{{{sc}}}), 1)"
+                            )
+                        },
+                        true,
+                    )
+                } else {
+                    Value::Null
+                };
+                let running = if discovered.contains("pg_stat_activity_count") {
+                    query_series(
+                        &|sc| format!("sum(pg_stat_activity_count{{{sc},state=\"active\"}})"),
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                let full_scan = if discovered.contains("pg_stat_user_tables_seq_tup_read") {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(rate(pg_stat_user_tables_seq_tup_read{{{sc}}}[{rate_window}]))"
+                            )
+                        },
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                let tmp_spills = if discovered.contains("pg_stat_database_temp_files") {
+                    query_series(
+                        &|sc| {
+                            format!("sum(rate(pg_stat_database_temp_files{{{sc}}}[{rate_window}]))")
+                        },
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                let lock_ms = if discovered.contains("pg_stat_activity_count") {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "1000 * sum(pg_stat_activity_count{{{sc},wait_event_type=\"Lock\"}})"
+                            )
+                        },
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                let fsyncs = query_series(
+                    &|sc| {
+                        sum_rates_expr(
+                            &["pg_stat_bgwriter_buffers_backend_fsync", "pg_stat_wal_sync"],
+                            sc,
+                        )
+                    },
+                    false,
+                );
+                let comm = if discovered.contains("pg_stat_database_xact_commit") {
+                    query_series(
+                        &|sc| {
+                            format!(
+                                "sum(rate(pg_stat_database_xact_commit{{{sc}}}[{rate_window}]))"
+                            )
+                        },
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                let dlocks = if discovered.contains("pg_stat_database_deadlocks") {
+                    query_series(
+                        &|sc| {
+                            format!("sum(rate(pg_stat_database_deadlocks{{{sc}}}[{rate_window}]))")
+                        },
+                        false,
+                    )
+                } else {
+                    Value::Null
+                };
+                (
+                    conn, running, full_scan, tmp_spills, lock_ms, fsyncs, comm, dlocks,
+                )
+            }
+            _ => continue,
+        };
+
+        let any_present = [
+            &conn_ratio,
+            &threads_running,
+            &full_scan_rows,
+            &disk_tmp_spills,
+            &lock_wait_ms,
+            &disk_fsyncs,
+            &commits,
+            &deadlocks,
+        ]
+        .iter()
+        .any(|v| !v.is_null());
+
+        if any_present {
+            return json!({
+                "engine": engine,
+                "connections_active_ratio": conn_ratio,
+                "threads_running": threads_running,
+                "full_scan_rows_per_sec": full_scan_rows,
+                "disk_tmp_spills_per_sec": disk_tmp_spills,
+                "lock_wait_ms_per_sec": lock_wait_ms,
+                "disk_fsyncs_per_sec": disk_fsyncs,
+                "commits_per_sec": commits,
+                "deadlocks_per_sec": deadlocks,
+            });
+        }
+    }
+    Value::Null
 }
 
 pub fn collect_range<F>(args: &CollectArgs, cfg: &mut Value, get: &F) -> Result<RawData>
@@ -846,4 +1221,148 @@ where
     }
     cfg["revision"] = json!("history");
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prom_row(ts: i64, val: f64) -> Vec<Value> {
+        vec![json!({
+            "metric": {},
+            "values": [[ts, format!("{val}")], [ts + 10, format!("{val}")]]
+        })]
+    }
+
+    #[test]
+    fn collect_db_engine_diagnostics_supports_mysql_standalone_and_postgres() {
+        let start = 1_700_000_000;
+        let end = start + 10;
+        let step = 10;
+
+        // 1. MySQL standalone exporter (empty on exact DB pod scope, matches pod=~".*mysql.*")
+        let mysql_metrics: HashSet<String> = [
+            "mysql_up",
+            "mysql_global_status_threads_connected",
+            "mysql_global_variables_max_connections",
+            "mysql_global_status_threads_running",
+            "mysql_global_status_handlers_total",
+            "mysql_global_status_created_tmp_files",
+            "mysql_global_status_sort_merge_passes",
+            "mysql_global_status_innodb_row_lock_time",
+            "mysql_global_status_innodb_os_log_fsyncs",
+            "mysql_global_status_commands_total",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let mysql_out = collect_db_engine_diagnostics(
+            &|expr: &str| {
+                if !expr.contains(r#"pod=~".*mysql.*""#) {
+                    return Vec::new();
+                }
+                if expr.contains("threads_connected") {
+                    prom_row(start, 0.75)
+                } else if expr.contains("threads_running") {
+                    prom_row(start, 42.0)
+                } else if expr.contains("read_rnd_next") {
+                    prom_row(start, 125_000.0)
+                } else if expr.contains("created_tmp_files") {
+                    prom_row(start, 18.5)
+                } else if expr.contains("innodb_row_lock_time") {
+                    prom_row(start, 410.0)
+                } else if expr.contains("innodb_os_log_fsyncs") {
+                    prom_row(start, 240.0)
+                } else if expr.contains("command=\"commit\"") {
+                    prom_row(start, 210.0)
+                } else {
+                    Vec::new()
+                }
+            },
+            &mysql_metrics,
+            "loadtest",
+            "mysql",
+            r#"namespace="loadtest",pod=~"mysql-[a-z0-9]+-[a-z0-9]+""#,
+            "1m",
+            start,
+            end,
+            step,
+        );
+        assert_eq!(mysql_out["engine"], "mysql");
+        assert_eq!(mysql_out["connections_active_ratio"][0], 0.75);
+        assert_eq!(mysql_out["full_scan_rows_per_sec"][0], 125_000.0);
+        assert_eq!(mysql_out["disk_tmp_spills_per_sec"][0], 18.5);
+        assert_eq!(mysql_out["lock_wait_ms_per_sec"][0], 410.0);
+        assert_eq!(mysql_out["disk_fsyncs_per_sec"][0], 240.0);
+        assert_eq!(mysql_out["commits_per_sec"][0], 210.0);
+
+        // 2. PostgreSQL exporter (matched directly on deployment scope)
+        let pg_metrics: HashSet<String> = [
+            "pg_up",
+            "pg_stat_activity_count",
+            "pg_settings_max_connections",
+            "pg_stat_user_tables_seq_tup_read",
+            "pg_stat_database_temp_files",
+            "pg_stat_bgwriter_buffers_backend_fsync",
+            "pg_stat_database_xact_commit",
+            "pg_stat_database_deadlocks",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let pg_out = collect_db_engine_diagnostics(
+            &|expr: &str| {
+                if expr.contains("pg_settings_max_connections") {
+                    prom_row(start, 0.90)
+                } else if expr.contains("state=\"active\"") {
+                    prom_row(start, 36.0)
+                } else if expr.contains("seq_tup_read") {
+                    prom_row(start, 88_000.0)
+                } else if expr.contains("temp_files") {
+                    prom_row(start, 14.0)
+                } else if expr.contains("wait_event_type=\"Lock\"") {
+                    prom_row(start, 2000.0)
+                } else if expr.contains("buffers_backend_fsync") {
+                    prom_row(start, 320.0)
+                } else if expr.contains("xact_commit") {
+                    prom_row(start, 180.0)
+                } else if expr.contains("deadlocks") {
+                    prom_row(start, 0.5)
+                } else {
+                    Vec::new()
+                }
+            },
+            &pg_metrics,
+            "staging",
+            "orders-postgres",
+            r#"namespace="staging",pod=~"orders-postgres-.*""#,
+            "1m",
+            start,
+            end,
+            step,
+        );
+        assert_eq!(pg_out["engine"], "postgresql");
+        assert_eq!(pg_out["connections_active_ratio"][0], 0.9);
+        assert_eq!(pg_out["full_scan_rows_per_sec"][0], 88_000.0);
+        assert_eq!(pg_out["disk_tmp_spills_per_sec"][0], 14.0);
+        assert_eq!(pg_out["lock_wait_ms_per_sec"][0], 2000.0);
+        assert_eq!(pg_out["disk_fsyncs_per_sec"][0], 320.0);
+        assert_eq!(pg_out["deadlocks_per_sec"][0], 0.5);
+
+        // 3. Returns Null when no DB exporter metrics exist
+        let empty_out = collect_db_engine_diagnostics(
+            &|_| Vec::new(),
+            &HashSet::new(),
+            "staging",
+            "api",
+            r#"namespace="staging""#,
+            "1m",
+            start,
+            end,
+            step,
+        );
+        assert!(empty_out.is_null());
+    }
 }

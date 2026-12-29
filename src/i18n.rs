@@ -396,6 +396,10 @@ pub fn hyp_label(c: &str, lang: Lang) -> &str {
             "Connect/TLS Overhead or Pod Packet Drops",
             "建连/TLS 或网络丢包",
         ),
+        "DB_ENGINE_BOTTLENECK" => lang.t(
+            "Database Engine Bottleneck (Full Scan / Temp Spill / Lock / Fsync)",
+            "数据库引擎内部瓶颈（全表扫描 / 临时表落盘 / 锁等待 / 刷盘）",
+        ),
         "DEPENDENCY_BOTTLENECK" => {
             lang.t("Downstream Dependency Degradation", "下游依赖异常/慢响应")
         }
@@ -474,6 +478,10 @@ pub fn hyp_next_step(c: &str, lang: Lang) -> Option<&'static str> {
         "NETWORK_OR_TLS_BOTTLENECK" => Some(lang.t(
             "Inspect Keep-Alive connection reuse, TLS handshake overhead, and container packet drops.",
             "排查网关 Keep-Alive 连接复用、TLS 握手开销与容器网络丢包。",
+        )),
+        "DB_ENGINE_BOTTLENECK" => Some(lang.t(
+            "Inspect top slow SQL plans (EXPLAIN), missing indexes, disk temp-table/sort spills, row-lock contention, or WAL/redo fsync saturation on the database engine before scaling app Pods or connection pools.",
+            "优先核查数据库慢 SQL 执行计划（EXPLAIN）、缺失索引、临时表/排序落盘、行锁争用或 WAL/redo 刷盘饱和，解除数据库引擎瓶颈后再评估应用扩容或连接池。",
         )),
         "DEPENDENCY_BOTTLENECK" => Some(lang.t(
             "Correlate dependency logs, slow queries, and saturation during latency/error spike buckets.",
@@ -1019,6 +1027,10 @@ pub fn hyp_summary(code: &str, lang: Lang) -> &'static str {
         "NETWORK_OR_TLS_BOTTLENECK" => lang.t(
             "High connect/TLS latency share or Pod network packet drops observed.",
             "建连/TLS 耗时占比偏高或观测到 Pod 网络丢包。",
+        ),
+        "DB_ENGINE_BOTTLENECK" => lang.t(
+            "Database engine metrics showed elevated full-table scans, on-disk temp/sort spills, lock waits/deadlocks, fsync I/O pressure, or connection saturation during load.",
+            "数据库引擎在主窗内出现全表扫描激增、临时表/排序落盘、行锁/死锁等待、刷盘 I/O 压力或连接数饱和，直接拖慢应用请求。",
         ),
         "DEPENDENCY_BOTTLENECK" => lang.t(
             "Downstream dependencies showed elevated errors, latency spikes, or saturation during load.",
@@ -2064,6 +2076,7 @@ pub fn tuning_category_label(cat: &str, lang: Lang) -> &'static str {
         "connection_pool" => lang.t("Connection Pool & Keep-Alive", "连接池与连接复用"),
         "batching_and_caching" => lang.t("Batching, Fan-Out & Caching", "批处理、并行与缓存"),
         "gateway_and_timeout" => lang.t("Gateway Queue & Timeouts", "入口队列与超时"),
+        "database_engine" => lang.t("Database Engine & Query Plans", "数据库引擎与 SQL 执行计划"),
         "runtime_and_quota" => lang.t("Container Quota & Runtime", "容器配额与运行时"),
         _ => lang.t("Mechanism Tuning", "机制调优"),
     }
@@ -2111,6 +2124,10 @@ pub fn tuning_knobs(kind: &str, lang: Lang) -> &'static str {
         "container_capacity_quota" => lang.t(
             "Container CPU/memory limits, horizontal replica count, and CPU/allocation hotspots",
             "容器 CPU / 内存 Limit、水平副本数以及热点计算 / 内存分配优化",
+        ),
+        "db_engine_and_query" => lang.t(
+            "SQL indexes & query plans (EXPLAIN / remove unnecessary JOIN or ORDER BY filesorts), table statistics (ANALYZE), short transactions, DB buffer/tmp memory, and disk IOPS / WAL fsync durability settings",
+            "SQL 索引与执行计划（EXPLAIN / 消除冗余 JOIN 或 ORDER BY 落盘排序）、表统计信息（ANALYZE）、缩短事务持锁窗口、数据库缓冲/临时表内存以及磁盘 IOPS 与刷盘策略",
         ),
         "jvm_gc_tuning" => lang.t(
             "Runtime heap sizing (-Xmx vs container memory limit), GC algorithm / max pause target, and object allocation rate",
@@ -2322,6 +2339,191 @@ pub struct DepSubcheck<'a> {
     pub thr_pct: &'a str,
     pub mem_pct: &'a str,
     pub degraded: bool,
+}
+
+pub fn hyp_db_engine_summary(
+    issues: &[serde_json::Value],
+    slow_sql_span: Option<&str>,
+    lang: Lang,
+) -> String {
+    let parts: Vec<String> = issues
+        .iter()
+        .map(|iss| {
+            let name = iss["name"].as_str().unwrap_or("db");
+            let eng = iss["engine"].as_str().unwrap_or("db");
+            let mut details = Vec::new();
+            if let Some(v) = iss["disk_tmp_spills_per_sec_peak"].as_f64() {
+                if v >= 10.0 {
+                    details.push(match lang {
+                        Lang::En => format!("disk tmp spills {v:.1}/s"),
+                        Lang::Zh => format!("临时表/排序落盘 {v:.1}/s"),
+                    });
+                }
+            }
+            if let Some(v) = iss["full_scan_rows_per_sec_peak"].as_f64() {
+                if v >= 50_000.0 {
+                    details.push(match lang {
+                        Lang::En => format!("full-scan rows {v:.0}/s"),
+                        Lang::Zh => format!("全表扫描 {v:.0} 行/s"),
+                    });
+                }
+            }
+            if let Some(v) = iss["lock_wait_ms_per_sec_peak"].as_f64() {
+                if v >= 250.0 {
+                    details.push(match lang {
+                        Lang::En => format!("lock wait {v:.0} ms/s"),
+                        Lang::Zh => format!("锁等待 {v:.0} ms/s"),
+                    });
+                }
+            }
+            if let Some(v) = iss["deadlocks_per_sec_peak"].as_f64() {
+                if v > 0.0 {
+                    details.push(match lang {
+                        Lang::En => format!("deadlocks {v:.2}/s"),
+                        Lang::Zh => format!("死锁 {v:.2}/s"),
+                    });
+                }
+            }
+            if let Some(v) = iss["disk_fsyncs_per_sec_peak"].as_f64() {
+                if v >= 200.0 {
+                    details.push(match lang {
+                        Lang::En => format!("disk fsyncs {v:.0}/s"),
+                        Lang::Zh => format!("日志刷盘 {v:.0}/s"),
+                    });
+                }
+            }
+            if let Some(v) = iss["host_iowait_peak"].as_f64() {
+                if v >= 0.15 {
+                    details.push(match lang {
+                        Lang::En => format!("host iowait {:.1}%", v * 100.0),
+                        Lang::Zh => format!("宿主机 iowait {:.1}%", v * 100.0),
+                    });
+                }
+            }
+            if let Some(v) = iss["connections_active_ratio_peak"].as_f64() {
+                if v >= 0.85 {
+                    details.push(match lang {
+                        Lang::En => format!("active conns {:.1}%", v * 100.0),
+                        Lang::Zh => format!("活跃连接 {:.1}%", v * 100.0),
+                    });
+                }
+            }
+            if details.is_empty() {
+                format!("{name} ({eng})")
+            } else {
+                format!("{name} ({eng}: {})", details.join(" · "))
+            }
+        })
+        .collect();
+    let joined = parts.join(list_sep(lang));
+    match (slow_sql_span, lang) {
+        (Some(sql), Lang::En) => format!(
+            "Database engine telemetry detected internal bottlenecks during load: {joined}. Distributed traces point to top DB span `{sql}`; inspect EXPLAIN plans, indexes, lock duration, and disk fsyncs before scaling app Pods or pools."
+        ),
+        (Some(sql), Lang::Zh) => format!(
+            "数据库引擎指标在主窗内检出内部瓶颈：{joined}。结合分布式链路追踪，耗时最高的数据访问 Span 为 `{sql}`；请优先排查 EXPLAIN 执行计划、索引/排序落盘、事务锁持有时长与磁盘刷盘压力，勿盲目扩容应用 Pod 或连接池。"
+        ),
+        (None, Lang::En) => format!(
+            "Database engine telemetry detected internal bottlenecks during load: {joined}. Inspect EXPLAIN plans, missing indexes, temp-table/sort spills, row-lock contention, and disk fsync saturation before scaling app Pods or connection pools."
+        ),
+        (None, Lang::Zh) => format!(
+            "数据库引擎指标在主窗内检出内部瓶颈：{joined}。请优先排查慢 SQL 执行计划（EXPLAIN）、缺失索引、临时表/排序落盘、行锁争用或磁盘刷盘饱和，勿盲目扩容应用 Pod 或连接池。"
+        ),
+    }
+}
+
+pub fn tuning_db_engine_guardrail(slow_sql_span: Option<&str>, lang: Lang) -> String {
+    match (slow_sql_span, lang) {
+        (Some(sql), Lang::En) => format!(
+            "Confirm EXPLAIN on `{sql}` uses an index range/lookup plan with zero disk temp/filesort spills, and keep database durability settings aligned with production before raising app concurrency."
+        ),
+        (Some(sql), Lang::Zh) => format!(
+            "先核验 `{sql}` 的 EXPLAIN 执行计划命中索引且无临时表/排序落盘，并确保数据库刷盘持久化策略与目标生产口径一致，再评估提升应用并发度。"
+        ),
+        (None, Lang::En) => {
+            "Confirm disk temp spills, full-table scan rates, lock waits, and host iowait drop back to healthy bounds under the same load tier before scaling app concurrency or DB pool size."
+                .into()
+        }
+        (None, Lang::Zh) => {
+            "先在同档负载下复测确认临时表落盘、全表扫描、锁等待与宿主机 iowait 回落至健康区间，再考虑调大应用并发度或数据库连接池。"
+                .into()
+        }
+    }
+}
+
+pub struct DepDbEngineSubcheck<'a> {
+    pub name_esc: &'a str,
+    pub engine_esc: &'a str,
+    pub full_scan: Option<f64>,
+    pub tmp_spill: Option<f64>,
+    pub lock_ms: Option<f64>,
+    pub fsyncs: Option<f64>,
+    pub conn_pct: &'a str,
+    pub iowait_pct: &'a str,
+    pub degraded: bool,
+}
+
+pub fn rpt_dep_db_engine_li(d: &DepDbEngineSubcheck<'_>, lang: Lang) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(v) = d.tmp_spill {
+        parts.push(match lang {
+            Lang::En => format!("tmp spills {v:.1}/s"),
+            Lang::Zh => format!("临时落盘 {v:.1}/s"),
+        });
+    }
+    if let Some(v) = d.full_scan {
+        parts.push(match lang {
+            Lang::En => format!("full-scan {v:.0} rows/s"),
+            Lang::Zh => format!("全表扫 {v:.0} 行/s"),
+        });
+    }
+    if let Some(v) = d.lock_ms {
+        parts.push(match lang {
+            Lang::En => format!("lock wait {v:.1} ms/s"),
+            Lang::Zh => format!("锁等待 {v:.1} ms/s"),
+        });
+    }
+    if let Some(v) = d.fsyncs {
+        parts.push(match lang {
+            Lang::En => format!("fsyncs {v:.0}/s"),
+            Lang::Zh => format!("刷盘 {v:.0}/s"),
+        });
+    }
+    if d.conn_pct != na_label(lang) {
+        parts.push(match lang {
+            Lang::En => format!("conns {}", d.conn_pct),
+            Lang::Zh => format!("连接 {}", d.conn_pct),
+        });
+    }
+    if d.iowait_pct != na_label(lang) {
+        parts.push(match lang {
+            Lang::En => format!("host iowait {}", d.iowait_pct),
+            Lang::Zh => format!("宿主机 iowait {}", d.iowait_pct),
+        });
+    }
+    let summary = if parts.is_empty() {
+        na_label(lang).to_string()
+    } else {
+        parts.join(" · ")
+    };
+    match (d.degraded, lang) {
+        (true, Lang::En) => format!(
+            r#"<li class="sub-bad">● DB engine <code>{}</code> ({}) bottleneck: {}</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+        (true, Lang::Zh) => format!(
+            r#"<li class="sub-bad">● 数据库引擎 <code>{}</code>（{}）内部瓶颈：{}</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+        (false, Lang::En) => format!(
+            r#"<li class="sub-ok">✓ DB engine <code>{}</code> ({}) healthy ({})</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+        (false, Lang::Zh) => format!(
+            r#"<li class="sub-ok">✓ 数据库引擎 <code>{}</code>（{}）健康（{}）</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+    }
 }
 
 pub fn rpt_dep_subcheck_li(d: &DepSubcheck<'_>, lang: Lang) -> String {

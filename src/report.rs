@@ -1063,6 +1063,49 @@ fn render_app_subchecks(
                 },
                 lang,
             ));
+            if let Some(dbe) = dep
+                .pointer("/metrics/db_engine")
+                .and_then(|v| v.as_object())
+            {
+                let eng_esc =
+                    escape_html(dbe.get("engine").and_then(|v| v.as_str()).unwrap_or("db"));
+                let host_io = dep
+                    .pointer("/metrics/host_iowait/peak")
+                    .and_then(|v| v.as_f64());
+                let full_scan = dbe
+                    .get("full_scan_rows_per_sec_peak")
+                    .and_then(|v| v.as_f64());
+                let tmp_spill = dbe
+                    .get("disk_tmp_spills_per_sec_peak")
+                    .and_then(|v| v.as_f64());
+                let lock_ms = dbe
+                    .get("lock_wait_ms_per_sec_peak")
+                    .and_then(|v| v.as_f64());
+                let fsyncs = dbe.get("disk_fsyncs_per_sec_peak").and_then(|v| v.as_f64());
+                let conn_r = dbe
+                    .get("connections_active_ratio_peak")
+                    .and_then(|v| v.as_f64());
+                let db_bad = tmp_spill.is_some_and(|v| v >= 10.0)
+                    || full_scan.is_some_and(|v| v >= 50_000.0)
+                    || lock_ms.is_some_and(|v| v >= 250.0)
+                    || conn_r.is_some_and(|v| v >= 0.85)
+                    || host_io.is_some_and(|v| v >= 0.15)
+                    || fsyncs.is_some_and(|v| v >= 200.0);
+                items.push(i18n::rpt_dep_db_engine_li(
+                    &i18n::DepDbEngineSubcheck {
+                        name_esc: &name_esc,
+                        engine_esc: &eng_esc,
+                        full_scan,
+                        tmp_spill,
+                        lock_ms,
+                        fsyncs,
+                        conn_pct: &pct(conn_r),
+                        iowait_pct: &pct(host_io),
+                        degraded: db_bad,
+                    },
+                    lang,
+                ));
+            }
         }
     }
     if items.is_empty() {
