@@ -655,6 +655,7 @@ where
             &args.namespace,
             args.deployment.as_deref().unwrap_or(""),
             scope,
+            &member_filter,
             rate_window,
             start,
             end,
@@ -698,6 +699,7 @@ fn collect_db_engine_diagnostics<F>(
     namespace: &str,
     deployment: &str,
     scope: &str,
+    member_filter: &str,
     rate_window: &str,
     start: i64,
     end: i64,
@@ -718,15 +720,27 @@ where
 
     let ns_esc = namespace.replace('\\', "\\\\").replace('"', "\\\"");
     let dep_esc = escape_promql_regex(deployment);
-    let mut candidate_scopes = vec![scope.to_string()];
+    // Each candidate is `(label_selector, optional_postfix_filter)`.
+    // Never query bare namespace scope without pod/deployment scoping, otherwise non-DB
+    // workloads in the same namespace would falsely inherit a sibling DB's exporter metrics.
+    let mut candidate_scopes: Vec<(String, &str)> = Vec::new();
+    if !member_filter.is_empty() {
+        candidate_scopes.push((scope.to_string(), member_filter));
+    }
     if !deployment.is_empty() {
-        candidate_scopes.push(format!("namespace=\"{ns_esc}\",pod=~\".*{dep_esc}.*\""));
-        candidate_scopes.push(format!("namespace=\"{ns_esc}\",service=~\".*{dep_esc}.*\""));
+        candidate_scopes.push((format!("namespace=\"{ns_esc}\",pod=~\".*{dep_esc}.*\""), ""));
+        candidate_scopes.push((
+            format!("namespace=\"{ns_esc}\",service=~\".*{dep_esc}.*\""),
+            "",
+        ));
+    }
+    if candidate_scopes.is_empty() {
+        return Value::Null;
     }
 
-    let query_series = |expr_fn: &dyn Fn(&str) -> String, clamp01: bool| -> Value {
-        for sc in &candidate_scopes {
-            let expr = expr_fn(sc);
+    let query_series = |expr_fn: &dyn Fn(&str, &str) -> String, clamp01: bool| -> Value {
+        for (sc, mf) in &candidate_scopes {
+            let expr = expr_fn(sc, mf);
             if expr.is_empty() {
                 continue;
             }
@@ -742,11 +756,11 @@ where
         Value::Null
     };
 
-    let sum_rates_expr = |metrics: &[&str], sc: &str| -> String {
+    let sum_rates_expr = |metrics: &[&str], sc: &str, mf: &str| -> String {
         let present: Vec<String> = metrics
             .iter()
             .filter(|m| discovered.contains(**m))
-            .map(|m| format!("sum(rate({m}{{{sc}}}[{rate_window}]))"))
+            .map(|m| format!("sum(rate({m}{{{sc}}}[{rate_window}]){mf})"))
             .collect();
         present.join(" + ")
     };
@@ -789,9 +803,9 @@ where
                     && discovered.contains("mysql_global_variables_max_connections")
                 {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(mysql_global_status_threads_connected{{{sc}}}) / clamp_min(sum(mysql_global_variables_max_connections{{{sc}}}), 1)"
+                                "sum(mysql_global_status_threads_connected{{{sc}}}{mf}) / clamp_min(sum(mysql_global_variables_max_connections{{{sc}}}{mf}), 1)"
                             )
                         },
                         true,
@@ -801,7 +815,7 @@ where
                 };
                 let running = if discovered.contains("mysql_global_status_threads_running") {
                     query_series(
-                        &|sc| format!("sum(mysql_global_status_threads_running{{{sc}}})"),
+                        &|sc, mf| format!("sum(mysql_global_status_threads_running{{{sc}}}{mf})"),
                         false,
                     )
                 } else {
@@ -809,18 +823,18 @@ where
                 };
                 let full_scan = if discovered.contains("mysql_global_status_handlers_total") {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(rate(mysql_global_status_handlers_total{{{sc},handler=\"read_rnd_next\"}}[{rate_window}]))"
+                                "sum(rate(mysql_global_status_handlers_total{{{sc},handler=\"read_rnd_next\"}}[{rate_window}]){mf})"
                             )
                         },
                         false,
                     )
                 } else if discovered.contains("mysql_global_status_handler_read_rnd_next") {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(rate(mysql_global_status_handler_read_rnd_next{{{sc}}}[{rate_window}]))"
+                                "sum(rate(mysql_global_status_handler_read_rnd_next{{{sc}}}[{rate_window}]){mf})"
                             )
                         },
                         false,
@@ -829,7 +843,7 @@ where
                     Value::Null
                 };
                 let tmp_spills = query_series(
-                    &|sc| {
+                    &|sc, mf| {
                         sum_rates_expr(
                             &[
                                 "mysql_global_status_created_tmp_files",
@@ -837,15 +851,16 @@ where
                                 "mysql_global_status_sort_merge_passes",
                             ],
                             sc,
+                            mf,
                         )
                     },
                     false,
                 );
                 let lock_ms = if discovered.contains("mysql_global_status_innodb_row_lock_time") {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(rate(mysql_global_status_innodb_row_lock_time{{{sc}}}[{rate_window}]))"
+                                "sum(rate(mysql_global_status_innodb_row_lock_time{{{sc}}}[{rate_window}]){mf})"
                             )
                         },
                         false,
@@ -854,31 +869,32 @@ where
                     Value::Null
                 };
                 let fsyncs = query_series(
-                    &|sc| {
+                    &|sc, mf| {
                         sum_rates_expr(
                             &[
                                 "mysql_global_status_innodb_os_log_fsyncs",
                                 "mysql_global_status_innodb_data_fsyncs",
                             ],
                             sc,
+                            mf,
                         )
                     },
                     false,
                 );
                 let comm = if discovered.contains("mysql_global_status_commands_total") {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(rate(mysql_global_status_commands_total{{{sc},command=\"commit\"}}[{rate_window}]))"
+                                "sum(rate(mysql_global_status_commands_total{{{sc},command=\"commit\"}}[{rate_window}]){mf})"
                             )
                         },
                         false,
                     )
                 } else if discovered.contains("mysql_global_status_com_commit") {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(rate(mysql_global_status_com_commit{{{sc}}}[{rate_window}]))"
+                                "sum(rate(mysql_global_status_com_commit{{{sc}}}[{rate_window}]){mf})"
                             )
                         },
                         false,
@@ -890,9 +906,9 @@ where
                     .contains("mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total")
                 {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(rate(mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total{{{sc}}}[{rate_window}]))"
+                                "sum(rate(mysql_info_schema_innodb_metrics_lock_lock_deadlocks_total{{{sc}}}[{rate_window}]){mf})"
                             )
                         },
                         false,
@@ -909,9 +925,9 @@ where
                     && discovered.contains("pg_settings_max_connections")
                 {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(pg_stat_activity_count{{{sc}}}) / clamp_min(sum(pg_settings_max_connections{{{sc}}}), 1)"
+                                "sum(pg_stat_activity_count{{{sc}}}{mf}) / clamp_min(sum(pg_settings_max_connections{{{sc}}}{mf}), 1)"
                             )
                         },
                         true,
@@ -921,7 +937,9 @@ where
                 };
                 let running = if discovered.contains("pg_stat_activity_count") {
                     query_series(
-                        &|sc| format!("sum(pg_stat_activity_count{{{sc},state=\"active\"}})"),
+                        &|sc, mf| {
+                            format!("sum(pg_stat_activity_count{{{sc},state=\"active\"}}{mf})")
+                        },
                         false,
                     )
                 } else {
@@ -929,9 +947,9 @@ where
                 };
                 let full_scan = if discovered.contains("pg_stat_user_tables_seq_tup_read") {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(rate(pg_stat_user_tables_seq_tup_read{{{sc}}}[{rate_window}]))"
+                                "sum(rate(pg_stat_user_tables_seq_tup_read{{{sc}}}[{rate_window}]){mf})"
                             )
                         },
                         false,
@@ -941,8 +959,10 @@ where
                 };
                 let tmp_spills = if discovered.contains("pg_stat_database_temp_files") {
                     query_series(
-                        &|sc| {
-                            format!("sum(rate(pg_stat_database_temp_files{{{sc}}}[{rate_window}]))")
+                        &|sc, mf| {
+                            format!(
+                                "sum(rate(pg_stat_database_temp_files{{{sc}}}[{rate_window}]){mf})"
+                            )
                         },
                         false,
                     )
@@ -951,9 +971,9 @@ where
                 };
                 let lock_ms = if discovered.contains("pg_stat_activity_count") {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "1000 * sum(pg_stat_activity_count{{{sc},wait_event_type=\"Lock\"}})"
+                                "1000 * sum(pg_stat_activity_count{{{sc},wait_event_type=\"Lock\"}}{mf})"
                             )
                         },
                         false,
@@ -962,19 +982,20 @@ where
                     Value::Null
                 };
                 let fsyncs = query_series(
-                    &|sc| {
+                    &|sc, mf| {
                         sum_rates_expr(
                             &["pg_stat_bgwriter_buffers_backend_fsync", "pg_stat_wal_sync"],
                             sc,
+                            mf,
                         )
                     },
                     false,
                 );
                 let comm = if discovered.contains("pg_stat_database_xact_commit") {
                     query_series(
-                        &|sc| {
+                        &|sc, mf| {
                             format!(
-                                "sum(rate(pg_stat_database_xact_commit{{{sc}}}[{rate_window}]))"
+                                "sum(rate(pg_stat_database_xact_commit{{{sc}}}[{rate_window}]){mf})"
                             )
                         },
                         false,
@@ -984,8 +1005,10 @@ where
                 };
                 let dlocks = if discovered.contains("pg_stat_database_deadlocks") {
                     query_series(
-                        &|sc| {
-                            format!("sum(rate(pg_stat_database_deadlocks{{{sc}}}[{rate_window}]))")
+                        &|sc, mf| {
+                            format!(
+                                "sum(rate(pg_stat_database_deadlocks{{{sc}}}[{rate_window}]){mf})"
+                            )
                         },
                         false,
                     )
@@ -1283,7 +1306,8 @@ mod tests {
             &mysql_metrics,
             "loadtest",
             "mysql",
-            r#"namespace="loadtest",pod=~"mysql-[a-z0-9]+-[a-z0-9]+""#,
+            r#"namespace="loadtest""#,
+            r#" and on(cluster,namespace,pod) (kube_pod_info{pod=~"mysql-.*"})"#,
             "1m",
             start,
             end,
@@ -1297,7 +1321,36 @@ mod tests {
         assert_eq!(mysql_out["disk_fsyncs_per_sec"][0], 240.0);
         assert_eq!(mysql_out["commits_per_sec"][0], 210.0);
 
-        // 2. PostgreSQL exporter (matched directly on deployment scope)
+        // 1b. Non-DB deployment in the SAME namespace as mysql-exporter must NOT inherit mysql metrics
+        let non_db_out = collect_db_engine_diagnostics(
+            &|expr: &str| {
+                // Simulate a namespace-wide mysql_exporter that only matches unscoped queries or pod=~".*mysql.*"
+                if expr.contains(r#"pod=~".*mysql.*""#)
+                    || (!expr.contains("and on(")
+                        && !expr.contains("pod=~")
+                        && !expr.contains("service=~"))
+                {
+                    prom_row(start, 0.75)
+                } else {
+                    Vec::new()
+                }
+            },
+            &mysql_metrics,
+            "loadtest",
+            "wiremock",
+            r#"namespace="loadtest""#,
+            r#" and on(cluster,namespace,pod) (kube_pod_info{pod=~"wiremock-.*"})"#,
+            "1m",
+            start,
+            end,
+            step,
+        );
+        assert!(
+            non_db_out.is_null(),
+            "non-DB workload in same namespace must not inherit sibling mysql_exporter metrics"
+        );
+
+        // 2. PostgreSQL exporter (matched directly on sidecar member_filter scope)
         let pg_metrics: HashSet<String> = [
             "pg_up",
             "pg_stat_activity_count",
@@ -1337,7 +1390,8 @@ mod tests {
             &pg_metrics,
             "staging",
             "orders-postgres",
-            r#"namespace="staging",pod=~"orders-postgres-.*""#,
+            r#"namespace="staging""#,
+            r#" and on(cluster,namespace,pod) (kube_pod_info{pod=~"orders-postgres-.*"})"#,
             "1m",
             start,
             end,
@@ -1358,6 +1412,7 @@ mod tests {
             "staging",
             "api",
             r#"namespace="staging""#,
+            r#" and on(cluster,namespace,pod) (kube_pod_info{pod=~"api-.*"})"#,
             "1m",
             start,
             end,
