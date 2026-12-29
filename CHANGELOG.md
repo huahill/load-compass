@@ -32,6 +32,17 @@ This file records notable changes to LoadCompass. It follows
 
 ### Added
 
+- `lc traces` now distinguishes unreachable/crashed tracing backends
+  (`backend_status: "unreachable"` with sanitized `backend_error` and
+  consecutive-failure short-circuiting) from empty lookups (`"empty"`);
+  `lc diagnose` surfaces `TRACE_BACKEND_UNAVAILABLE` / `TRACES_NOT_FOUND`
+  limitations and `lc report` prominently flags tracing-backend outages in the
+  main report section instead of collapsing them as uncollected traces.
+- L2/L3 async runs now capture slowest and timed-out end-to-end async
+  completion `trace_id` samples (`completion_ms`, `terminal_ok`, `timed_out`)
+  alongside slowest HTTP requests in `summary.slow_traces`; `lc traces` scales
+  multi-step async span shares against total traced work and `lc report`
+  annotates end-to-end async completion times on trace sample rows.
 - L2/L3 async runs now record per-step queue fairness telemetry
   (`l2_metrics.async_fairness` and `terminal_timed_out`) tracking FIFO overtaking
   and completion spread; `lc diagnose` and `lc report` surface suspected unfair

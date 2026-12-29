@@ -3107,3 +3107,102 @@ fn tuning_levers_and_runtime_params_compare_diff_e2e() {
         .chars()
         .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
 }
+
+#[test]
+fn trace_backend_outage_surfaces_in_diagnose_and_report() {
+    let tmp = TempDir::new("trace-outage");
+    let base_dir = repo_root().join("examples/l1.4-synthetic");
+    let exec_doc = read_json_file(&base_dir.join("execution.json"));
+    let traces_outage = json!({
+        "schema": 1,
+        "level": "traces",
+        "run": exec_doc["run"],
+        "target": exec_doc["target"],
+        "scenario": exec_doc["scenario"],
+        "backend": "tempo",
+        "backend_status": "unreachable",
+        "backend_error": "HTTP 503 Service Unavailable",
+        "queried_traces": 5,
+        "found_traces": 0,
+        "total_spans": 0,
+        "top_spans": [],
+        "by_step": {},
+        "n_plus_one_suspects": [],
+        "traces": [
+            {
+                "trace_id": "0123456789abcdef0123456789abcdef",
+                "step": "list",
+                "method": "GET",
+                "status": 200,
+                "duration_ms": 210.0,
+                "ttfb_ms": 205.0,
+                "found": false,
+                "span_count": 0,
+                "top_span": null
+            }
+        ]
+    });
+    let traces_path = tmp.path().join("traces-down.json");
+    write_json_file(&traces_path, &traces_outage);
+
+    let diag_dir = tmp.path().join("diag-down");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "zh",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--traces",
+        traces_path.to_str().unwrap(),
+        "--out",
+        diag_dir.to_str().unwrap(),
+    ]);
+    let diag = read_json_file(&diag_dir.join("diagnosis.json"));
+    assert_eq!(
+        diag["facts"]["trace_breakdown"]["backend_status"],
+        "unreachable"
+    );
+    assert_eq!(
+        diag["facts"]["trace_breakdown"]["backend_error"],
+        "HTTP 503 Service Unavailable"
+    );
+    assert!(diag["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g == "trace_backend_unavailable"));
+    assert!(diag["counterexamples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["code"] == "TRACE_BACKEND_UNAVAILABLE" && c["severity"] == "limits_conclusion"));
+
+    let html_zh =
+        loadcompass::report::render_diagnosis_lang(&diag, None, loadcompass::i18n::Lang::Zh);
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("aside class=\"danger\""));
+    assert!(html_zh.contains("HTTP 503 Service Unavailable"));
+
+    let diag_en_dir = tmp.path().join("diag-down-en");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--traces",
+        traces_path.to_str().unwrap(),
+        "--out",
+        diag_en_dir.to_str().unwrap(),
+    ]);
+    let diag_en = read_json_file(&diag_en_dir.join("diagnosis.json"));
+    let html_en =
+        loadcompass::report::render_diagnosis_lang(&diag_en, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_en);
+    assert!(html_en.contains("Tracing backend unavailable"));
+    assert!(!html_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+}

@@ -3055,6 +3055,68 @@ pub fn rpt_trace_samples_summary(count: usize, lang: Lang) -> String {
     }
 }
 
+pub fn rpt_trace_async_completion(comp_ms: f64, timed_out: bool, lang: Lang) -> String {
+    match (lang, timed_out) {
+        (Lang::Zh, true) => format!("终态超时 {comp_ms:.1}"),
+        (Lang::Zh, false) => format!("终态 {comp_ms:.1}"),
+        (Lang::En, true) => format!("timeout {comp_ms:.1}"),
+        (Lang::En, false) => format!("async {comp_ms:.1}"),
+    }
+}
+
+pub fn ce_trace_backend_unavailable(backend: &str, err: Option<&str>, lang: Lang) -> String {
+    let reason = err.unwrap_or("unreachable");
+    match lang {
+        Lang::En => format!(
+            "Tracing backend `{backend}` was unreachable ({reason}); internal SQL/RPC span attribution is missing. Check Tempo/Jaeger/Zipkin Pod health (OOM/CrashLoopBackOff/network) and re-run `lc traces`."
+        ),
+        Lang::Zh => format!(
+            "追踪后端 `{backend}` 不可达或疑似宕机（{reason}），本次缺失内部 SQL/RPC 链路拆解；请先排查 Tempo/Jaeger/Zipkin Pod 健康状态（如 OOM / CrashLoopBackOff）后重跑 `lc traces`。"
+        ),
+    }
+}
+
+pub fn ce_traces_not_found(backend: &str, queried: u64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Tracing backend `{backend}` responded but returned 0/{queried} slow traces; check OTLP export, W3C traceparent propagation, sampling rate, or retention window."
+        ),
+        Lang::Zh => format!(
+            "已查询追踪后端 `{backend}` 但命中 0/{queried} 条慢链路；请检查应用 OTLP 上报、W3C traceparent 透传、采样率或数据保留时长。"
+        ),
+    }
+}
+
+pub fn rpt_trace_backend_unavailable(
+    backend: &str,
+    queried: u64,
+    err: Option<&str>,
+    lang: Lang,
+) -> String {
+    let b = if backend.is_empty() { "trace" } else { backend };
+    let reason = err.unwrap_or("unreachable");
+    match lang {
+        Lang::En => format!(
+            "Tracing backend unavailable: `{b}` returned 0/{queried} traces ({reason}). Internal SQL/RPC spans could not be collected — verify Tempo/Jaeger/Zipkin Pod health (OOMKilled / CrashLoopBackOff) before re-running `lc traces`."
+        ),
+        Lang::Zh => format!(
+            "追踪后端不可达 / 疑似宕机：`{b}` 命中 0/{queried} 条链路（原因：{reason}），未能拉取内部 SQL / RPC Span 拆解。请先检查 Tempo / Jaeger / Zipkin Pod 状态（如 OOMKilled / CrashLoopBackOff）恢复后再复查。"
+        ),
+    }
+}
+
+pub fn rpt_traces_not_found(backend: &str, queried: u64, lang: Lang) -> String {
+    let b = if backend.is_empty() { "trace" } else { backend };
+    match lang {
+        Lang::En => format!(
+            "Tracing backend `{b}` responded cleanly but returned 0/{queried} traces. Check application OTLP exporter health, W3C traceparent propagation, sampling probability, or retention."
+        ),
+        Lang::Zh => format!(
+            "已查询追踪后端 `{b}` 但 0/{queried} 条慢链路未命中。请排查应用 OTLP 上报是否正常、W3C traceparent 透传、采样率或追踪保留时长。"
+        ),
+    }
+}
+
 pub fn retest_trace_span_reason(
     op: &str,
     kind: &str,
@@ -3321,13 +3383,27 @@ pub fn traces_markdown(doc: &Value, lang: Lang) -> String {
 
     if let Some(spans) = doc["top_spans"].as_array() {
         if spans.is_empty() {
-            lines.push(
-                lang.t(
-                    "- No spans returned from tracing backend.",
-                    "- 追踪后端未返回任何 Span（请确认目标服务已上报 OTLP/Jaeger/Zipkin 链路）。",
-                )
-                .to_string(),
-            );
+            let status = doc["backend_status"].as_str().unwrap_or("");
+            if status == "unreachable" {
+                let err = doc["backend_error"].as_str();
+                lines.push(format!(
+                    "- **{}**",
+                    rpt_trace_backend_unavailable(backend, queried, err, lang)
+                ));
+            } else if status == "empty" && queried > 0 {
+                lines.push(format!(
+                    "- {}",
+                    rpt_traces_not_found(backend, queried, lang)
+                ));
+            } else {
+                lines.push(
+                    lang.t(
+                        "- No spans returned from tracing backend.",
+                        "- 追踪后端未返回任何 Span（请确认目标服务已上报 OTLP/Jaeger/Zipkin 链路）。",
+                    )
+                    .to_string(),
+                );
+            }
         } else {
             lines.push(
                 lang.t(

@@ -1510,6 +1510,8 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
     }
 
     let backend = tb["backend"].as_str().unwrap_or("");
+    let backend_status = tb["backend_status"].as_str().unwrap_or("");
+    let backend_error = tb["backend_error"].as_str();
     let found = tb["found_traces"].as_u64().unwrap_or(0);
     let queried = tb["queried_traces"].as_u64().unwrap_or(0);
     let total_spans = tb["total_spans"].as_u64().unwrap_or(0);
@@ -1722,6 +1724,23 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
                 i18n::rpt("trace_cols", lang),
             ));
         }
+    } else if backend_status == "unreachable" {
+        html.push_str(&format!(
+            r#"<h2>{}</h2><aside class="danger">{}</aside>"#,
+            i18n::rpt("trace_heading", lang),
+            escape_html(&i18n::rpt_trace_backend_unavailable(
+                backend,
+                queried,
+                backend_error,
+                lang
+            )),
+        ));
+    } else if backend_status == "empty" && queried > 0 {
+        html.push_str(&format!(
+            r#"<h2>{}</h2><aside>{}</aside>"#,
+            i18n::rpt("trace_heading", lang),
+            escape_html(&i18n::rpt_traces_not_found(backend, queried, lang)),
+        ));
     } else {
         html.push_str(&format!(
             r#"<h2>{}</h2><aside>{}</aside>"#,
@@ -1757,17 +1776,31 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
                 .and_then(|v| v.as_i64())
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "—".into());
+            let dur_txt = match tr.get("completion_ms").and_then(|v| v.as_f64()) {
+                Some(comp) => {
+                    let timed_out = tr
+                        .get("timed_out")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let comp_lbl = i18n::rpt_trace_async_completion(comp, timed_out, lang);
+                    format!("{} ({comp_lbl})", fmt_val_1(&tr["duration_ms"]))
+                }
+                None => fmt_val_1(&tr["duration_ms"]),
+            };
             s_rows.push_str(&format!(
                 r#"<tr><td><code>{}</code></td><td>{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td>{top_sp_html}</td></tr>"#,
                 escape_html(tr["trace_id"].as_str().unwrap_or("")),
                 escape_html(tr["step"].as_str().unwrap_or("")),
                 escape_html(&status_txt),
-                fmt_val_1(&tr["duration_ms"]),
+                escape_html(&dur_txt),
                 fmt_val_1(&tr["ttfb_ms"]),
                 escape_html(&span_cnt),
             ));
         }
-        if !top_spans.is_empty() {
+        if !top_spans.is_empty()
+            || backend_status == "unreachable"
+            || (backend_status == "empty" && queried > 0)
+        {
             html.push_str(&format!(
                 r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><div class="pane"><table class="wrap trace-samples"><thead>{}</thead><tbody>{s_rows}</tbody></table></div></details>"#,
                 escape_html(&i18n::rpt_trace_samples_summary(shown_cnt, lang)),
@@ -1787,7 +1820,10 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
         }
     }
 
-    if !top_spans.is_empty() {
+    if !top_spans.is_empty()
+        || backend_status == "unreachable"
+        || (backend_status == "empty" && queried > 0)
+    {
         (html, String::new())
     } else {
         (String::new(), html)

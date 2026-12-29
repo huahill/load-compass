@@ -1540,6 +1540,9 @@ struct SlowTraceSample {
     duration_ms: f64,
     ttfb_ms: f64,
     ts: i64,
+    completion_ms: Option<f64>,
+    terminal_ok: Option<bool>,
+    timed_out: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -1731,6 +1734,7 @@ struct AggState {
     waiting: Vec<f64>,
     receiving: Vec<f64>,
     slow_traces: HashMap<String, Vec<SlowTraceSample>>,
+    slow_async_traces: HashMap<String, Vec<SlowTraceSample>>,
     dropped_iterations: u64,
     actual_requests: u64,
     http_failed_requests: u64,
@@ -1768,6 +1772,7 @@ impl AggState {
             waiting: Vec::new(),
             receiving: Vec::new(),
             slow_traces: HashMap::new(),
+            slow_async_traces: HashMap::new(),
             dropped_iterations: 0,
             actual_requests: 0,
             http_failed_requests: 0,
@@ -1840,6 +1845,9 @@ impl AggState {
                 duration_ms: (resp.duration_ms * 1000.0).round() / 1000.0,
                 ttfb_ms: (resp.waiting_ms * 1000.0).round() / 1000.0,
                 ts,
+                completion_ms: None,
+                terminal_ok: None,
+                timed_out: None,
             };
             if list.len() < 12 {
                 list.push(sample);
@@ -1944,6 +1952,62 @@ impl AggState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_l2_async_trace(
+        &mut self,
+        ts: i64,
+        step_name: &str,
+        method: &str,
+        resp: &HttpResponse,
+        submit_ok: bool,
+        term_ok: bool,
+        timed_out: bool,
+        completion_ms: f64,
+        trace_id: Option<&str>,
+    ) {
+        let Some(tid) = trace_id else {
+            return;
+        };
+        if !submit_ok {
+            return;
+        }
+        let sample = SlowTraceSample {
+            trace_id: tid.to_string(),
+            step: step_name.to_string(),
+            method: method.to_string(),
+            status: resp.status,
+            business_ok: Some(submit_ok),
+            duration_ms: (resp.duration_ms * 1000.0).round() / 1000.0,
+            ttfb_ms: (resp.waiting_ms * 1000.0).round() / 1000.0,
+            ts,
+            completion_ms: Some((completion_ms * 1000.0).round() / 1000.0),
+            terminal_ok: Some(term_ok),
+            timed_out: Some(timed_out),
+        };
+        let rank = |s: &SlowTraceSample| {
+            (
+                s.timed_out.unwrap_or(false),
+                !s.terminal_ok.unwrap_or(true),
+                s.completion_ms.unwrap_or(0.0).to_bits(),
+            )
+        };
+        let list = self
+            .slow_async_traces
+            .entry(step_name.to_string())
+            .or_default();
+        if list.len() < 12 {
+            list.push(sample);
+        } else if let Some((min_idx, min_item)) = list
+            .iter()
+            .enumerate()
+            .min_by(|a, b| rank(a.1).cmp(&rank(b.1)))
+        {
+            if rank(&sample) > rank(min_item) {
+                list[min_idx] = sample;
+            }
+        }
+    }
+
     fn check_guards(&self, policy: &RunPolicy) -> Option<&'static str> {
         if let Some(max_err) = policy.max_error_rate {
             if self.actual_requests > 0
@@ -2018,19 +2082,53 @@ impl AggState {
                 .collect();
             summary["by_step"] = Value::Array(by_step);
         }
-        if !self.slow_traces.is_empty() {
-            let mut all_slow: Vec<SlowTraceSample> = self
+        if !self.slow_traces.is_empty() || !self.slow_async_traces.is_empty() {
+            let mut async_slow: Vec<SlowTraceSample> = self
+                .slow_async_traces
+                .values()
+                .flat_map(|v| v.iter().cloned())
+                .collect();
+            async_slow.sort_by(|a, b| {
+                b.timed_out
+                    .unwrap_or(false)
+                    .cmp(&a.timed_out.unwrap_or(false))
+                    .then_with(|| {
+                        (!b.terminal_ok.unwrap_or(true)).cmp(&(!a.terminal_ok.unwrap_or(true)))
+                    })
+                    .then_with(|| {
+                        b.completion_ms
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.completion_ms.unwrap_or(0.0))
+                    })
+            });
+            let mut http_slow: Vec<SlowTraceSample> = self
                 .slow_traces
                 .values()
                 .flat_map(|v| v.iter().cloned())
                 .collect();
-            all_slow.sort_by(|a, b| b.duration_ms.total_cmp(&a.duration_ms));
-            all_slow.truncate(20);
+            http_slow.sort_by(|a, b| b.duration_ms.total_cmp(&a.duration_ms));
+
+            let mut merged: Vec<SlowTraceSample> = Vec::with_capacity(20);
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let async_quota = if async_slow.is_empty() { 0 } else { 10 };
+            for s in async_slow.into_iter().take(async_quota) {
+                if seen.insert(s.trace_id.clone()) {
+                    merged.push(s);
+                }
+            }
+            for s in http_slow {
+                if merged.len() >= 20 {
+                    break;
+                }
+                if seen.insert(s.trace_id.clone()) {
+                    merged.push(s);
+                }
+            }
             summary["slow_traces"] = Value::Array(
-                all_slow
+                merged
                     .into_iter()
                     .map(|s| {
-                        json!({
+                        let mut obj = json!({
                             "trace_id": s.trace_id,
                             "step": s.step,
                             "method": s.method,
@@ -2039,7 +2137,17 @@ impl AggState {
                             "duration_ms": s.duration_ms,
                             "ttfb_ms": s.ttfb_ms,
                             "ts": s.ts,
-                        })
+                        });
+                        if let Some(comp) = s.completion_ms {
+                            obj["completion_ms"] = json!(comp);
+                        }
+                        if let Some(tok) = s.terminal_ok {
+                            obj["terminal_ok"] = json!(tok);
+                        }
+                        if let Some(to) = s.timed_out {
+                            obj["timed_out"] = json!(to);
+                        }
+                        obj
                     })
                     .collect(),
             );
@@ -2431,6 +2539,17 @@ async fn execute_step(
                 term_ok,
                 timed_out,
                 comp_ms,
+            );
+            st.record_l2_async_trace(
+                ts,
+                step_name,
+                method_str,
+                &resp,
+                ok,
+                term_ok,
+                timed_out,
+                comp_ms,
+                w3c_trace_id.as_deref(),
             );
             return term_ok;
         }
@@ -2963,5 +3082,75 @@ mod tests {
         assert_eq!(sf["starvation_suspected"], true);
         assert!(sf["overtaken_timed_out"].as_u64().unwrap() >= 10);
         assert!(sf["timed_out_overtaken_ratio"].as_f64().unwrap() >= 0.8);
+    }
+
+    #[test]
+    fn slow_traces_includes_slowest_and_timed_out_l2_async_completions() {
+        let mut agg = super::AggState::new(super::Instant::now());
+        // Record 15 fast-POST iterations where the 1st had a fast POST (50ms) but timed out
+        // asynchronously at 30_000ms, while iterations 2..15 had slower POSTs (500ms) and fast 2s completions.
+        for i in 0..15 {
+            let tid = format!("{:032x}", i + 1);
+            let resp = super::HttpResponse {
+                status: Some(202),
+                body: Vec::new(),
+                error: None,
+                blocked_ms: 0.0,
+                connecting_ms: 0.0,
+                tls_ms: 0.0,
+                sending_ms: 0.1,
+                waiting_ms: if i == 0 { 49.0 } else { 499.0 },
+                receiving_ms: 0.9,
+                duration_ms: if i == 0 { 50.0 } else { 500.0 },
+            };
+            agg.record_http_request(
+                1000 + i,
+                "create-env",
+                "POST",
+                &resp,
+                Some(true),
+                Some(&tid),
+            );
+            let (term_ok, timed_out, comp_ms) = if i == 0 {
+                (false, true, 30_000.0)
+            } else {
+                (true, false, 2000.0 + i as f64 * 100.0)
+            };
+            agg.record_l2_async_terminal(
+                "create-env",
+                true,
+                i as f64 * 100.0,
+                term_ok,
+                timed_out,
+                comp_ms,
+            );
+            agg.record_l2_async_trace(
+                1000 + i,
+                "create-env",
+                "POST",
+                &resp,
+                true,
+                term_ok,
+                timed_out,
+                comp_ms,
+                Some(&tid),
+            );
+        }
+        let (summary, _, _) = agg.snapshot();
+        let traces = summary["slow_traces"]
+            .as_array()
+            .expect("slow_traces array");
+        assert!(!traces.is_empty());
+        // The timed-out async workflow must be ranked first even though its POST was the fastest (50ms).
+        assert_eq!(traces[0]["trace_id"], format!("{:032x}", 1));
+        assert_eq!(traces[0]["timed_out"], true);
+        assert_eq!(traces[0]["terminal_ok"], false);
+        assert_eq!(traces[0]["completion_ms"], 30_000.0);
+        // No duplicate trace IDs after merging async and HTTP slow traces.
+        let unique: std::collections::HashSet<&str> = traces
+            .iter()
+            .filter_map(|v| v["trace_id"].as_str())
+            .collect();
+        assert_eq!(unique.len(), traces.len());
     }
 }

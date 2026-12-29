@@ -3491,11 +3491,44 @@ pub fn diagnose_run_with_options(
         .unwrap_or_default();
 
     let trace_breakdown: Option<Value> = if let Some(td) = traces_doc.as_ref() {
+        let found_tr = td["found_traces"].as_u64().unwrap_or(0);
+        let queried_tr = td["queried_traces"].as_u64().unwrap_or(0);
+        let backend_status = td
+            .get("backend_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if found_tr > 0 { "ok" } else { "empty" });
+        let backend_name = td["backend"].as_str().unwrap_or("trace");
+        let backend_err = td.get("backend_error").and_then(|v| v.as_str());
+        if found_tr == 0 && backend_status == "unreachable" {
+            gaps.insert("trace_backend_unavailable".into());
+            add_counterexample(
+                &mut counterexamples,
+                "TRACE_BACKEND_UNAVAILABLE",
+                "limits_conclusion",
+                "trace_breakdown.backend_status",
+                json!(backend_err.unwrap_or("unreachable")),
+                json!("ok"),
+                i18n::ce_trace_backend_unavailable(backend_name, backend_err, lang),
+            );
+        } else if found_tr == 0 && queried_tr > 0 {
+            gaps.insert("traces_not_found".into());
+            add_counterexample(
+                &mut counterexamples,
+                "TRACES_NOT_FOUND",
+                "limits_conclusion",
+                "trace_breakdown.found_traces",
+                json!(0),
+                json!(">=1"),
+                i18n::ce_traces_not_found(backend_name, queried_tr, lang),
+            );
+        }
         Some(json!({
-            "available": td["found_traces"].as_u64().unwrap_or(0) > 0,
+            "available": found_tr > 0,
             "backend": td.get("backend").cloned().unwrap_or(Value::Null),
-            "queried_traces": td.get("queried_traces").cloned().unwrap_or(json!(0)),
-            "found_traces": td.get("found_traces").cloned().unwrap_or(json!(0)),
+            "backend_status": backend_status,
+            "backend_error": td.get("backend_error").cloned().unwrap_or(Value::Null),
+            "queried_traces": queried_tr,
+            "found_traces": found_tr,
             "total_spans": td.get("total_spans").cloned().unwrap_or(json!(0)),
             "top_spans": td.get("top_spans").cloned().unwrap_or_else(|| json!([])),
             "by_step": td.get("by_step").cloned().unwrap_or_else(|| json!({})),
@@ -3507,6 +3540,8 @@ pub fn diagnose_run_with_options(
         Some(json!({
             "available": false,
             "backend": Value::Null,
+            "backend_status": "uncollected",
+            "backend_error": Value::Null,
             "queried_traces": 0,
             "found_traces": 0,
             "total_spans": 0,

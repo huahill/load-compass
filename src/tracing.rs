@@ -578,11 +578,14 @@ pub fn aggregate_traces(
         let step = sample["step"].as_str().unwrap_or("step").to_string();
         let client_dur_ms = sample["duration_ms"].as_f64().unwrap_or(0.0);
         let client_ttfb_ms = sample["ttfb_ms"].as_f64().unwrap_or(client_dur_ms);
+        let completion_ms = sample.get("completion_ms").and_then(|v| v.as_f64());
+        let terminal_ok = sample.get("terminal_ok").and_then(|v| v.as_bool());
+        let timed_out = sample.get("timed_out").and_then(|v| v.as_bool());
 
         let spans = match fetched.get(tid) {
             Some(v) if !v.is_empty() => v,
             _ => {
-                trace_summaries.push(json!({
+                let mut row = json!({
                     "trace_id": tid,
                     "step": step,
                     "method": sample.get("method").cloned().unwrap_or(Value::Null),
@@ -592,7 +595,17 @@ pub fn aggregate_traces(
                     "found": false,
                     "span_count": 0,
                     "top_span": Value::Null,
-                }));
+                });
+                if let Some(c) = completion_ms {
+                    row["completion_ms"] = json!(c);
+                }
+                if let Some(t) = terminal_ok {
+                    row["terminal_ok"] = json!(t);
+                }
+                if let Some(to) = timed_out {
+                    row["timed_out"] = json!(to);
+                }
+                trace_summaries.push(row);
                 continue;
             }
         };
@@ -626,12 +639,16 @@ pub fn aggregate_traces(
             child_spans
         };
 
-        let trace_ref_ms = spans
-            .iter()
-            .map(|s| s.duration_ms)
-            .fold(0.0_f64, f64::max)
-            .max(client_ttfb_ms)
-            .max(1.0);
+        let max_span_ms = spans.iter().map(|s| s.duration_ms).fold(0.0_f64, f64::max);
+        let effective_sum_ms: f64 = effective_spans.iter().map(|s| s.duration_ms).sum();
+        let trace_ref_ms = if completion_ms.is_some() {
+            max_span_ms
+                .max(effective_sum_ms)
+                .max(client_ttfb_ms)
+                .max(1.0)
+        } else {
+            max_span_ms.max(client_ttfb_ms).max(1.0)
+        };
 
         struct TraceOpAcc {
             service: String,
@@ -698,7 +715,7 @@ pub fn aggregate_traces(
             }
         }
 
-        trace_summaries.push(json!({
+        let mut row = json!({
             "trace_id": tid,
             "step": step,
             "method": sample.get("method").cloned().unwrap_or(Value::Null),
@@ -708,7 +725,17 @@ pub fn aggregate_traces(
             "found": true,
             "span_count": spans.len(),
             "top_span": top_span_label.map(|(lbl, _)| Value::String(lbl)).unwrap_or(Value::Null),
-        }));
+        });
+        if let Some(c) = completion_ms {
+            row["completion_ms"] = json!(c);
+        }
+        if let Some(t) = terminal_ok {
+            row["terminal_ok"] = json!(t);
+        }
+        if let Some(to) = timed_out {
+            row["timed_out"] = json!(to);
+        }
+        trace_summaries.push(row);
     }
 
     let top_spans = summarize_op_map(overall_ops);
@@ -727,6 +754,8 @@ pub fn aggregate_traces(
         .filter(|t| t["found"].as_bool() == Some(true))
         .count();
 
+    let backend_status = if found_traces > 0 { "ok" } else { "empty" };
+
     json!({
         "schema": 1,
         "level": "traces",
@@ -734,6 +763,8 @@ pub fn aggregate_traces(
         "target": execution.get("target").cloned().unwrap_or(Value::Null),
         "scenario": execution.get("scenario").cloned().unwrap_or(Value::Null),
         "backend": backend_name,
+        "backend_status": backend_status,
+        "backend_error": Value::Null,
         "queried_traces": queried_samples.len(),
         "found_traces": found_traces,
         "total_spans": total_spans,
@@ -744,7 +775,37 @@ pub fn aggregate_traces(
     })
 }
 
-fn kubectl_get_raw_trace(kubeconfig: &Path, context: Option<&str>, path: &str) -> Option<Value> {
+enum RawTraceFetch {
+    Ok(Value),
+    NotFound,
+    BackendError(String),
+}
+
+fn sanitize_backend_error(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    if low.contains("503") || low.contains("service unavailable") || low.contains("no endpoints") {
+        "HTTP 503 Service Unavailable".into()
+    } else if low.contains("502") || low.contains("bad gateway") {
+        "HTTP 502 Bad Gateway".into()
+    } else if low.contains("504") || low.contains("gateway timeout") {
+        "HTTP 504 Gateway Timeout".into()
+    } else if low.contains("500") || low.contains("internal server error") {
+        "HTTP 500 Internal Server Error".into()
+    } else if low.contains("connection refused") || low.contains("connect: connection refused") {
+        "connection refused".into()
+    } else if low.contains("timed out")
+        || low.contains("timeout")
+        || low.contains("deadline exceeded")
+    {
+        "request timeout".into()
+    } else if low.contains("eof") || low.contains("reset by peer") || low.contains("broken pipe") {
+        "connection reset".into()
+    } else {
+        "tracing backend unreachable".into()
+    }
+}
+
+fn kubectl_get_raw_trace(kubeconfig: &Path, context: Option<&str>, path: &str) -> RawTraceFetch {
     let resolved = kubeconfig
         .canonicalize()
         .unwrap_or_else(|_| kubeconfig.to_path_buf());
@@ -757,12 +818,29 @@ fn kubectl_get_raw_trace(kubeconfig: &Path, context: Option<&str>, path: &str) -
     cmd.args(["get", "--raw", path])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let output = cmd.output().ok()?;
-    if !output.status.success() || output.stdout.len() > 16 * 1024 * 1024 {
-        return None;
+        .stderr(Stdio::piped());
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(_) => return RawTraceFetch::BackendError("kubectl invocation failed".into()),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let low = stderr.to_ascii_lowercase();
+        if (low.contains("not found") || low.contains("(notfound)") || low.contains("404"))
+            && !low.contains("503")
+            && !low.contains("service unavailable")
+        {
+            return RawTraceFetch::NotFound;
+        }
+        return RawTraceFetch::BackendError(sanitize_backend_error(&stderr));
     }
-    serde_json::from_slice(&output.stdout).ok()
+    if output.stdout.len() > 16 * 1024 * 1024 {
+        return RawTraceFetch::BackendError("trace payload too large".into());
+    }
+    match serde_json::from_slice(&output.stdout) {
+        Ok(val) => RawTraceFetch::Ok(val),
+        Err(_) => RawTraceFetch::BackendError("invalid JSON response".into()),
+    }
 }
 
 fn validate_k8s_name(s: &str, label: &str) -> Result<()> {
@@ -785,11 +863,14 @@ fn resolve_k8s_trace_port(
         return Ok(p);
     }
     let path = format!("/api/v1/namespaces/{ns}/services/{svc}");
-    let doc = kubectl_get_raw_trace(kubeconfig, context, &path).ok_or_else(|| {
-        InputError(format!(
-            "failed to read tracing service {ns}/{svc}; check kubeconfig and read-only RBAC"
-        ))
-    })?;
+    let doc = match kubectl_get_raw_trace(kubeconfig, context, &path) {
+        RawTraceFetch::Ok(v) => v,
+        _ => {
+            return Err(InputError(format!(
+                "failed to read tracing service {ns}/{svc}; check kubeconfig and read-only RBAC"
+            )))
+        }
+    };
     let ports = doc
         .pointer("/spec/ports")
         .and_then(|v| v.as_array())
@@ -860,6 +941,9 @@ pub fn collect_traces(args: &TraceCollectArgs) -> Result<Value> {
 
     let mut fetched: HashMap<String, Vec<NormalizedSpan>> = HashMap::new();
     let mut detected_backend: &str = args.backend.as_str();
+    let mut backend_errors: usize = 0;
+    let mut consecutive_backend_errors: usize = 0;
+    let mut first_backend_error: Option<String> = None;
 
     if let Some(ref kc) = args.kubeconfig {
         let ns = args.trace_namespace.as_deref().ok_or_else(|| {
@@ -872,21 +956,41 @@ pub fn collect_traces(args: &TraceCollectArgs) -> Result<Value> {
         validate_k8s_name(svc, "trace-service")?;
         let port = resolve_k8s_trace_port(kc, args.context.as_deref(), ns, svc, args.trace_port)?;
 
-        for sample in &all_samples {
+        'sample_loop_k8s: for sample in &all_samples {
             let tid = sample["trace_id"].as_str().unwrap_or("");
+            let mut sample_hit_backend_error = false;
             for rel_path in query_paths_for_backend(args.backend, tid) {
                 let proxy_path =
                     format!("/api/v1/namespaces/{ns}/services/http:{svc}:{port}/proxy{rel_path}");
-                if let Some(payload) =
-                    kubectl_get_raw_trace(kc, args.context.as_deref(), &proxy_path)
-                {
-                    if let Some((bname, spans)) = parse_trace_payload(&payload, tid) {
-                        if !spans.is_empty() {
-                            detected_backend = bname;
-                            fetched.insert(tid.to_string(), spans);
-                            break;
+                match kubectl_get_raw_trace(kc, args.context.as_deref(), &proxy_path) {
+                    RawTraceFetch::Ok(payload) => {
+                        consecutive_backend_errors = 0;
+                        sample_hit_backend_error = false;
+                        if let Some((bname, spans)) = parse_trace_payload(&payload, tid) {
+                            if !spans.is_empty() {
+                                detected_backend = bname;
+                                fetched.insert(tid.to_string(), spans);
+                                break;
+                            }
                         }
                     }
+                    RawTraceFetch::NotFound => {
+                        consecutive_backend_errors = 0;
+                        sample_hit_backend_error = false;
+                    }
+                    RawTraceFetch::BackendError(reason) => {
+                        backend_errors += 1;
+                        sample_hit_backend_error = true;
+                        if first_backend_error.is_none() {
+                            first_backend_error = Some(reason);
+                        }
+                    }
+                }
+            }
+            if sample_hit_backend_error {
+                consecutive_backend_errors += 1;
+                if fetched.is_empty() && consecutive_backend_errors >= 3 {
+                    break 'sample_loop_k8s;
                 }
             }
         }
@@ -902,8 +1006,9 @@ pub fn collect_traces(args: &TraceCollectArgs) -> Result<Value> {
             .enable_all()
             .build()
             .map_err(|_| InputError("failed to initialize async runtime".into()))?;
-        for sample in &all_samples {
+        'sample_loop_http: for sample in &all_samples {
             let tid = sample["trace_id"].as_str().unwrap_or("");
+            let mut sample_hit_backend_error = false;
             for rel_path in query_paths_for_backend(args.backend, tid) {
                 let url = format!("{base_trimmed}{rel_path}");
                 let resp = rt.block_on(send_timed_http(
@@ -914,6 +1019,8 @@ pub fn collect_traces(args: &TraceCollectArgs) -> Result<Value> {
                     Duration::from_secs(10),
                 ));
                 if resp.status == Some(200) {
+                    consecutive_backend_errors = 0;
+                    sample_hit_backend_error = false;
                     if let Ok(payload) = serde_json::from_slice::<Value>(&resp.body) {
                         if let Some((bname, spans)) = parse_trace_payload(&payload, tid) {
                             if !spans.is_empty() {
@@ -923,17 +1030,41 @@ pub fn collect_traces(args: &TraceCollectArgs) -> Result<Value> {
                             }
                         }
                     }
+                } else if resp.status == Some(404) {
+                    consecutive_backend_errors = 0;
+                    sample_hit_backend_error = false;
+                } else {
+                    backend_errors += 1;
+                    sample_hit_backend_error = true;
+                    if first_backend_error.is_none() {
+                        let reason = if let Some(code) = resp.status {
+                            sanitize_backend_error(&format!("HTTP {code}"))
+                        } else if let Some(ref e) = resp.error {
+                            sanitize_backend_error(e)
+                        } else {
+                            "tracing backend unreachable".into()
+                        };
+                        first_backend_error = Some(reason);
+                    }
+                }
+            }
+            if sample_hit_backend_error {
+                consecutive_backend_errors += 1;
+                if fetched.is_empty() && consecutive_backend_errors >= 3 {
+                    break 'sample_loop_http;
                 }
             }
         }
     }
 
-    Ok(aggregate_traces(
-        &execution,
-        detected_backend,
-        &all_samples,
-        &fetched,
-    ))
+    let mut doc = aggregate_traces(&execution, detected_backend, &all_samples, &fetched);
+    if fetched.is_empty() && backend_errors > 0 {
+        doc["backend_status"] = json!("unreachable");
+        doc["backend_error"] = first_backend_error
+            .map(Value::String)
+            .unwrap_or_else(|| json!("tracing backend unreachable"));
+    }
+    Ok(doc)
 }
 
 pub fn load_traces_optional(path: &Path) -> Result<Value> {
@@ -957,4 +1088,110 @@ pub fn load_traces_optional(path: &Path) -> Result<Value> {
 
 pub fn traces_markdown_lang(doc: &Value, lang: Lang) -> String {
     i18n::traces_markdown(doc, lang)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_traces_preserves_async_completion_and_scales_multi_step_shares() {
+        let exec = json!({
+            "schema": 1,
+            "run": "r-async",
+            "target": {"service": "ci-svc"},
+            "scenario": "l2-create"
+        });
+        let tid = "0123456789abcdef0123456789abcdef";
+        let queried = vec![json!({
+            "trace_id": tid,
+            "step": "create-env",
+            "method": "POST",
+            "status": 202,
+            "duration_ms": 120.0,
+            "ttfb_ms": 115.0,
+            "completion_ms": 12_500.0,
+            "terminal_ok": false,
+            "timed_out": true
+        })];
+        let mut fetched: HashMap<String, Vec<NormalizedSpan>> = HashMap::new();
+        fetched.insert(
+            tid.into(),
+            vec![
+                NormalizedSpan {
+                    trace_id: tid.into(),
+                    span_id: "root".into(),
+                    parent_span_id: None,
+                    service: "ci-svc".into(),
+                    operation: "POST /environments".into(),
+                    kind: "http_server".into(),
+                    peer: None,
+                    duration_ms: 120.0,
+                    error: false,
+                },
+                NormalizedSpan {
+                    trace_id: tid.into(),
+                    span_id: "wf1".into(),
+                    parent_span_id: Some("root".into()),
+                    service: "ci-svc".into(),
+                    operation: "jfoundry.workflow.task.execute".into(),
+                    kind: "internal".into(),
+                    peer: None,
+                    duration_ms: 2500.0,
+                    error: false,
+                },
+                NormalizedSpan {
+                    trace_id: tid.into(),
+                    span_id: "sql1".into(),
+                    parent_span_id: Some("wf1".into()),
+                    service: "ci-svc".into(),
+                    operation: "SELECT workflow_task_attempt".into(),
+                    kind: "db".into(),
+                    peer: Some("mysql".into()),
+                    duration_ms: 2000.0,
+                    error: false,
+                },
+                NormalizedSpan {
+                    trace_id: tid.into(),
+                    span_id: "http1".into(),
+                    parent_span_id: Some("wf1".into()),
+                    service: "ci-svc".into(),
+                    operation: "POST /mks/install".into(),
+                    kind: "http_client".into(),
+                    peer: Some("wiremock".into()),
+                    duration_ms: 500.0,
+                    error: false,
+                },
+            ],
+        );
+        let doc = aggregate_traces(&exec, "tempo", &queried, &fetched);
+        assert_eq!(doc["found_traces"], 1);
+        assert_eq!(doc["traces"][0]["completion_ms"], 12_500.0);
+        assert_eq!(doc["traces"][0]["timed_out"], true);
+        let top = doc["top_spans"].as_array().expect("top_spans");
+        assert_eq!(top[0]["operation"], "SELECT workflow_task_attempt");
+        // Share is scaled against total traced work (2500ms) rather than clamped at 1.0 against 115ms POST TTFB.
+        assert!((top[0]["share_of_trace_avg"].as_f64().unwrap() - 0.8).abs() < 0.01);
+        assert!((top[1]["share_of_trace_avg"].as_f64().unwrap() - 0.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn sanitize_backend_error_strips_sensitive_details_and_classifies_outages() {
+        assert_eq!(
+            sanitize_backend_error("Error from server (ServiceUnavailable): 503 no endpoints available for service \"tempo\""),
+            "HTTP 503 Service Unavailable"
+        );
+        assert_eq!(
+            sanitize_backend_error("dial tcp 10.96.249.6:3200: connect: connection refused"),
+            "connection refused"
+        );
+        assert_eq!(
+            sanitize_backend_error("Client.Timeout exceeded while awaiting headers"),
+            "request timeout"
+        );
+        assert_eq!(
+            sanitize_backend_error("some secret kubeconfig=/Users/me/secret.yml error"),
+            "tracing backend unreachable"
+        );
+    }
 }
