@@ -8,6 +8,7 @@ This file records notable changes to LoadCompass. It follows
 
 ### Added
 
+- Multi-language Layer 6 runtime diagnostics (`M3.2`) built on the same declarative signal profile engine (`--signal-profile`): auto-detects and classifies Go (GC pause & goroutine growth), Node.js (event-loop lag & V8 heap), Python (GC, FD usage, in-progress requests), Rust/Tokio (worker busy ratio, global queue depth, task poll latency), and .NET (GC pause & ThreadPool queue) into `RUNTIME_BOTTLENECK` attributions and safe EN/ZH HTML subchecks, while clearing false `jvm_runtime` blind-spot warnings on non-JVM services.
 - Zero-credential cache and message queue engine diagnostics (`M3.1`) plus a unified environment-agnostic declarative signal profile engine (`lc collect --signal-profile <file.json>` supporting `kind: "middleware" | "runtime" | "gateway"`): built-in coverage now includes Redis (`redis_exporter`), Kafka / RabbitMQ / RocketMQ, Elasticsearch / OpenSearch, MongoDB, Memcached, NGINX Ingress, and Envoy, with strict `{{scope}}` / zero-credential validation, `CACHE_ENGINE_BOTTLENECK`, `MQ_ENGINE_BOTTLENECK`, `MIDDLEWARE_ENGINE_BOTTLENECK`, and `GATEWAY_ENGINE_BOTTLENECK` hypotheses, tuning cards, and safe EN/ZH HTML subchecks.
 
 ## [0.1.0] - 2026-12-30

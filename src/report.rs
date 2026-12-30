@@ -998,12 +998,19 @@ fn render_app_subchecks(
     if !svc_diag["available"].as_bool().unwrap_or(false) {
         return String::new();
     }
+    let has_runtime_profiles = svc_diag
+        .get("runtime_profiles")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
     let missing: Vec<&str> = svc_diag["capability_coverage"]
         .as_object()
         .map(|cap_cov| {
             cap_cov
                 .iter()
-                .filter(|(_, ok)| !ok.as_bool().unwrap_or(false))
+                .filter(|(k, ok)| {
+                    !ok.as_bool().unwrap_or(false)
+                        && !(has_runtime_profiles && k.as_str() == "jvm_runtime")
+                })
                 .map(|(k, _)| i18n::cap_label(k, lang))
                 .collect()
         })
@@ -1023,6 +1030,47 @@ fn render_app_subchecks(
         escape_html,
         lang,
     );
+    for (field, kind, default_name) in [
+        ("runtime_profiles", "runtime", "service"),
+        ("gateway_engines", "gateway", "ingress"),
+    ] {
+        if let Some(profs) = svc_diag.get(field).and_then(|v| v.as_array()) {
+            for prof in profs {
+                let eng_esc =
+                    escape_html(prof.get("engine").and_then(|v| v.as_str()).unwrap_or(kind));
+                let degraded = prof["degraded"].as_bool().unwrap_or(false);
+                let summary_parts: Vec<String> = prof["signals"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|s| !degraded || s["breached"].as_bool() == Some(true))
+                            .take(4)
+                            .map(|s| {
+                                let lbl = s["label"]
+                                    .as_str()
+                                    .or_else(|| s["name"].as_str())
+                                    .unwrap_or("signal");
+                                format!("{lbl} {}", crate::signal_profiles::format_signal_value(s))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let summary_esc = escape_html(&if summary_parts.is_empty() {
+                    i18n::na_label(lang).to_string()
+                } else {
+                    summary_parts.join(" · ")
+                });
+                items.push(i18n::rpt_signal_profile_li(
+                    kind,
+                    default_name,
+                    &eng_esc,
+                    &summary_esc,
+                    degraded,
+                    lang,
+                ));
+            }
+        }
+    }
     if let Some(dep_items) = facts
         .pointer("/dependencies/items")
         .and_then(|v| v.as_array())

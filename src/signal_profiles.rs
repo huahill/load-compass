@@ -682,6 +682,347 @@ pub fn builtin_signal_profiles() -> Vec<SignalProfile> {
                 },
             ],
         },
+        // 6. Go Runtime (`go_*`)
+        SignalProfile {
+            schema: 1,
+            kind: SignalKind::Runtime,
+            engine: "go".into(),
+            category: "runtime".into(),
+            deployment_hints: vec![],
+            detect_metrics: vec![
+                "go_gc_duration_seconds_sum".into(),
+                "go_goroutines".into(),
+            ],
+            advice: "Inspect Go GC pause ratio (GOGC/GOMEMLIMIT, allocation hotspots via pprof alloc_space) and goroutine growth/leaks (pprof goroutine dump).".into(),
+            typical_knobs: "GOMAXPROCS vs container CPU limit, GOMEMLIMIT / GOGC, sync.Pool / allocation reduction, and bounded worker pools".into(),
+            signals: vec![
+                SignalSpec {
+                    name: "go_gc_pause_ratio".into(),
+                    label: "Go GC pause".into(),
+                    unit: "ratio".into(),
+                    promql: "sum(rate(go_gc_duration_seconds_sum{{{scope}}}[{{rate_window}}]){{member_filter}})".into(),
+                    required_metrics: vec!["go_gc_duration_seconds_sum".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 0.10,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+                SignalSpec {
+                    name: "go_goroutines_delta".into(),
+                    label: "Goroutine growth".into(),
+                    unit: "count".into(),
+                    promql: "sum(go_goroutines{{{scope}}}{{member_filter}})".into(),
+                    required_metrics: vec!["go_goroutines".into()],
+                    aggregation: SignalAggregation::Delta,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 500.0,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+                SignalSpec {
+                    name: "go_goroutines_peak".into(),
+                    label: "Goroutines peak".into(),
+                    unit: "count".into(),
+                    promql: "sum(go_goroutines{{{scope}}}{{member_filter}})".into(),
+                    required_metrics: vec!["go_goroutines".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 5000.0,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: true,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+            ],
+        },
+        // 7. Node.js Runtime (`nodejs_*`)
+        SignalProfile {
+            schema: 1,
+            kind: SignalKind::Runtime,
+            engine: "nodejs".into(),
+            category: "runtime".into(),
+            deployment_hints: vec![],
+            detect_metrics: vec![
+                "nodejs_eventloop_lag_p99_seconds".into(),
+                "nodejs_eventloop_lag_seconds".into(),
+                "nodejs_heap_size_used_bytes".into(),
+            ],
+            advice: "Inspect Node.js event-loop blocking (synchronous JSON/crypto/regex work on the main thread) and V8 heap GC pressure (--max-old-space-size / memory leaks).".into(),
+            typical_knobs: "Offload CPU work to Worker Threads, reduce sync JSON/serialization work, tune --max-old-space-size, and scale worker replicas".into(),
+            signals: vec![
+                SignalSpec {
+                    name: "eventloop_lag_p99_ms".into(),
+                    label: "Event-loop lag P99".into(),
+                    unit: "ms".into(),
+                    promql: "1000 * max(nodejs_eventloop_lag_p99_seconds{{{scope}}}{{member_filter}})".into(),
+                    required_metrics: vec!["nodejs_eventloop_lag_p99_seconds".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 50.0,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+                SignalSpec {
+                    name: "eventloop_lag_ms".into(),
+                    label: "Event-loop lag".into(),
+                    unit: "ms".into(),
+                    promql: "1000 * max(nodejs_eventloop_lag_seconds{{{scope}}}{{member_filter}})".into(),
+                    required_metrics: vec!["nodejs_eventloop_lag_seconds".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 50.0,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+                SignalSpec {
+                    name: "v8_heap_used_ratio".into(),
+                    label: "V8 heap used".into(),
+                    unit: "ratio".into(),
+                    promql: "sum(nodejs_heap_size_used_bytes{{{scope}}}{{member_filter}}) / (sum(nodejs_heap_size_total_bytes{{{scope}}}{{member_filter}}) > 0)".into(),
+                    required_metrics: vec![
+                        "nodejs_heap_size_used_bytes".into(),
+                        "nodejs_heap_size_total_bytes".into(),
+                    ],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 0.85,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: true,
+                },
+            ],
+        },
+        // 8. Python Runtime (`python_gc_*`, `http_requests_in_progress`, `process_open_fds`)
+        SignalProfile {
+            schema: 1,
+            kind: SignalKind::Runtime,
+            engine: "python".into(),
+            category: "runtime".into(),
+            deployment_hints: vec![],
+            detect_metrics: vec![
+                "python_gc_duration_seconds_sum".into(),
+                "python_gc_collections_total".into(),
+                "python_info".into(),
+            ],
+            advice: "Inspect Python worker concurrency (Gunicorn/Uvicorn workers, GIL contention), blocking I/O in async coroutines, GC pause overhead, and open file descriptor limits.".into(),
+            typical_knobs: "Gunicorn/Uvicorn worker count & worker class, async DB/HTTP drivers (avoid blocking calls on event loop), ulimit -n, and GC thresholds".into(),
+            signals: vec![
+                SignalSpec {
+                    name: "python_gc_pause_ratio".into(),
+                    label: "Python GC pause".into(),
+                    unit: "ratio".into(),
+                    promql: "sum(rate(python_gc_duration_seconds_sum{{{scope}}}[{{rate_window}}]){{member_filter}})".into(),
+                    required_metrics: vec!["python_gc_duration_seconds_sum".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 0.10,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+                SignalSpec {
+                    name: "open_fds_ratio".into(),
+                    label: "Open FDs".into(),
+                    unit: "ratio".into(),
+                    promql: "max(process_open_fds{{{scope}}}{{member_filter}} / (process_max_fds{{{scope}}}{{member_filter}} > 0))".into(),
+                    required_metrics: vec![
+                        "process_open_fds".into(),
+                        "process_max_fds".into(),
+                    ],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 0.85,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: true,
+                },
+                SignalSpec {
+                    name: "requests_in_progress".into(),
+                    label: "In-progress requests".into(),
+                    unit: "count".into(),
+                    promql: "sum(http_requests_in_progress{{{scope}}}{{member_filter}})".into(),
+                    required_metrics: vec!["http_requests_in_progress".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 200.0,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: true,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+            ],
+        },
+        // 9. Rust / Tokio Runtime (`tokio_*`)
+        SignalProfile {
+            schema: 1,
+            kind: SignalKind::Runtime,
+            engine: "rust-tokio".into(),
+            category: "runtime".into(),
+            deployment_hints: vec![],
+            detect_metrics: vec![
+                "tokio_worker_busy_duration_seconds_total".into(),
+                "tokio_global_queue_depth".into(),
+                "tokio_task_poll_duration_seconds".into(),
+            ],
+            advice: "Inspect Tokio worker thread saturation, blocking synchronous work inside async tasks (move to spawn_blocking), and global task queue backlog.".into(),
+            typical_knobs: "TOKIO_WORKER_THREADS vs CPU limit, spawn_blocking for CPU/sync I/O, bounded channel backpressure, and lock-free contention reduction".into(),
+            signals: vec![
+                SignalSpec {
+                    name: "tokio_worker_busy_ratio".into(),
+                    label: "Tokio worker busy".into(),
+                    unit: "ratio".into(),
+                    promql: "avg(rate(tokio_worker_busy_duration_seconds_total{{{scope}}}[{{rate_window}}]){{member_filter}})".into(),
+                    required_metrics: vec!["tokio_worker_busy_duration_seconds_total".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 0.85,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: true,
+                },
+                SignalSpec {
+                    name: "tokio_global_queue_depth".into(),
+                    label: "Tokio global queue".into(),
+                    unit: "count".into(),
+                    promql: "max(tokio_global_queue_depth{{{scope}}}{{member_filter}})".into(),
+                    required_metrics: vec!["tokio_global_queue_depth".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 64.0,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+                SignalSpec {
+                    name: "tokio_task_poll_ms".into(),
+                    label: "Task poll latency".into(),
+                    unit: "ms".into(),
+                    promql: "1000 * max(tokio_task_poll_duration_seconds{{{scope}}}{{member_filter}})".into(),
+                    required_metrics: vec!["tokio_task_poll_duration_seconds".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 50.0,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+            ],
+        },
+        // 10. .NET Runtime (`dotnet_*`)
+        SignalProfile {
+            schema: 1,
+            kind: SignalKind::Runtime,
+            engine: "dotnet".into(),
+            category: "runtime".into(),
+            deployment_hints: vec![],
+            detect_metrics: vec![
+                "dotnet_gc_pause_time_seconds_total".into(),
+                "dotnet_threadpool_queue_length".into(),
+            ],
+            advice: "Inspect .NET GC pause ratio (Server GC vs Workstation GC, LOH allocations) and ThreadPool starvation (sync-over-async calls).".into(),
+            typical_knobs: "DOTNET_gcServer, ThreadPool MinThreads, async/await end-to-end without .Result/.Wait(), and memory limits".into(),
+            signals: vec![
+                SignalSpec {
+                    name: "dotnet_gc_pause_ratio".into(),
+                    label: ".NET GC pause".into(),
+                    unit: "ratio".into(),
+                    promql: "sum(rate(dotnet_gc_pause_time_seconds_total{{{scope}}}[{{rate_window}}]){{member_filter}})".into(),
+                    required_metrics: vec!["dotnet_gc_pause_time_seconds_total".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 0.10,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+                SignalSpec {
+                    name: "dotnet_threadpool_queue".into(),
+                    label: "ThreadPool queue".into(),
+                    unit: "count".into(),
+                    promql: "max(dotnet_threadpool_queue_length{{{scope}}}{{member_filter}})".into(),
+                    required_metrics: vec!["dotnet_threadpool_queue_length".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: Some(SignalThreshold {
+                        op: ThresholdOp::Gte,
+                        value: 50.0,
+                        min_activity_signal: None,
+                        min_activity: None,
+                        require_non_negative_delta: false,
+                        min_companion_signal: None,
+                        min_companion_value: None,
+                    }),
+                    clamp01: false,
+                },
+            ],
+        },
     ]
 }
 
@@ -1058,6 +1399,27 @@ pub fn detect_gateway_profile_issues(
             let mut item = prof.clone();
             if let Some(obj) = item.as_object_mut() {
                 obj.insert("name".into(), dep["name"].clone());
+            }
+            issues.push(item);
+        }
+    }
+    issues
+}
+
+/// Extract breached declarative runtime profiles from target service diagnostics.
+pub fn detect_runtime_profile_issues(service_diag: Option<&Value>) -> Vec<Value> {
+    let mut issues = Vec::new();
+    if let Some(profs) = service_diag
+        .and_then(|d| d.get("runtime_profiles"))
+        .and_then(|v| v.as_array())
+    {
+        for prof in profs {
+            if prof["degraded"].as_bool() != Some(true) {
+                continue;
+            }
+            let mut item = prof.clone();
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("name".into(), json!("service"));
             }
             issues.push(item);
         }

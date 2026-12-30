@@ -416,6 +416,10 @@ pub fn hyp_label(c: &str, lang: Lang) -> &str {
             "Gateway / Ingress Engine Bottleneck (5xx / 429 Rate Limit / Overflow)",
             "网关 / Ingress 引擎瓶颈（5xx / 429 限流 / 连接池溢出）",
         ),
+        "RUNTIME_BOTTLENECK" => lang.t(
+            "Application Runtime Saturation (GC / Event Loop / Worker / Queue)",
+            "应用运行时饱和瓶颈（GC / 事件循环 / 协程 / Worker 队列）",
+        ),
         "DEPENDENCY_BOTTLENECK" => {
             lang.t("Downstream Dependency Degradation", "下游依赖异常/慢响应")
         }
@@ -514,6 +518,10 @@ pub fn hyp_next_step(c: &str, lang: Lang) -> Option<&'static str> {
         "GATEWAY_ENGINE_BOTTLENECK" => Some(lang.t(
             "Inspect Ingress/API gateway rate-limit policies (429), upstream circuit-breaker limits, keep-alive pools, and upstream 5xx timeouts before blaming application code.",
             "优先核查 Ingress / API 网关限流策略（429）、上游熔断与连接池上限（overflow）、Keep-Alive 复用与上游超时配置，再排查应用内部逻辑。",
+        )),
+        "RUNTIME_BOTTLENECK" => Some(lang.t(
+            "Inspect language runtime saturation signals (GC pauses, event-loop blocking, goroutine leaks, Tokio/worker queue depth, or FD limits) and profile hotspots before scaling blindly.",
+            "优先排查应用语言运行时饱和指标（GC 停顿、事件循环阻塞、协程堆积、Tokio/Worker 队列积压或 FD 上限）并结合热点剖析，避免盲目扩容。",
         )),
         "DEPENDENCY_BOTTLENECK" => Some(lang.t(
             "Correlate dependency logs, slow queries, and saturation during latency/error spike buckets.",
@@ -1080,6 +1088,10 @@ pub fn hyp_summary(code: &str, lang: Lang) -> &'static str {
         "GATEWAY_ENGINE_BOTTLENECK" => lang.t(
             "Gateway / Ingress telemetry showed upstream 5xx errors, 429 rate-limit rejections, or circuit-breaker/queue overflow during load.",
             "网关 / Ingress 指标在主窗内出现上游 5xx、429 限流拒绝或连接池/熔断溢出，直接截断或拖慢请求。",
+        ),
+        "RUNTIME_BOTTLENECK" => lang.t(
+            "Application language runtime telemetry breached saturation thresholds during load (GC pauses, event-loop lag, goroutine growth, worker queue depth, or FD exhaustion).",
+            "应用语言运行时指标在主窗内触发饱和阈值（GC 停顿、事件循环阻塞、协程泄漏/暴涨、Worker 队列积压或句柄耗尽），直接拖慢响应。",
         ),
         "DEPENDENCY_BOTTLENECK" => lang.t(
             "Downstream dependencies showed elevated errors, latency spikes, or saturation during load.",
@@ -2938,6 +2950,18 @@ pub fn hyp_signal_profile_summary(kind: &str, issues: &[serde_json::Value], lang
         ("gateway", None, Lang::Zh) => format!(
             "网关 / Ingress 引擎在主窗内检出瓶颈：{joined}。请优先核查限流规则、上游连接池/熔断溢出与超时配置。"
         ),
+        ("runtime", Some(adv), Lang::En) => format!(
+            "Application runtime telemetry detected saturation during load: {joined}. {adv}"
+        ),
+        ("runtime", Some(adv), Lang::Zh) => format!(
+            "应用语言运行时在主窗内检出饱和瓶颈：{joined}。建议参考：{adv}"
+        ),
+        ("runtime", None, Lang::En) => format!(
+            "Application runtime telemetry detected saturation during load: {joined}. Inspect GC pauses, event-loop/worker blocking, and runtime queues before scaling."
+        ),
+        ("runtime", None, Lang::Zh) => format!(
+            "应用语言运行时在主窗内检出饱和瓶颈：{joined}。请优先排查 GC 停顿、事件循环/Worker 阻塞与运行时队列积压。"
+        ),
         (_, Some(adv), Lang::En) => format!(
             "Middleware engine telemetry detected internal bottlenecks during load: {joined}. {adv}"
         ),
@@ -2986,6 +3010,18 @@ pub fn rpt_signal_profile_li(
         ),
         ("gateway", false, Lang::Zh) => format!(
             r#"<li class="sub-ok">✓ 网关引擎 <code>{name_esc}</code>（{engine_esc}）健康（{summary_esc}）</li>"#
+        ),
+        ("runtime", true, Lang::En) => format!(
+            r#"<li class="sub-bad">● Runtime <code>{engine_esc}</code> saturation: {summary_esc}</li>"#
+        ),
+        ("runtime", true, Lang::Zh) => format!(
+            r#"<li class="sub-bad">● 运行时 <code>{engine_esc}</code> 饱和瓶颈：{summary_esc}</li>"#
+        ),
+        ("runtime", false, Lang::En) => format!(
+            r#"<li class="sub-ok">✓ Runtime <code>{engine_esc}</code> healthy ({summary_esc})</li>"#
+        ),
+        ("runtime", false, Lang::Zh) => format!(
+            r#"<li class="sub-ok">✓ 运行时 <code>{engine_esc}</code> 健康（{summary_esc}）</li>"#
         ),
         (_, true, Lang::En) => format!(
             r#"<li class="sub-bad">● Middleware <code>{name_esc}</code> ({engine_esc}) bottleneck: {summary_esc}</li>"#

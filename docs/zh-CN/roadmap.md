@@ -34,7 +34,7 @@ LoadCompass 将性能观测与容量验证划分为四个显式等级，避免�
 | `M2.3` | `v0.1.0` | 阶梯容量曲线与 K8s 资源核定建议卡（HTML 报告） | `src/report.rs`, `templates/discovery.html`, `src/i18n.rs`, `src/cli.rs` | 离线中英文报告零 JS 渲染甜点上限、拐点及日常/高峰资源配置表 | `[x]` |
 | `M2.4` | `v0.1.0` | `lc collect` 自动过滤 sidecar/非 Prom 服务与短窗口采样优化 | `src/cluster.rs`, `src/prometheus.rs`, `src/diagnosis.rs` | 多容器 Pod 与多服务监控模拟用例无歧义采集，避免健康短窗误报 `inconclusive` | `[x]` |
 | `M3.1` | `v0.2.0` | Redis 与消息队列（Kafka / RabbitMQ / RocketMQ）引擎诊断 | `src/middleware.rs`, `src/prometheus.rs`, `src/diagnosis.rs`, `src/report.rs` | 合成 Exporter 夹具准确检出缓存命中/驱逐或 MQ 积压主瓶颈 | `[x]` |
-| `M3.2` | `v0.2.0` | 多语言第六层运行时信号（Go / Node.js / Python / Rust） | `src/prometheus.rs`, `src/diagnosis.rs` | 合成运行时 PromQL 夹具准确分类 GC / Event Loop / Worker 饱和 | `[ ]` |
+| `M3.2` | `v0.2.0` | 多语言第六层运行时信号（Go / Node.js / Python / Rust / .NET 及自定义画像） | `src/signal_profiles.rs`, `src/prometheus.rs`, `src/diagnosis.rs`, `src/report.rs` | 合成运行时 PromQL 夹具准确分类 GC / Event Loop / Worker 饱和 | `[x]` |
 | `M3.3` | `v0.2.0` | 原生 HTTP/2 与 gRPC 发压 | `src/planning.rs`, `src/engine.rs` | 回环 HTTP/2 与 gRPC 测试保留阶段计时与 W3C `traceparent` 透传 | `[ ]` |
 | `M3.4` | `v0.2.0` | 可选只读应用 CPU Profiling 摘要联动（`pprof` / Pyroscope） | `src/tracing.rs`, `src/diagnosis.rs`, `src/report.rs` | 纯应用 CPU 饱和时离线火焰图夹具正确挂接热点函数排行 | `[ ]` |
 | `M4.1` | `v0.3.0` | 多副本扩展线性度审计（`1 -> 2 -> N` 副本对比） | `src/compare.rs`, `src/diagnosis.rs`, `src/report.rs` | 合成单/双副本对比可识别亚线性扩展与共享热点并发争用 | `[ ]` |

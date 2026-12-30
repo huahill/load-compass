@@ -896,6 +896,7 @@ fn analyze_service_diagnostics(
             "mq_engine": Value::Null,
             "middleware_engines": [],
             "gateway_engines": [],
+            "runtime_profiles": [],
             "hikaricp_pending_peak": Value::Null,
             "hikaricp_active_ratio_peak": Value::Null,
             "jvm_gc_pause_peak": Value::Null,
@@ -980,6 +981,16 @@ fn analyze_service_diagnostics(
         load_start,
         load_end,
     );
+    let rt_profiles_raw = app_rt
+        .and_then(|a| a.get("runtime_profiles"))
+        .or_else(|| diag.get("runtime_profiles"));
+    let rt_profiles_summary = crate::signal_profiles::summarize_signal_profiles(
+        rt_profiles_raw,
+        start,
+        step,
+        load_start,
+        load_end,
+    );
 
     json!({
         "available": true,
@@ -996,6 +1007,7 @@ fn analyze_service_diagnostics(
         "mq_engine": mq_eng_summary,
         "middleware_engines": mw_engines_summary,
         "gateway_engines": gw_engines_summary,
+        "runtime_profiles": rt_profiles_summary,
         "hikaricp_pending_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_pending"))),
         "hikaricp_active_ratio_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_active_ratio"))),
         "jvm_gc_pause_peak": peak_of(app_rt.and_then(|a| a.get("jvm_gc_pause_ratio"))),
@@ -2925,11 +2937,19 @@ pub fn diagnose_run_with_options(
     let threads_blocked = svc_diag.and_then(|d| d["jvm_threads_blocked_peak"].as_f64());
     let threads_waiting = svc_diag.and_then(|d| d["jvm_threads_waiting_peak"].as_f64());
     let server_http_avg_ms = svc_diag.and_then(|d| d["server_http_avg_ms_peak"].as_f64());
+    let runtime_profile_issues = crate::signal_profiles::detect_runtime_profile_issues(svc_diag);
+    let has_runtime_profiles = svc_diag
+        .and_then(|d| d.get("runtime_profiles"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
     let mut missing_caps: Vec<String> = svc_diag
         .and_then(|d| d["capability_coverage"].as_object())
         .map(|m| {
             m.iter()
-                .filter(|(_, v)| !v.as_bool().unwrap_or(false))
+                .filter(|(k, v)| {
+                    !v.as_bool().unwrap_or(false)
+                        && !(has_runtime_profiles && k.as_str() == "jvm_runtime")
+                })
                 .map(|(k, _)| k.clone())
                 .collect()
         })
@@ -2988,7 +3008,8 @@ pub fn diagnose_run_with_options(
     let hikari_healthy =
         hikari_pending == Some(0.0) && hikari_active_ratio.is_some_and(|r| r < 0.6);
     let runtime_ruled_out =
-        hikari_healthy && gc_pause_peak.is_some() && !gc_stalled && threads_blocked == Some(0.0);
+        (hikari_healthy && gc_pause_peak.is_some() && !gc_stalled && threads_blocked == Some(0.0))
+            || (has_runtime_profiles && runtime_profile_issues.is_empty());
     let conn_tls_heavy = connect_tls_share.is_some_and(|s| s >= 0.30);
     let transfer_heavy = receiving_share.is_some_and(|s| s >= 0.30);
     let ttfb_dominant = ttfb_share.is_some_and(|s| s >= 0.65);
@@ -3044,6 +3065,7 @@ pub fn diagnose_run_with_options(
         || !mq_engine_issues.is_empty()
         || !middleware_profile_issues.is_empty()
         || !gateway_profile_issues.is_empty()
+        || !runtime_profile_issues.is_empty()
         || hikari_blocked
         || gc_stalled
         || (breached && ttfb_dominant)
@@ -4124,6 +4146,51 @@ pub fn diagnose_run_with_options(
         hypotheses.insert(insert_idx, gw_hyp);
     }
 
+    if !runtime_profile_issues.is_empty() {
+        let mut ev: Vec<String> = Vec::new();
+        for iss in &runtime_profile_issues {
+            let eng = iss["engine"].as_str().unwrap_or("runtime");
+            let parts: Vec<String> = iss["signals"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|s| s["breached"].as_bool() == Some(true))
+                        .map(|s| {
+                            format!(
+                                "{}={}",
+                                s["name"].as_str().unwrap_or("signal"),
+                                crate::signal_profiles::format_signal_value(s)
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ev.push(format!("{eng}: {}", parts.join(", ")));
+        }
+        let rt_hyp = json!({
+            "code": "RUNTIME_BOTTLENECK",
+            "confidence": "high",
+            "summary": i18n::hyp_signal_profile_summary("runtime", &runtime_profile_issues, lang),
+            "supporting_evidence": ev,
+            "missing_evidence": [],
+        });
+        let insert_idx = hypotheses
+            .iter()
+            .position(|h| {
+                !matches!(
+                    h["code"].as_str(),
+                    Some(
+                        "GENERATOR_BOTTLENECK"
+                            | "MOCK_DEPENDENCY_SATURATED"
+                            | "DEPENDENCY_BOTTLENECK"
+                            | "GATEWAY_ENGINE_BOTTLENECK"
+                    )
+                )
+            })
+            .unwrap_or(hypotheses.len());
+        hypotheses.insert(insert_idx, rt_hyp);
+    }
+
     if breached
         && !trace_span_dominant
         && degraded_deps.is_empty()
@@ -4132,6 +4199,7 @@ pub fn diagnose_run_with_options(
         && mq_engine_issues.is_empty()
         && middleware_profile_issues.is_empty()
         && gateway_profile_issues.is_empty()
+        && runtime_profile_issues.is_empty()
         && !service_saturated
         && !pod_throttled
         && !node_saturated
@@ -4566,6 +4634,39 @@ pub fn diagnose_run_with_options(
             "suggested_value": Value::Null,
             "evidence": ev,
             "guardrails": i18n::tuning_guardrails("gateway_and_timeout", "", lang),
+            "typical_knobs": knobs,
+        }));
+    }
+
+    // 4g. Declarative Multi-Language Runtime Profile lever (Go / Node.js / Python / Rust / .NET / custom)
+    if !runtime_profile_issues.is_empty() {
+        let ev: Vec<String> = runtime_profile_issues
+            .iter()
+            .map(|iss| {
+                let eng = iss["engine"].as_str().unwrap_or("runtime");
+                let syms: Vec<&str> = iss["breached_signals"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                format!("{eng}: {}", syms.join("+"))
+            })
+            .collect();
+        let knobs = runtime_profile_issues
+            .iter()
+            .filter_map(|iss| iss["typical_knobs"].as_str())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| i18n::tuning_knobs("jvm_gc_tuning", lang).to_string());
+        tuning_recommendations.push(json!({
+            "category": "runtime_and_quota",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("runtime_and_quota", lang),
+            "summary": i18n::hyp_signal_profile_summary("runtime", &runtime_profile_issues, lang),
+            "suggested_value": Value::Null,
+            "evidence": ev,
+            "guardrails": i18n::tuning_guardrails("jvm_gc_tuning", "", lang),
             "typical_knobs": knobs,
         }));
     }

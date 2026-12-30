@@ -5287,3 +5287,248 @@ fn declarative_signal_profiles_support_es_gateway_custom_json_and_escape_html() 
     assert_safe_html(&html_zh);
     assert!(html_zh.contains("中间件引擎"));
 }
+
+#[test]
+fn m3_2_multilanguage_runtime_profiles_classify_go_nodejs_rust_and_clear_jvm_blind_spot() {
+    let tmp = TempDir::new("m3-2-runtime-signals");
+    let base_dir = repo_root().join("examples/l1.4-synthetic");
+    let exec_doc = read_json_file(&base_dir.join("execution.json"));
+    let start_ts = exec_doc["window"]["started_unix"].as_i64().unwrap();
+
+    // 1. Go service with GC stall + goroutine growth leak (and jvm_runtime=false)
+    let go_bad = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "cccc1111111111111111111111111111",
+        "source": "prometheus-live",
+        "target": exec_doc["target"],
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 2048.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.2, 1.2, 1.5, 1.4, 1.3, 0.3, 0.2, 0.2]},
+            "memory": {"values": [300.0, 520.0, 580.0, 560.0, 540.0, 480.0, 460.0, 450.0]}
+        },
+        "diagnostics": {
+            "capability_coverage": {
+                "jvm_runtime": false,
+                "http_app_metrics": true
+            },
+            "app_runtime": {
+                "runtime_profiles": [{
+                    "kind": "runtime",
+                    "engine": "go",
+                    "category": "runtime",
+                    "advice": "Inspect Go GC pause and goroutine growth.",
+                    "typical_knobs": "GOMAXPROCS, GOMEMLIMIT / GOGC",
+                    "signals": [
+                        {
+                            "name": "go_gc_pause_ratio",
+                            "label": "Go GC pause",
+                            "unit": "ratio",
+                            "aggregation": "peak",
+                            "threshold": {"op": "gte", "value": 0.10},
+                            "values": [0.01, 0.11, 0.18, 0.15, 0.12, 0.02, 0.01, 0.01]
+                        },
+                        {
+                            "name": "go_goroutines_delta",
+                            "label": "Goroutine growth",
+                            "unit": "count",
+                            "aggregation": "delta",
+                            "threshold": {"op": "gte", "value": 500.0},
+                            "values": [120.0, 200.0, 480.0, 760.0, 1050.0, 900.0, 820.0, 780.0]
+                        }
+                    ]
+                }]
+            }
+        }
+    });
+    let go_bad_path = tmp.path().join("svc-go-bad.json");
+    write_json_file(&go_bad_path, &go_bad);
+
+    let diag_go_dir = tmp.path().join("diag-go-bad");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        go_bad_path.to_str().unwrap(),
+        "--out",
+        diag_go_dir.to_str().unwrap(),
+    ]);
+    let diag_go = read_json_file(&diag_go_dir.join("diagnosis.json"));
+    let hyps = diag_go["hypotheses"].as_array().unwrap();
+    assert!(
+        hyps.iter().any(|h| h["code"] == "RUNTIME_BOTTLENECK"),
+        "expected RUNTIME_BOTTLENECK in {hyps:?}"
+    );
+    let layer6 = diag_go["layer_audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["layer"] == "app_runtime_and_dependencies")
+        .unwrap();
+    assert_eq!(layer6["status"], "suspect");
+
+    let html_en =
+        loadcompass::report::render_diagnosis_lang(&diag_go, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_en);
+    assert!(html_en.contains("Runtime <code>go</code> saturation"));
+    assert!(!html_en.contains("JVM Runtime Metrics"));
+    assert!(!html_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let html_zh =
+        loadcompass::report::render_diagnosis_lang(&diag_go, None, loadcompass::i18n::Lang::Zh);
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("运行时 <code>go</code> 饱和瓶颈"));
+
+    // 2. Node.js event-loop lag + Rust Tokio queue saturation
+    let node_rust_bad = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "cccc2222222222222222222222222222",
+        "source": "prometheus-live",
+        "target": exec_doc["target"],
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 2048.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.2, 0.8, 0.9, 0.85, 0.8, 0.2, 0.2, 0.2]},
+            "memory": {"values": [300.0, 420.0, 450.0, 440.0, 430.0, 400.0, 390.0, 390.0]}
+        },
+        "diagnostics": {
+            "app_runtime": {
+                "runtime_profiles": [
+                    {
+                        "kind": "runtime",
+                        "engine": "nodejs",
+                        "category": "runtime",
+                        "advice": "Offload blocking main-thread work.",
+                        "typical_knobs": "Worker Threads",
+                        "signals": [{
+                            "name": "eventloop_lag_p99_ms",
+                            "label": "Event-loop lag P99",
+                            "unit": "ms",
+                            "aggregation": "peak",
+                            "threshold": {"op": "gte", "value": 50.0},
+                            "values": [2.0, 45.0, 128.0, 110.0, 82.0, 4.0, 2.0, 2.0]
+                        }]
+                    },
+                    {
+                        "kind": "runtime",
+                        "engine": "rust-tokio",
+                        "category": "runtime",
+                        "advice": "Move sync work to spawn_blocking.",
+                        "typical_knobs": "TOKIO_WORKER_THREADS",
+                        "signals": [{
+                            "name": "tokio_global_queue_depth",
+                            "label": "Tokio global queue",
+                            "unit": "count",
+                            "aggregation": "peak",
+                            "threshold": {"op": "gte", "value": 64.0},
+                            "values": [0.0, 40.0, 128.0, 96.0, 72.0, 0.0, 0.0, 0.0]
+                        }]
+                    }
+                ]
+            }
+        }
+    });
+    let node_rust_path = tmp.path().join("svc-node-rust.json");
+    write_json_file(&node_rust_path, &node_rust_bad);
+    let diag_nr_dir = tmp.path().join("diag-node-rust");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        node_rust_path.to_str().unwrap(),
+        "--out",
+        diag_nr_dir.to_str().unwrap(),
+    ]);
+    let diag_nr = read_json_file(&diag_nr_dir.join("diagnosis.json"));
+    let nr_hyp = diag_nr["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["code"] == "RUNTIME_BOTTLENECK")
+        .expect("expected RUNTIME_BOTTLENECK for nodejs/rust-tokio");
+    let nr_ev = nr_hyp["supporting_evidence"].to_string();
+    assert!(nr_ev.contains("nodejs"));
+    assert!(nr_ev.contains("rust-tokio"));
+
+    // 3. Healthy Go service does NOT emit RUNTIME_BOTTLENECK and clears JVM blind spot
+    let go_ok = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "cccc3333333333333333333333333333",
+        "source": "prometheus-live",
+        "target": exec_doc["target"],
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 2048.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.2, 0.5, 0.55, 0.5, 0.48, 0.2, 0.2, 0.2]},
+            "memory": {"values": [200.0, 240.0, 250.0, 245.0, 240.0, 220.0, 210.0, 200.0]}
+        },
+        "diagnostics": {
+            "capability_coverage": {
+                "jvm_runtime": false,
+                "http_app_metrics": true
+            },
+            "app_runtime": {
+                "runtime_profiles": [{
+                    "kind": "runtime",
+                    "engine": "go",
+                    "category": "runtime",
+                    "advice": "",
+                    "typical_knobs": "",
+                    "signals": [{
+                        "name": "go_gc_pause_ratio",
+                        "label": "Go GC pause",
+                        "unit": "ratio",
+                        "aggregation": "peak",
+                        "threshold": {"op": "gte", "value": 0.10},
+                        "values": [0.005, 0.01, 0.012, 0.011, 0.01, 0.006, 0.005, 0.005]
+                    }]
+                }]
+            }
+        }
+    });
+    let go_ok_path = tmp.path().join("svc-go-ok.json");
+    write_json_file(&go_ok_path, &go_ok);
+    let diag_go_ok_dir = tmp.path().join("diag-go-ok");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        go_ok_path.to_str().unwrap(),
+        "--out",
+        diag_go_ok_dir.to_str().unwrap(),
+    ]);
+    let diag_go_ok = read_json_file(&diag_go_ok_dir.join("diagnosis.json"));
+    assert!(!diag_go_ok["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["code"] == "RUNTIME_BOTTLENECK"));
+    let html_go_ok =
+        loadcompass::report::render_diagnosis_lang(&diag_go_ok, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_go_ok);
+    assert!(html_go_ok.contains("Runtime <code>go</code> healthy"));
+    assert!(!html_go_ok.contains("JVM Runtime Metrics"));
+}

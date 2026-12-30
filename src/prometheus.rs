@@ -782,6 +782,21 @@ where
         step,
     );
 
+    let runtime_profiles = crate::signal_profiles::collect_profiles_of_kind(
+        crate::signal_profiles::SignalKind::Runtime,
+        &all_profiles,
+        &safe_range,
+        &discovered_metrics,
+        &args.namespace,
+        args.deployment.as_deref().unwrap_or(""),
+        scope,
+        &member_filter,
+        rate_window,
+        start,
+        end,
+        step,
+    );
+
     json!({
         "cpu_throttling_ratio": cpu_throttling,
         "network_drops_per_second": network_drops,
@@ -805,6 +820,7 @@ where
             "jvm_threads_blocked": jvm_threads_blocked,
             "jvm_threads_waiting": jvm_threads_waiting,
             "server_http_avg_ms": server_http_avg_ms,
+            "runtime_profiles": runtime_profiles,
         }
     })
 }
