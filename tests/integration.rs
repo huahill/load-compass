@@ -5895,3 +5895,105 @@ fn m3_3_native_http2_and_grpc_load_preserves_multiplexing_timing_and_traceparent
 
     server_handle.abort();
 }
+
+#[test]
+fn m3_4_cpu_profile_summary_attaches_hot_functions_when_app_cpu_dominates() {
+    let tmp = TempDir::new("m3-4-cpu-profile");
+    let base_dir = repo_root().join("examples/l1.4-synthetic");
+    let exec_doc = read_json_file(&base_dir.join("execution.json"));
+    let start_ts = exec_doc["window"]["started_unix"].as_i64().unwrap();
+
+    // 1. Offline `lc profile --input <folded.txt>` parses folded stacks into normalized profile.json
+    let folded_path = tmp.path().join("app.folded");
+    fs::write(
+        &folded_path,
+        "main;handle_order;myapp::json::encode_big_payload 480\n\
+         main;handle_order;regex::Regex::is_match 220\n\
+         main;handle_order;misc_work<script>bad</script> 300\n",
+    )
+    .unwrap();
+    let prof_out = tmp.path().join("prof-out");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "profile",
+            "--input",
+            folded_path.to_str().unwrap(),
+            "--top",
+            "5",
+            "--out",
+            prof_out.to_str().unwrap(),
+        ]),
+        0
+    );
+    let prof_doc = read_json_file(&prof_out.join("profile.json"));
+    assert_eq!(prof_doc["source"], "folded");
+    assert_eq!(prof_doc["total_samples"], 1000);
+    assert_eq!(
+        prof_doc["top_functions"][0]["function"],
+        "myapp::json::encode_big_payload"
+    );
+
+    // 2. Service with pure app CPU saturation (94% of limit) + attached profile.json triggers CPU_PROFILE_HOTSPOT
+    let cpu_sat_svc = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "dddd1111111111111111111111111111",
+        "source": "prometheus-live",
+        "target": exec_doc["target"],
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 2.0, "memory": 2048.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.2, 1.75, 1.92, 1.88, 1.85, 0.3, 0.2, 0.2]},
+            "memory": {"values": [400.0, 520.0, 540.0, 530.0, 525.0, 480.0, 460.0, 450.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling_ratio": [0.0, 0.15, 0.28, 0.25, 0.20, 0.0, 0.0, 0.0]
+        }
+    });
+    let svc_path = tmp.path().join("svc-cpu-sat.json");
+    write_json_file(&svc_path, &cpu_sat_svc);
+
+    let diag_dir = tmp.path().join("diag-prof");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_path.to_str().unwrap(),
+        "--profile",
+        prof_out.join("profile.json").to_str().unwrap(),
+        "--out",
+        diag_dir.to_str().unwrap(),
+    ]);
+    let diag = read_json_file(&diag_dir.join("diagnosis.json"));
+    let prof_hyp = diag["hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["code"] == "CPU_PROFILE_HOTSPOT")
+        .expect("expected CPU_PROFILE_HOTSPOT hypothesis");
+    assert!(prof_hyp["summary"]
+        .as_str()
+        .unwrap()
+        .contains("myapp::json::encode_big_payload"));
+
+    let html_en =
+        loadcompass::report::render_diagnosis_lang(&diag, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_en);
+    assert!(html_en.contains("myapp::json::encode_big_payload"));
+    assert!(!html_en.contains("<script>bad</script>"));
+    assert!(!html_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let html_zh =
+        loadcompass::report::render_diagnosis_lang(&diag, None, loadcompass::i18n::Lang::Zh);
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("CPU 剖析"));
+}

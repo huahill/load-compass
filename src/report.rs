@@ -1071,6 +1071,23 @@ fn render_app_subchecks(
             }
         }
     }
+    if let Some(prof) = facts.get("profile").filter(|v| v.is_object()) {
+        if let Some(top_fns) = prof["top_functions"].as_array().filter(|a| !a.is_empty()) {
+            let src_esc = escape_html(prof["source"].as_str().unwrap_or("profile"));
+            let dominant = prof.get("dominant_hotspot").is_some_and(|v| v.is_object());
+            let top_parts: Vec<String> = top_fns
+                .iter()
+                .take(3)
+                .filter_map(|f| {
+                    let name = f["function"].as_str()?;
+                    let s = f["self_pct"].as_f64().unwrap_or(0.0) * 100.0;
+                    Some(format!("{name} ({s:.1}%)"))
+                })
+                .collect();
+            let top_esc = escape_html(&top_parts.join(" · "));
+            items.push(i18n::rpt_cpu_profile_li(&src_esc, &top_esc, dominant, lang));
+        }
+    }
     if let Some(dep_items) = facts
         .pointer("/dependencies/items")
         .and_then(|v| v.as_array())

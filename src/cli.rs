@@ -362,6 +362,49 @@ struct TracesCmdArgs {
 }
 
 #[derive(Args, Debug)]
+struct ProfileCmdArgs {
+    /// Offline profile artifact (Pyroscope JSON, `pprof -top` text, folded stacks, or profile.json)
+    #[arg(long)]
+    input: Option<PathBuf>,
+    /// Optional execution.json to auto-align Pyroscope query timestamps
+    #[arg(long)]
+    execution: Option<PathBuf>,
+    /// Direct Pyroscope HTTP/HTTPS URL (works on bare-metal, VM, Docker, or K8s)
+    #[arg(long = "backend-url")]
+    backend_url: Option<String>,
+    /// Trusted kubeconfig file for read-only Pyroscope K8s Service Proxy queries
+    #[arg(long)]
+    kubeconfig: Option<PathBuf>,
+    /// Optional kubeconfig context name
+    #[arg(long)]
+    context: Option<String>,
+    /// Namespace hosting Pyroscope Service (when using --kubeconfig)
+    #[arg(long = "profile-namespace")]
+    profile_namespace: Option<String>,
+    /// Pyroscope Service name (when using --kubeconfig)
+    #[arg(long = "profile-service")]
+    profile_service: Option<String>,
+    /// Pyroscope Service HTTP port (default 4040)
+    #[arg(long = "profile-port", default_value_t = 4040)]
+    profile_port: u16,
+    /// Pyroscope query string (e.g. `process_cpu:cpu:nanoseconds:cpu:nanoseconds{service_name="api"}`)
+    #[arg(long)]
+    query: Option<String>,
+    /// Optional query window start Unix timestamp (seconds)
+    #[arg(long = "from-unix")]
+    from_unix: Option<i64>,
+    /// Optional query window end Unix timestamp (seconds)
+    #[arg(long = "until-unix")]
+    until_unix: Option<i64>,
+    /// Number of top hot functions to retain (1-50, default 15)
+    #[arg(long, default_value_t = 15)]
+    top: usize,
+    /// New output directory (refuses existing paths)
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args, Debug)]
 struct DiagnoseCmdArgs {
     /// Execution artifact execution.json
     #[arg(long)]
@@ -381,6 +424,9 @@ struct DiagnoseCmdArgs {
     /// Optional collected traces.json from `lc traces` (for SQL / downstream RPC span attribution)
     #[arg(long)]
     traces: Option<PathBuf>,
+    /// Optional read-only CPU profile.json from `lc profile` (attaches hot functions when app CPU dominates)
+    #[arg(long)]
+    profile: Option<PathBuf>,
     /// Optional sanitized experiment parameters (repeatable KEY=VALUE; merges with execution.json)
     #[arg(long = "param", value_parser = validate_runtime_param)]
     params: Vec<(String, String)>,
@@ -453,6 +499,8 @@ enum Commands {
     Discover(Box<DiscoverCmdArgs>),
     /// Read-only distributed trace collection from Tempo, Jaeger, or Zipkin for slow requests
     Traces(Box<TracesCmdArgs>),
+    /// Read-only CPU profiling summary from offline pprof/folded/Pyroscope files or Pyroscope server
+    Profile(Box<ProfileCmdArgs>),
     /// Pure-offline time-window alignment, 6-layer elimination audit, and capacity lower bound (L1-L3)
     Diagnose(Box<DiagnoseCmdArgs>),
     /// Render a self-contained zero-JS offline HTML report from diagnosis.json or discovery.json
@@ -639,6 +687,7 @@ where
         Commands::Run(args) => cmd_run(*args, show_progress),
         Commands::Discover(args) => cmd_discover(*args, lang, show_progress),
         Commands::Traces(args) => cmd_traces(*args, lang),
+        Commands::Profile(args) => cmd_profile(*args),
         Commands::Diagnose(args) => cmd_diagnose(*args, lang),
         Commands::Report {
             diagnosis,
@@ -1310,6 +1359,49 @@ fn cmd_traces(args: TracesCmdArgs, lang: Lang) -> u8 {
 }
 
 #[inline(never)]
+fn cmd_profile(args: ProfileCmdArgs) -> u8 {
+    let out = args.out;
+    if let Err(m) = ensure_new_out_dir(&out) {
+        return cli_err(m);
+    }
+    let pargs = crate::profiling::ProfileCollectArgs {
+        input: args.input,
+        execution: args.execution,
+        backend_url: args.backend_url,
+        kubeconfig: args.kubeconfig,
+        context: args.context,
+        profile_namespace: args.profile_namespace,
+        profile_service: args.profile_service,
+        profile_port: args.profile_port,
+        query: args.query,
+        from_unix: args.from_unix,
+        until_unix: args.until_unix,
+        top_n: args.top.clamp(1, 50),
+    };
+    let doc = match crate::profiling::collect_profile(&pargs) {
+        Ok(v) => v,
+        Err(e) => return cli_err(&e.to_string()),
+    };
+    let md = crate::profiling::render_profile_markdown(&doc);
+    if let Err(m) = create_out_dir(&out)
+        .and_then(|_| write_json_file(&out.join("profile.json"), &doc))
+        .and_then(|_| write_text_file(&out.join("profile.md"), &md))
+    {
+        return cli_err(m);
+    }
+    let src = doc["source"].as_str().unwrap_or("profile");
+    let cnt = doc["top_functions"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
+    println!(
+        "{BRAND} PROFILE · {src} ({cnt} funcs) · {}",
+        out.join("profile.md").display()
+    );
+    0
+}
+
+#[inline(never)]
 fn cmd_diagnose(args: DiagnoseCmdArgs, lang: Lang) -> u8 {
     let out = args.out;
     if let Err(m) = ensure_new_out_dir(&out) {
@@ -1325,6 +1417,7 @@ fn cmd_diagnose(args: DiagnoseCmdArgs, lang: Lang) -> u8 {
         dep_services: &args.dep_services,
         criteria_path: args.criteria.as_deref(),
         traces_path: args.traces.as_deref(),
+        profile_path: args.profile.as_deref(),
         runtime_params: &runtime_params,
         lang,
     };

@@ -420,6 +420,10 @@ pub fn hyp_label(c: &str, lang: Lang) -> &str {
             "Application Runtime Saturation (GC / Event Loop / Worker / Queue)",
             "应用运行时饱和瓶颈（GC / 事件循环 / 协程 / Worker 队列）",
         ),
+        "CPU_PROFILE_HOTSPOT" => lang.t(
+            "Application CPU Profile Hotspot (pprof / Pyroscope)",
+            "应用 CPU 热点函数瓶颈（pprof / Pyroscope 剖析）",
+        ),
         "DEPENDENCY_BOTTLENECK" => {
             lang.t("Downstream Dependency Degradation", "下游依赖异常/慢响应")
         }
@@ -522,6 +526,10 @@ pub fn hyp_next_step(c: &str, lang: Lang) -> Option<&'static str> {
         "RUNTIME_BOTTLENECK" => Some(lang.t(
             "Inspect language runtime saturation signals (GC pauses, event-loop blocking, goroutine leaks, Tokio/worker queue depth, or FD limits) and profile hotspots before scaling blindly.",
             "优先排查应用语言运行时饱和指标（GC 停顿、事件循环阻塞、协程堆积、Tokio/Worker 队列积压或 FD 上限）并结合热点剖析，避免盲目扩容。",
+        )),
+        "CPU_PROFILE_HOTSPOT" => Some(lang.t(
+            "Optimize the top CPU-consuming functions identified in the attached CPU profile (serialization, regex/hashing, allocations, or lock spinning) before scaling container CPU quotas.",
+            "优先优化剖析报告中占比最高的热点函数（序列化、正则/哈希、热点内存分配或锁自旋），消除纯计算瓶颈后再评估横向扩容或调整 CPU 配额。",
         )),
         "DEPENDENCY_BOTTLENECK" => Some(lang.t(
             "Correlate dependency logs, slow queries, and saturation during latency/error spike buckets.",
@@ -1092,6 +1100,10 @@ pub fn hyp_summary(code: &str, lang: Lang) -> &'static str {
         "RUNTIME_BOTTLENECK" => lang.t(
             "Application language runtime telemetry breached saturation thresholds during load (GC pauses, event-loop lag, goroutine growth, worker queue depth, or FD exhaustion).",
             "应用语言运行时指标在主窗内触发饱和阈值（GC 停顿、事件循环阻塞、协程泄漏/暴涨、Worker 队列积压或句柄耗尽），直接拖慢响应。",
+        ),
+        "CPU_PROFILE_HOTSPOT" => lang.t(
+            "Read-only CPU profile summary pinpointed dominant application CPU hotspots while SQL and downstream RPC overhead remained low.",
+            "只读 CPU 剖析摘要在 SQL 与下游 RPC 占比较低的前提下精准定位到纯应用侧热点函数。",
         ),
         "DEPENDENCY_BOTTLENECK" => lang.t(
             "Downstream dependencies showed elevated errors, latency spikes, or saturation during load.",
@@ -3035,6 +3047,45 @@ pub fn rpt_signal_profile_li(
         (_, false, Lang::Zh) => format!(
             r#"<li class="sub-ok">✓ 中间件引擎 <code>{name_esc}</code>（{engine_esc}）健康（{summary_esc}）</li>"#
         ),
+    }
+}
+
+pub fn hyp_cpu_profile_summary(top_fns: &[serde_json::Value], lang: Lang) -> String {
+    let parts: Vec<String> = top_fns
+        .iter()
+        .take(3)
+        .filter_map(|f| {
+            let name = f["function"].as_str()?;
+            let s = f["self_pct"].as_f64().unwrap_or(0.0) * 100.0;
+            let c = f["cum_pct"].as_f64().unwrap_or(0.0) * 100.0;
+            Some(format!("`{name}` (self {s:.1}%, cum {c:.1}%)"))
+        })
+        .collect();
+    let joined = parts.join(list_sep(lang));
+    match lang {
+        Lang::En => format!(
+            "Read-only CPU profile pinpoints dominant application compute hotspots: {joined}. Optimize these hot functions before adding CPU quota or extra replicas."
+        ),
+        Lang::Zh => format!(
+            "只读 CPU 剖析精准定位到应用纯计算热点函数：{joined}。建议先优化热点路径（序列化/分配/算法），再评估调高 CPU 配额或扩容副本。"
+        ),
+    }
+}
+
+pub fn rpt_cpu_profile_li(source_esc: &str, top_esc: &str, dominant: bool, lang: Lang) -> String {
+    match (dominant, lang) {
+        (true, Lang::En) => {
+            format!(r#"<li class="sub-bad">● CPU profile ({source_esc}) hotspots: {top_esc}</li>"#)
+        }
+        (true, Lang::Zh) => {
+            format!(r#"<li class="sub-bad">● CPU 剖析（{source_esc}）热点函数：{top_esc}</li>"#)
+        }
+        (false, Lang::En) => {
+            format!(r#"<li class="sub-ok">✓ CPU profile ({source_esc}) attached: {top_esc}</li>"#)
+        }
+        (false, Lang::Zh) => {
+            format!(r#"<li class="sub-ok">✓ 已关联 CPU 剖析（{source_esc}）：{top_esc}</li>"#)
+        }
     }
 }
 

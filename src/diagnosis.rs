@@ -1654,6 +1654,7 @@ pub struct DiagnoseOptions<'a> {
     pub dep_services: &'a [DepServiceSpec],
     pub criteria_path: Option<&'a Path>,
     pub traces_path: Option<&'a Path>,
+    pub profile_path: Option<&'a Path>,
     pub runtime_params: &'a BTreeMap<String, String>,
     pub lang: Lang,
 }
@@ -1673,6 +1674,7 @@ pub fn diagnose_run_with_traces_and_lang(
         dep_services: &[],
         criteria_path,
         traces_path,
+        profile_path: None,
         runtime_params: &empty_params,
         lang,
     };
@@ -1687,7 +1689,17 @@ pub fn diagnose_run_with_options(
     let dependencies_path = opts.dependencies_path;
     let criteria_path = opts.criteria_path;
     let traces_path = opts.traces_path;
+    let profile_path = opts.profile_path;
     let lang = opts.lang;
+
+    let profile_doc: Option<Value> = match profile_path {
+        Some(p) => Some(
+            crate::profiling::parse_offline_profile(p, 15)
+                .map_err(|e| DiagnosisInputError(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let profile_summary = crate::profiling::summarize_profile_doc(profile_doc.as_ref());
 
     let criteria = load_criteria(criteria_path)?;
     let (execution, metrics_doc) = validate_execution(execution_path)?;
@@ -4191,8 +4203,60 @@ pub fn diagnose_run_with_options(
         hypotheses.insert(insert_idx, rt_hyp);
     }
 
+    let profile_hotspot_dominant = profile_summary
+        .as_ref()
+        .and_then(|p| p.get("dominant_hotspot"))
+        .is_some_and(|v| v.is_object())
+        && (service_saturated || pod_throttled || breached)
+        && !trace_span_dominant
+        && db_engine_issues.is_empty()
+        && cache_engine_issues.is_empty()
+        && mq_engine_issues.is_empty()
+        && middleware_profile_issues.is_empty();
+
+    if profile_hotspot_dominant {
+        if let Some(top_fns) = profile_summary
+            .as_ref()
+            .and_then(|p| p["top_functions"].as_array())
+        {
+            let ev: Vec<String> = top_fns
+                .iter()
+                .take(5)
+                .filter_map(|f| {
+                    let name = f["function"].as_str()?;
+                    let s = f["self_pct"].as_f64().unwrap_or(0.0) * 100.0;
+                    let c = f["cum_pct"].as_f64().unwrap_or(0.0) * 100.0;
+                    Some(format!("{name}: self={s:.1}%, cum={c:.1}%"))
+                })
+                .collect();
+            let prof_hyp = json!({
+                "code": "CPU_PROFILE_HOTSPOT",
+                "confidence": "high",
+                "summary": i18n::hyp_cpu_profile_summary(top_fns, lang),
+                "supporting_evidence": ev,
+                "missing_evidence": [],
+            });
+            let insert_idx = hypotheses
+                .iter()
+                .position(|h| {
+                    !matches!(
+                        h["code"].as_str(),
+                        Some(
+                            "GENERATOR_BOTTLENECK"
+                                | "MOCK_DEPENDENCY_SATURATED"
+                                | "DEPENDENCY_BOTTLENECK"
+                                | "GATEWAY_ENGINE_BOTTLENECK"
+                        )
+                    )
+                })
+                .unwrap_or(hypotheses.len());
+            hypotheses.insert(insert_idx, prof_hyp);
+        }
+    }
+
     if breached
         && !trace_span_dominant
+        && !profile_hotspot_dominant
         && degraded_deps.is_empty()
         && db_engine_issues.is_empty()
         && cache_engine_issues.is_empty()
@@ -4671,6 +4735,35 @@ pub fn diagnose_run_with_options(
         }));
     }
 
+    // 4h. Read-Only CPU Profile Hotspot lever (pprof / Pyroscope / folded stacks)
+    if profile_hotspot_dominant {
+        if let Some(top_fns) = profile_summary
+            .as_ref()
+            .and_then(|p| p["top_functions"].as_array())
+        {
+            let ev: Vec<String> = top_fns
+                .iter()
+                .take(3)
+                .filter_map(|f| {
+                    let name = f["function"].as_str()?;
+                    let s = f["self_pct"].as_f64().unwrap_or(0.0) * 100.0;
+                    Some(format!("{name} ({s:.1}% self)"))
+                })
+                .collect();
+            tuning_recommendations.push(json!({
+                "category": "runtime_and_quota",
+                "priority": "high",
+                "direction": "optimize",
+                "title": i18n::tuning_category_label("runtime_and_quota", lang),
+                "summary": i18n::hyp_cpu_profile_summary(top_fns, lang),
+                "suggested_value": Value::Null,
+                "evidence": ev,
+                "guardrails": i18n::tuning_guardrails("container_capacity_quota", "cpu", lang),
+                "typical_knobs": i18n::tuning_knobs("container_capacity_quota", lang),
+            }));
+        }
+    }
+
     // 5. Container Quota & Runtime lever
     if service_saturated {
         tuning_recommendations.push(json!({
@@ -5067,6 +5160,9 @@ pub fn diagnose_run_with_options(
     }
     if let Some(ca) = chain_analysis {
         facts.insert("chain_analysis".into(), ca);
+    }
+    if let Some(ps) = profile_summary {
+        facts.insert("profile".into(), ps);
     }
     if let Some(tb) = trace_breakdown {
         facts.insert("trace_breakdown".into(), tb);

@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod middleware;
 pub mod observations;
 pub mod planning;
+pub mod profiling;
 pub mod prometheus;
 pub mod regression;
 pub mod report;
