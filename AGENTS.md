@@ -1,6 +1,7 @@
 # LoadCompass Repository Guide
 
-- Read [CHANGELOG.md](CHANGELOG.md), [Usage Guide](docs/en/guide.md), and [Architecture](docs/en/architecture.md) before making changes.
+- Read [CHANGELOG.md](CHANGELOG.md), [Usage Guide](docs/en/guide.md), [Architecture](docs/en/architecture.md), and [Roadmap](docs/en/roadmap.md) before making changes.
+- When implementing planned features, follow the milestone IDs, scope boundaries, and non-goals in [Roadmap](docs/en/roadmap.md), and update both `docs/en/roadmap.md` and `docs/zh-CN/roadmap.md` when a milestone item is completed.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for testing, code style, and security conventions.
 - Run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` from the repository root before finishing. Keep all internal links pointing to files inside the repository.
 - Use relative paths and synthetic fixtures only. Never commit host repository paths, personal branches, kubeconfigs, credentials, real service endpoints, or live run outputs.
