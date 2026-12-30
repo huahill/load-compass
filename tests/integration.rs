@@ -6522,3 +6522,328 @@ fn m4_3_ci_regression_gate_templates_and_nonzero_regression_exit() {
     let reg_html = fs::read_to_string(out_reg.join("report.html")).unwrap();
     assert_safe_html(&reg_html);
 }
+
+#[test]
+fn m5_1_sharded_run_and_offline_merge_accuracy_and_guards() {
+    use std::collections::HashSet;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_paths);
+
+    // Loopback server with bimodal latency (/fast ~1ms vs /slow ~22ms) so naive percentile averaging would fail.
+    let (addr, server_handle) = rt.block_on(spawn_server(move |req| {
+        let seen = Arc::clone(&seen_clone);
+        async move {
+            let path = req.uri().path().to_string();
+            seen.lock().unwrap().push(path.clone());
+            if path.starts_with("/slow") {
+                tokio::time::sleep(std::time::Duration::from_millis(22)).await;
+                json_resp(StatusCode::OK, json!({"kind": "slow", "ok": true}))
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                json_resp(StatusCode::OK, json!({"kind": "fast", "ok": true}))
+            }
+        }
+    }));
+    let base_url = format!("http://{addr}");
+
+    let tmp = TempDir::new("m5-1-sharded-merge");
+    let spec_path = tmp.path().join("spec.json");
+    // 25 rps is intentionally not divisible by 3 shards (9 + 8 + 8 = 25, 50 total iterations over 2s).
+    let spec = json!({
+        "schema": 1,
+        "target": {
+            "service": "catalog-api",
+            "environment": "shard-lab",
+            "revision": "v1-sharded"
+        },
+        "load": {
+            "iterations_per_second": 25,
+            "duration_seconds": 2,
+            "max_total_requests": 100,
+            "max_concurrency": 15,
+            "retries": 0,
+            "redirects": 0
+        },
+        "scenarios": [{
+            "name": "bimodal-weighted",
+            "selection": "weighted",
+            "steps": [
+                {
+                    "name": "fast-read",
+                    "method": "GET",
+                    "path": "/fast",
+                    "weight": 3,
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "json_type", "path": "$.ok", "equals": "boolean"}
+                    ]
+                },
+                {
+                    "name": "slow-read",
+                    "method": "GET",
+                    "path": "/slow",
+                    "weight": 2,
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "json_type", "path": "$.ok", "equals": "boolean"}
+                    ]
+                }
+            ]
+        }]
+    });
+    write_json_file(&spec_path, &spec);
+
+    let plan_dir = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let plan_json = plan_dir.join("plan.json");
+
+    // Launch all 3 shards concurrently against the loopback target.
+    let mut handles = Vec::new();
+    for idx in 1..=3 {
+        let pj = plan_json.clone();
+        let base = base_url.clone();
+        let sdir = tmp.path().join(format!("shard-{idx}"));
+        let shard_arg = format!("{idx}/3");
+        handles.push(std::thread::spawn(move || {
+            let code = run_from_args([
+                "lc",
+                "-q",
+                "run",
+                "--plan",
+                pj.to_str().unwrap(),
+                "--scenario",
+                "bimodal-weighted",
+                "--base-url",
+                &base,
+                "--shard",
+                &shard_arg,
+                "--run-group",
+                "grp-sharded-1",
+                "--out",
+                sdir.to_str().unwrap(),
+            ]);
+            (idx, code, sdir)
+        }));
+    }
+
+    let mut shard_dirs = Vec::new();
+    let mut sum_actual = 0_u64;
+    let mut sum_biz_ok = 0_u64;
+    let mut sum_planned = 0_u64;
+    for h in handles {
+        let (idx, code, sdir) = h.join().unwrap();
+        assert_eq!(code, 0, "shard {idx}/3 should succeed");
+        let exec = read_json_file(&sdir.join("execution.json"));
+        assert_eq!(exec["shard"]["index"], idx);
+        assert_eq!(exec["shard"]["total"], 3);
+        assert_eq!(exec["shard"]["run_group"], "grp-sharded-1");
+        sum_planned += exec["summary"]["planned_iterations"].as_u64().unwrap();
+        sum_actual += exec["summary"]["actual_requests"].as_u64().unwrap();
+        sum_biz_ok += exec["summary"]["business_ok_requests"].as_u64().unwrap();
+        let metrics = read_json_file(&sdir.join("metrics.json"));
+        assert!(metrics["histograms"]["overall"]["count"].as_u64().unwrap() > 0);
+        shard_dirs.push(sdir);
+    }
+    server_handle.abort();
+    assert_eq!(sum_planned, 50);
+    assert_eq!(sum_actual, 50);
+    assert_eq!(sum_biz_ok, 50);
+
+    // 1. Incomplete shard set (missing shard 3/3) must be rejected.
+    let bad_merge = tmp.path().join("merge-incomplete");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "merge",
+            "--input",
+            shard_dirs[0].to_str().unwrap(),
+            "--input",
+            shard_dirs[1].to_str().unwrap(),
+            "--out",
+            bad_merge.to_str().unwrap(),
+        ]),
+        2
+    );
+    assert!(!bad_merge.exists());
+
+    // 2. Complete 3-shard offline merge must conserve 4-layer counts, step weights, and HDR percentiles.
+    let merged_dir = tmp.path().join("merged");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "merge",
+            "--input",
+            shard_dirs[0].to_str().unwrap(),
+            "--input",
+            shard_dirs[1].to_str().unwrap(),
+            "--input",
+            shard_dirs[2].to_str().unwrap(),
+            "--out",
+            merged_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+
+    let merged_exec = read_json_file(&merged_dir.join("execution.json"));
+    let merged_metrics = read_json_file(&merged_dir.join("metrics.json"));
+    assert_eq!(merged_exec["status"], "passed");
+    assert_eq!(merged_exec["load"]["iterations_per_second"], 25);
+    assert_eq!(merged_exec["load"]["iterations"], 50);
+    assert_eq!(merged_exec["summary"]["planned_iterations"], 50);
+    assert_eq!(merged_exec["summary"]["actual_requests"], 50);
+    assert_eq!(merged_exec["summary"]["business_ok_requests"], 50);
+    assert_eq!(merged_exec["summary"]["http_failed_requests"], 0);
+    assert_eq!(merged_exec["sharding"]["merged"], true);
+    assert_eq!(merged_exec["sharding"]["total_shards"], 3);
+    assert_eq!(merged_exec["sharding"]["histogram_fallback"], false);
+    assert_eq!(merged_metrics["run"], merged_exec["run"]);
+
+    // Verify exact weighted step conservation (3:2 over 50 iterations => 30 fast, 20 slow).
+    let by_step = merged_exec["summary"]["by_step"].as_array().unwrap();
+    let fast_step = by_step.iter().find(|s| s["name"] == "fast-read").unwrap();
+    let slow_step = by_step.iter().find(|s| s["name"] == "slow-read").unwrap();
+    assert_eq!(fast_step["requests"], 30);
+    assert_eq!(slow_step["requests"], 20);
+    // Bimodal check: P50 stays near fast tier (< 15ms), P95 reflects slow tier (>= 18ms).
+    let merged_p50 = merged_exec["summary"]["latency_ms"]["p50"]
+        .as_f64()
+        .unwrap();
+    let merged_p95 = merged_exec["summary"]["latency_ms"]["p95"]
+        .as_f64()
+        .unwrap();
+    let merged_max = merged_exec["summary"]["latency_ms"]["max"]
+        .as_f64()
+        .unwrap();
+    assert!(merged_p50 < 15.0, "expected fast P50, got {merged_p50}");
+    assert!(merged_p95 >= 18.0, "expected slow P95, got {merged_p95}");
+    assert!(merged_max >= merged_p95);
+
+    // Verify merged execution feeds seamlessly into lc diagnose + lc report.
+    let diag_dir = tmp.path().join("diag-merged");
+    let diag_code = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        merged_dir.join("execution.json").to_str().unwrap(),
+        "--out",
+        diag_dir.to_str().unwrap(),
+    ]);
+    assert!(matches!(diag_code, 0 | 3));
+    let diag_doc = read_json_file(&diag_dir.join("diagnosis.json"));
+    assert_eq!(diag_doc["facts"]["http"]["observed_requests"], 50);
+
+    let rep_dir = tmp.path().join("report-merged");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "report",
+            "--diagnosis",
+            diag_dir.join("diagnosis.json").to_str().unwrap(),
+            "--metrics",
+            merged_dir.join("metrics.json").to_str().unwrap(),
+            "--out",
+            rep_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let rep_html = fs::read_to_string(rep_dir.join("report.html")).unwrap();
+    assert_safe_html(&rep_html);
+
+    // 3. Single-shard generator CPU saturation MUST NOT be masked by averaging across healthy shards.
+    let sat_dirs: Vec<PathBuf> = (1..=3)
+        .map(|i| tmp.path().join(format!("sat-shard-{i}")))
+        .collect();
+    for (i, dst) in sat_dirs.iter().enumerate() {
+        fs::create_dir_all(dst).unwrap();
+        let src_exec = read_json_file(&shard_dirs[i].join("execution.json"));
+        let mut src_metrics = read_json_file(&shard_dirs[i].join("metrics.json"));
+        let ts0 = src_exec["window"]["started_unix"].as_i64().unwrap();
+        let cpu = if i == 2 { 0.96 } else { 0.25 };
+        src_metrics["generator_headroom"] = json!({
+            "source": "procfs",
+            "samples": [
+                {"ts": ts0, "cpu_ratio": cpu, "memory_ratio": 0.40},
+                {"ts": ts0 + 1, "cpu_ratio": cpu, "memory_ratio": 0.40}
+            ]
+        });
+        write_json_file(&dst.join("execution.json"), &src_exec);
+        write_json_file(&dst.join("metrics.json"), &src_metrics);
+    }
+    let sat_merged = tmp.path().join("sat-merged");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "merge",
+            "--input",
+            sat_dirs[0].to_str().unwrap(),
+            "--input",
+            sat_dirs[1].to_str().unwrap(),
+            "--input",
+            sat_dirs[2].to_str().unwrap(),
+            "--out",
+            sat_merged.to_str().unwrap(),
+        ]),
+        0
+    );
+    let sat_metrics = read_json_file(&sat_merged.join("metrics.json"));
+    let max_cpu = sat_metrics["generator_headroom"]["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["cpu_ratio"].as_f64())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_cpu >= 0.95,
+        "merged generator headroom must preserve worst-shard CPU, got {max_cpu}"
+    );
+    let sat_diag = tmp.path().join("sat-diag");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "diagnose",
+            "--execution",
+            sat_merged.join("execution.json").to_str().unwrap(),
+            "--out",
+            sat_diag.to_str().unwrap(),
+        ]),
+        3
+    );
+    let sat_diag_doc = read_json_file(&sat_diag.join("diagnosis.json"));
+    assert_eq!(sat_diag_doc["verdict"], "invalid_measurement");
+    let codes: HashSet<&str> = sat_diag_doc["counterexamples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["code"].as_str())
+        .collect();
+    assert!(
+        codes.contains("GENERATOR_SATURATED"),
+        "expected GENERATOR_SATURATED when 1 of 3 shards saturated, got {codes:?}"
+    );
+
+    // Silence unused seen_paths warning while asserting exact total hit count.
+    assert_eq!(seen_paths.lock().unwrap().len(), 50);
+}

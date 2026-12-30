@@ -1,6 +1,7 @@
 //! Native Rust async load engine (tokio + hyper + native-tls) with microsecond HTTP phase timing,
 //! real-time stop guards, L1-L3 execution, misrouting/late-callback probes, drain, cleanup & traces.
 
+use crate::merge::{global_iter_index, partition_share, LogLinearHistogram, ShardSpec};
 use crate::planning::{extract_json_path, review_plan};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -355,6 +356,176 @@ pub fn load_execution_plan_with_guard_mode(
     Ok(out)
 }
 
+/// Partition an execution plan deterministically for a single stateless worker shard `i/N`.
+pub fn apply_shard_to_execution(
+    execution: &Value,
+    shard: ShardSpec,
+    run_group: Option<&str>,
+) -> Result<Value> {
+    let mut out = execution.clone();
+    let plan_load = execution["load"].clone();
+    let dur = plan_load["duration_seconds"].as_u64().unwrap_or(1).max(1);
+    let orig_max_tot = plan_load["max_total_requests"].as_u64().unwrap_or(1);
+    let orig_rpi = plan_load["requests_per_iteration"]
+        .as_u64()
+        .unwrap_or(1)
+        .max(1);
+
+    let (s_ips, s_iters, s_reqs, s_conc) = if let Some(wls) =
+        out.get_mut("workloads").and_then(|v| v.as_array_mut())
+    {
+        if !wls.is_empty() {
+            let mut sum_ips: u64 = 0;
+            let mut sum_iters: u64 = 0;
+            let mut sum_reqs: u64 = 0;
+            let mut sum_conc: u64 = 0;
+            for wl in wls.iter_mut() {
+                let w_rate = wl["iterations_per_second"].as_u64().unwrap_or(0);
+                let w_dur = wl["duration_seconds"].as_u64().unwrap_or(dur).max(1);
+                let w_conc = wl["max_concurrency"]
+                    .as_u64()
+                    .unwrap_or_else(|| plan_load["max_concurrency"].as_u64().unwrap_or(1));
+                let w_sel = wl
+                    .get("selection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sequence");
+                let w_steps_len = wl["steps"]
+                    .as_array()
+                    .map(|a| a.len() as u64)
+                    .unwrap_or(1)
+                    .max(1);
+                let w_rpi = if w_sel == "weighted" { 1 } else { w_steps_len };
+                let sw_rate = partition_share(w_rate, shard);
+                let sw_conc = if sw_rate == 0 {
+                    0
+                } else {
+                    partition_share(w_conc, shard).max(1)
+                };
+                let sw_iters = sw_rate.saturating_mul(w_dur);
+                let sw_reqs = sw_iters.saturating_mul(w_rpi);
+                wl["iterations_per_second"] = json!(sw_rate);
+                wl["max_concurrency"] = json!(sw_conc);
+                sum_ips = sum_ips.saturating_add(sw_rate);
+                sum_iters = sum_iters.saturating_add(sw_iters);
+                sum_reqs = sum_reqs.saturating_add(sw_reqs);
+                sum_conc = sum_conc.saturating_add(sw_conc);
+            }
+            if sum_iters == 0 {
+                return fail(format!(
+                    "shard {shard} receives 0 planned iterations across workloads; reduce shard count"
+                ));
+            }
+            (sum_ips.max(1), sum_iters, sum_reqs.max(1), sum_conc.max(1))
+        } else {
+            (0, 0, 0, 0)
+        }
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    let (s_ips, s_iters, s_reqs, s_conc) = if s_iters > 0 {
+        (s_ips, s_iters, s_reqs, s_conc)
+    } else if let Some(phs) = out.get_mut("phases").and_then(|v| v.as_array_mut()) {
+        if !phs.is_empty() {
+            let mut sum_iters: u64 = 0;
+            let mut sum_reqs: u64 = 0;
+            let mut max_p_ips: u64 = 1;
+            let mut max_p_conc: u64 = 1;
+            let mut last_export_count: Option<u64> = None;
+            for ph in phs.iter_mut() {
+                let p_rate = ph["iterations_per_second"]
+                    .as_u64()
+                    .unwrap_or_else(|| plan_load["iterations_per_second"].as_u64().unwrap_or(1));
+                let p_dur = ph["duration_seconds"].as_u64().unwrap_or(dur).max(1);
+                let p_conc = ph["max_concurrency"]
+                    .as_u64()
+                    .unwrap_or_else(|| plan_load["max_concurrency"].as_u64().unwrap_or(1));
+                let sp_rate = partition_share(p_rate, shard).max(1);
+                let sp_conc = partition_share(p_conc, shard).max(1);
+                ph["iterations_per_second"] = json!(sp_rate);
+                ph["max_concurrency"] = json!(sp_conc);
+                let p_sel = ph
+                    .get("selection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sequence");
+                let p_steps_len = ph["steps"]
+                    .as_array()
+                    .map(|a| a.len() as u64)
+                    .unwrap_or(1)
+                    .max(1);
+                let p_rpi = if p_sel == "weighted" { 1 } else { p_steps_len };
+                let sp_iters = if let Some(cnt) = ph.get("count").and_then(|v| v.as_u64()) {
+                    let sc = partition_share(cnt, shard);
+                    ph["count"] = json!(sc);
+                    sc
+                } else if ph.get("from_pool").and_then(|v| v.as_str()).is_some() {
+                    last_export_count.unwrap_or_else(|| sp_rate.saturating_mul(p_dur))
+                } else {
+                    sp_rate.saturating_mul(p_dur)
+                };
+                if ph.get("export_pool").is_some_and(|v| v.is_object()) {
+                    last_export_count = Some(sp_iters);
+                }
+                sum_iters = sum_iters.saturating_add(sp_iters);
+                sum_reqs = sum_reqs.saturating_add(sp_iters.saturating_mul(p_rpi));
+                max_p_ips = max_p_ips.max(sp_rate);
+                max_p_conc = max_p_conc.max(sp_conc);
+            }
+            if sum_iters == 0 {
+                return fail(format!(
+                    "shard {shard} receives 0 planned iterations across phases; reduce shard count"
+                ));
+            }
+            (max_p_ips, sum_iters, sum_reqs.max(1), max_p_conc)
+        } else {
+            let orig_rate = plan_load["iterations_per_second"].as_u64().unwrap_or(1);
+            let orig_iters = plan_load["iterations"]
+                .as_u64()
+                .unwrap_or_else(|| orig_rate.saturating_mul(dur));
+            let orig_conc = plan_load["max_concurrency"].as_u64().unwrap_or(1);
+            let sr = partition_share(orig_rate, shard);
+            if sr == 0 {
+                return fail(format!(
+                    "iterations_per_second ({orig_rate}) must be >= shard total ({})",
+                    shard.total
+                ));
+            }
+            let sc = partition_share(orig_conc, shard).max(1);
+            let si = partition_share(orig_iters, shard);
+            (sr, si, si.saturating_mul(orig_rpi), sc)
+        }
+    } else {
+        let orig_rate = plan_load["iterations_per_second"].as_u64().unwrap_or(1);
+        let orig_iters = plan_load["iterations"]
+            .as_u64()
+            .unwrap_or_else(|| orig_rate.saturating_mul(dur));
+        let orig_conc = plan_load["max_concurrency"].as_u64().unwrap_or(1);
+        let sr = partition_share(orig_rate, shard);
+        if sr == 0 {
+            return fail(format!(
+                "iterations_per_second ({orig_rate}) must be >= shard total ({})",
+                shard.total
+            ));
+        }
+        let sc = partition_share(orig_conc, shard).max(1);
+        let si = partition_share(orig_iters, shard);
+        (sr, si, si.saturating_mul(orig_rpi), sc)
+    };
+
+    out["load"]["iterations_per_second"] = json!(s_ips);
+    out["load"]["iterations"] = json!(s_iters);
+    out["load"]["request_count"] = json!(s_reqs);
+    out["load"]["max_total_requests"] = json!(s_reqs.max(partition_share(orig_max_tot, shard)));
+    out["load"]["max_concurrency"] = json!(s_conc);
+    out["shard"] = json!({
+        "index": shard.index,
+        "total": shard.total,
+        "run_group": run_group,
+        "plan_load": plan_load,
+    });
+    Ok(out)
+}
+
 pub fn required_env_headers(execution: &Value) -> Vec<String> {
     let mut names = BTreeSet::new();
     let collect_hdrs = |v: &Value, set: &mut BTreeSet<String>| {
@@ -685,6 +856,8 @@ pub struct RunPolicy {
     pub runtime_params: BTreeMap<String, String>,
     pub server_guard: Option<ServerBackpressureGuard>,
     pub show_progress: bool,
+    pub shard: Option<ShardSpec>,
+    pub run_group: Option<String>,
 }
 
 impl Default for RunPolicy {
@@ -702,6 +875,8 @@ impl Default for RunPolicy {
             runtime_params: BTreeMap::new(),
             server_guard: None,
             show_progress: false,
+            shard: None,
+            run_group: None,
         }
     }
 }
@@ -2945,7 +3120,7 @@ impl AggState {
         None
     }
 
-    fn snapshot(&self) -> (Value, Value, Value) {
+    fn snapshot(&self) -> (Value, Value, Value, Value) {
         let completed_iters = self.biz_ok_iters + self.biz_fail_iters;
         let mut summary = json!({
             "completed_iterations": completed_iters,
@@ -3138,7 +3313,7 @@ impl AggState {
             .iter()
             .map(|(ts, b)| {
                 let comp = b.business_ok_iterations + b.business_failed_iterations;
-                json!({
+                let mut obj = json!({
                     "ts": ts,
                     "iterations": if comp > 0 { comp } else { b.iterations },
                     "dropped_iterations": b.dropped_iterations,
@@ -3150,14 +3325,82 @@ impl AggState {
                     "business_failed_iterations": b.business_failed_iterations,
                     "peak_vus": b.peak_vus,
                     "latency_ms": latency_summary(&b.latencies),
-                })
+                });
+                if !b.latencies.is_empty() {
+                    obj["hist"] = LogLinearHistogram::from_samples(&b.latencies).to_json();
+                }
+                obj
             })
             .collect();
+        let mut histograms = json!({
+            "overall": LogLinearHistogram::from_samples(&self.latencies).to_json(),
+            "timing_breakdown": {
+                "blocked": LogLinearHistogram::from_samples(&self.blocked).to_json(),
+                "connecting": LogLinearHistogram::from_samples(&self.connecting).to_json(),
+                "tls_handshaking": LogLinearHistogram::from_samples(&self.tls).to_json(),
+                "sending": LogLinearHistogram::from_samples(&self.sending).to_json(),
+                "waiting": LogLinearHistogram::from_samples(&self.waiting).to_json(),
+                "receiving": LogLinearHistogram::from_samples(&self.receiving).to_json(),
+            },
+        });
+        if !self.steps_order.is_empty() {
+            let mut m = Map::new();
+            for name in &self.steps_order {
+                if let Some(st) = self.steps.get(name) {
+                    m.insert(
+                        name.clone(),
+                        json!({
+                            "latency_ms": LogLinearHistogram::from_samples(&st.latencies).to_json(),
+                            "ttfb_ms": LogLinearHistogram::from_samples(&st.ttfb_latencies).to_json(),
+                        }),
+                    );
+                }
+            }
+            histograms["by_step"] = Value::Object(m);
+        }
+        if !self.workloads_order.is_empty() {
+            let mut m = Map::new();
+            for name in &self.workloads_order {
+                if let Some(ws) = self.workloads.get(name) {
+                    m.insert(
+                        name.clone(),
+                        json!({
+                            "latency_ms": LogLinearHistogram::from_samples(&ws.latencies).to_json(),
+                            "ttfb_ms": LogLinearHistogram::from_samples(&ws.ttfb_latencies).to_json(),
+                        }),
+                    );
+                }
+            }
+            histograms["by_workload"] = Value::Object(m);
+        }
+        if !self.phases_order.is_empty() {
+            let mut m = Map::new();
+            for name in &self.phases_order {
+                if let Some(ps) = self.phases.get(name) {
+                    m.insert(
+                        name.clone(),
+                        json!({
+                            "latency_ms": LogLinearHistogram::from_samples(&ps.latencies).to_json(),
+                            "ttfb_ms": LogLinearHistogram::from_samples(&ps.ttfb_latencies).to_json(),
+                        }),
+                    );
+                }
+            }
+            histograms["by_phase"] = Value::Object(m);
+        }
+        if !self.submit_latencies.is_empty() {
+            histograms["l2_submit"] =
+                LogLinearHistogram::from_samples(&self.submit_latencies).to_json();
+        }
+        if !self.completion_latencies.is_empty() {
+            histograms["l2_completion"] =
+                LogLinearHistogram::from_samples(&self.completion_latencies).to_json();
+        }
         let headroom = json!({
             "source": self.headroom_source,
             "samples": self.headroom_samples.values().cloned().collect::<Vec<_>>(),
         });
-        (summary, Value::Array(buckets), headroom)
+        (summary, Value::Array(buckets), headroom, histograms)
     }
 }
 
@@ -3859,10 +4102,15 @@ pub async fn run_execution(
         .and_then(|v| v.as_array())
         .filter(|a| !a.is_empty())
     {
+        let shard_spec = policy.shard;
         let mut wl_drivers: JoinSet<Option<&'static str>> = JoinSet::new();
         for wl in workloads_arr {
             let wname = wl["name"].as_str().unwrap_or("workload").to_string();
-            let w_rate = wl["iterations_per_second"].as_u64().unwrap_or(1).max(1);
+            let raw_w_rate = wl["iterations_per_second"].as_u64().unwrap_or(1);
+            if raw_w_rate == 0 {
+                continue;
+            }
+            let w_rate = raw_w_rate.max(1);
             let w_dur = wl["duration_seconds"].as_u64().unwrap_or(dur_secs).max(1);
             let w_iters = w_rate.saturating_mul(w_dur);
             let w_conc = wl["max_concurrency"]
@@ -3929,7 +4177,8 @@ pub async fn run_execution(
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
                 let mut local_reason: Option<&'static str> = None;
 
-                for iter in 0..w_iters {
+                for local_iter in 0..w_iters {
+                    let iter = global_iter_index(local_iter, shard_spec);
                     tokio::select! {
                         biased;
                         _ = local_stop_rx.changed() => {
@@ -4139,7 +4388,8 @@ pub async fn run_execution(
             let mut interval = tokio::time::interval(Duration::from_nanos(tick_ns.max(1)));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
 
-            for iter in 0..p_iters {
+            for local_iter in 0..p_iters {
+                let iter = global_iter_index(local_iter, policy.shard);
                 tokio::select! {
                     biased;
                     _ = stop_rx.changed() => {
@@ -4152,7 +4402,7 @@ pub async fn run_execution(
                             break;
                         }
                         let pool_item = if let Some(ref fp) = from_pool_name {
-                            pool_items.get(iter as usize).map(|v| (fp.clone(), v.clone()))
+                            pool_items.get(local_iter as usize).map(|v| (fp.clone(), v.clone()))
                         } else {
                             None
                         };
@@ -4278,7 +4528,8 @@ pub async fn run_execution(
         let mut interval = tokio::time::interval(Duration::from_nanos(tick_ns.max(1)));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
 
-        for iter in 0..total_iters {
+        for local_iter in 0..total_iters {
+            let iter = global_iter_index(local_iter, policy.shard);
             tokio::select! {
                 biased;
                 _ = stop_rx.changed() => {
@@ -4290,7 +4541,7 @@ pub async fn run_execution(
                         stop_reason = Some(r);
                         break;
                     }
-                    if started_mono.elapsed().as_secs() > dur_secs && iter >= total_iters {
+                    if started_mono.elapsed().as_secs() > dur_secs && local_iter >= total_iters {
                         break;
                     }
                     match Arc::clone(&sem).try_acquire_owned() {
@@ -4398,14 +4649,14 @@ pub async fn run_execution(
             .map(|d| d.to_rfc3339())
             .unwrap_or_default();
 
-    let (summary, buckets, headroom, server_telemetry) = {
+    let (summary, buckets, headroom, histograms, server_telemetry) = {
         let st = agg.lock().unwrap();
-        let (s, b, h) = st.snapshot();
+        let (s, b, h, hist) = st.snapshot();
         let srv = policy
             .server_guard
             .as_ref()
             .map(|sg| st.server_telemetry_summary(&sg.source));
-        (s, b, h, srv)
+        (s, b, h, hist, srv)
     };
     if let Some(srv_doc) = server_telemetry {
         descriptor["server_telemetry"] = srv_doc;
@@ -4486,6 +4737,7 @@ pub async fn run_execution(
         },
         "buckets": buckets,
         "generator_headroom": headroom,
+        "histograms": histograms,
     });
 
     RunOutcome {
@@ -4629,7 +4881,7 @@ mod tests {
                 Some(&tid),
             );
         }
-        let (summary, _, _) = agg.snapshot();
+        let (summary, _, _, _) = agg.snapshot();
         let traces = summary["slow_traces"]
             .as_array()
             .expect("slow_traces array");

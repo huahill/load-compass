@@ -6,6 +6,7 @@ pub mod engine;
 pub mod grpc;
 pub mod i18n;
 pub mod mcp;
+pub mod merge;
 pub mod middleware;
 pub mod observations;
 pub mod planning;

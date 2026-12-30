@@ -10,11 +10,12 @@ use crate::discover::{
     validate_telemetry_url, DiscoverConfig,
 };
 use crate::engine::{
-    collect_runtime_params, load_execution_plan, load_execution_plan_with_guard_mode,
-    required_env_headers, run_execution, validate_runtime_param, RunPolicy,
-    ServerBackpressureGuard, ServerTelemetrySource,
+    apply_shard_to_execution, collect_runtime_params, load_execution_plan,
+    load_execution_plan_with_guard_mode, required_env_headers, run_execution,
+    validate_runtime_param, RunPolicy, ServerBackpressureGuard, ServerTelemetrySource,
 };
 use crate::i18n::{resolve_lang, Lang};
+use crate::merge::{merge_shards, parse_shard_spec, validate_run_group, ShardSpec};
 use crate::observations::{
     analyze_l0, demo_data, history_from_dir, read_json, snapshot_from_dir, validate_config,
 };
@@ -229,6 +230,25 @@ struct RunCmdArgs {
     /// Optional sanitized experiment parameters (repeatable KEY=VALUE, e.g. --param worker_capacity=12)
     #[arg(long = "param", value_parser = validate_runtime_param)]
     params: Vec<(String, String)>,
+    /// Stateless worker shard slice in 1-indexed INDEX/TOTAL format (e.g. 1/4) for horizontal scaling
+    #[arg(long, value_parser = parse_shard_spec)]
+    shard: Option<ShardSpec>,
+    /// Optional sanitized shared run-group identifier across sibling shards (requires --shard)
+    #[arg(long = "run-group", value_parser = validate_run_group)]
+    run_group: Option<String>,
+    /// New output directory (refuses existing paths)
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct MergeCmdArgs {
+    /// Shard output directories or execution.json files to merge (repeatable, requires all 1..=N shards)
+    #[arg(long = "input", required = true)]
+    inputs: Vec<PathBuf>,
+    /// Allow merging shards whose wall-clock execution windows do not overlap (for offline replay only)
+    #[arg(long = "allow-non-overlapping")]
+    allow_non_overlapping: bool,
     /// New output directory (refuses existing paths)
     #[arg(long)]
     out: PathBuf,
@@ -499,6 +519,8 @@ enum Commands {
     Quick(Box<QuickCmdArgs>),
     /// Execute a ready plan with the built-in native async engine (loopback or authorized non-prod)
     Run(Box<RunCmdArgs>),
+    /// Merge a complete set of sharded run artifacts (`lc run --shard i/N`) offline into one unified run
+    Merge(Box<MergeCmdArgs>),
     /// Execute stepped ceiling discovery with client + live server/node backpressure guards
     Discover(Box<DiscoverCmdArgs>),
     /// Read-only distributed trace collection from Tempo, Jaeger, or Zipkin for slow requests
@@ -691,6 +713,7 @@ where
         Commands::Plan { spec, out } => cmd_plan(spec, out, lang),
         Commands::Quick(args) => cmd_quick(*args, show_progress, cli.quiet),
         Commands::Run(args) => cmd_run(*args, show_progress),
+        Commands::Merge(args) => cmd_merge(*args),
         Commands::Discover(args) => cmd_discover(*args, lang, show_progress),
         Commands::Traces(args) => cmd_traces(*args, lang),
         Commands::Profile(args) => cmd_profile(*args),
@@ -997,6 +1020,8 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         runtime_params: BTreeMap::new(),
         server_guard: None,
         show_progress,
+        shard: None,
+        run_group: None,
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1059,7 +1084,10 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
         Ok(m) => m,
         Err(e) => return cli_err(&e),
     };
-    let execution = match load_execution_plan(
+    if args.run_group.is_some() && args.shard.is_none() {
+        return cli_err("--run-group requires --shard INDEX/TOTAL");
+    }
+    let mut execution = match load_execution_plan(
         &args.plan,
         &args.scenario,
         &args.base_url,
@@ -1072,6 +1100,12 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
             );
         }
     };
+    if let Some(shard) = args.shard {
+        execution = match apply_shard_to_execution(&execution, shard, args.run_group.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return cli_err(&e.to_string()),
+        };
+    }
     if execution["target_scope"].as_str() == Some("remote_authorized")
         && !args.dry_run
         && (args.max_error_rate.is_none() || args.max_stale_seconds.is_none())
@@ -1096,7 +1130,11 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
         return cli_err(m);
     }
 
-    let run_id = Uuid::new_v4().simple().to_string();
+    let run_id = match (args.shard, args.run_group.as_deref()) {
+        (Some(s), Some(g)) => format!("{g}-s{}of{}", s.index, s.total),
+        (Some(s), None) => format!("{}-s{}of{}", Uuid::new_v4().simple(), s.index, s.total),
+        (None, _) => Uuid::new_v4().simple().to_string(),
+    };
     let policy = RunPolicy {
         max_error_rate: args.max_error_rate,
         max_stale_seconds: args.max_stale_seconds,
@@ -1110,6 +1148,8 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
         runtime_params,
         server_guard: None,
         show_progress,
+        shard: args.shard,
+        run_group: args.run_group,
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -1133,6 +1173,34 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
     let stage = outcome.descriptor["level"].as_str().unwrap_or("L1");
     println!(
         "{BRAND} {stage} · {status} · {}",
+        out.join("execution.json").display()
+    );
+    outcome.exit_code
+}
+
+#[inline(never)]
+fn cmd_merge(args: MergeCmdArgs) -> u8 {
+    let out = args.out;
+    if let Err(m) = ensure_new_out_dir(&out) {
+        return cli_err(m);
+    }
+    let outcome = match merge_shards(&args.inputs, args.allow_non_overlapping) {
+        Ok(v) => v,
+        Err(e) => return cli_err(&e.to_string()),
+    };
+    if let Err(m) = create_out_dir(&out)
+        .and_then(|_| write_json_file(&out.join("metrics.json"), &outcome.metrics))
+        .and_then(|_| write_json_file(&out.join("execution.json"), &outcome.execution))
+    {
+        return cli_err(m);
+    }
+    let status = outcome.execution["status"].as_str().unwrap_or("");
+    let stage = outcome.execution["level"].as_str().unwrap_or("L1");
+    let total = outcome.execution["sharding"]["total_shards"]
+        .as_u64()
+        .unwrap_or(0);
+    println!(
+        "{BRAND} {stage} · MERGE ({total} shards) · {status} · {}",
         out.join("execution.json").display()
     );
     outcome.exit_code
@@ -1291,6 +1359,8 @@ fn cmd_discover(args: DiscoverCmdArgs, lang: Lang, show_progress: bool) -> u8 {
         runtime_params,
         server_guard,
         show_progress,
+        shard: None,
+        run_group: None,
     };
     let cfg = DiscoverConfig {
         execution,

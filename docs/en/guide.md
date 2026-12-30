@@ -226,3 +226,32 @@ LoadCompass works in **any environment** (bare-metal Linux, VMs, Docker/Compose,
 - **Turnkey CI/CD Regression Gates**: copy and adapt the ready-to-use templates to fail pull/merge requests non-zero (`exit 3`) on performance regressions while posting `comparison.md` and uploading zero-JS HTML reports:
   - GitHub Actions: [examples/ci/github-actions-regression.yml](../../examples/ci/github-actions-regression.yml)
   - GitLab CI: [examples/ci/gitlab-ci-regression.yml](../../examples/ci/gitlab-ci-regression.yml)
+
+---
+
+## 8. Cluster-Scale Stateless Sharded Load (`lc run --shard i/N` + `lc merge`)
+
+Scale horizontally across bare-metal/VM hosts, Docker Compose workers, or Kubernetes Indexed `Job` pods without a stateful controller plane:
+
+```sh
+# Run N independent worker shards in parallel (e.g. via K8s Indexed Job, Docker Compose, or SSH)
+for i in 1 2 3 4; do
+  lc run --plan plan/plan.json --scenario weighted-read \
+    --base-url "http://127.0.0.1:8080" \
+    --shard "${i}/4" --run-group "cluster-scale-1" \
+    --out "out/shard-${i}" &
+done
+wait
+
+# Merge all 1..=N shards offline into one unified execution.json + metrics.json
+lc merge \
+  --input out/shard-1 --input out/shard-2 \
+  --input out/shard-3 --input out/shard-4 \
+  --out out/merged
+
+# Diagnose & render normally from the merged run
+lc diagnose --execution out/merged/execution.json --out out/diag
+lc report --diagnosis out/diag/diagnosis.json --metrics out/merged/metrics.json --out out/report
+```
+
+- **Exact accounting & HDR percentile merging**: `lc run --shard i/N` conserves exact rate/iteration totals with strided globally unique `{{iter}}` IDs and writes compact sparse log-linear HDR histograms into `metrics.json`; `lc merge` adds histogram buckets (never averaging percentiles), requires a complete `1..=N` set from the same plan/group/window, and takes the **maximum** generator CPU/memory across shards per second so any single saturated worker still triggers `GENERATOR_SATURATED`.

@@ -226,3 +226,32 @@ LoadCompass 不绑定 Kubernetes，可在**任意环境**（物理机、虚拟�
 - **开箱即用 CI/CD 回归门禁模板**：直接复制到仓库即可在性能退化时非零阻断 PR / MR（退出码 `3`），同时自动评论 `comparison.md` 摘要并归档零 JS HTML 报告：
   - GitHub Actions：[examples/ci/github-actions-regression.yml](../../examples/ci/github-actions-regression.yml)
   - GitLab CI：[examples/ci/gitlab-ci-regression.yml](../../examples/ci/gitlab-ci-regression.yml)
+
+---
+
+## 8. 集群级无状态分片发压与离线归并（`lc run --shard i/N` + `lc merge`）
+
+无需常驻控制面，可在物理机/虚拟机多节点、Docker Compose 多 worker 或 Kubernetes Indexed `Job` 上横向扩展至万级 QPS：
+
+```sh
+# 并行拉起 N 个独立无状态分片（Kubernetes Indexed Job / Docker Compose / SSH 均可）
+for i in 1 2 3 4; do
+  lc run --plan plan/plan.json --scenario weighted-read \
+    --base-url "http://127.0.0.1:8080" \
+    --shard "${i}/4" --run-group "cluster-scale-1" \
+    --out "out/shard-${i}" &
+done
+wait
+
+# 离线归并完整 1..=N 分片为单份标准 execution.json + metrics.json
+lc merge \
+  --input out/shard-1 --input out/shard-2 \
+  --input out/shard-3 --input out/shard-4 \
+  --out out/merged
+
+# 无缝接入标准离线诊断与报告
+lc diagnose --execution out/merged/execution.json --out out/diag
+lc report --diagnosis out/diag/diagnosis.json --metrics out/merged/metrics.json --out out/report
+```
+
+- **总量守恒与 HDR 直方图无损归并**：`lc run --shard i/N` 精确守恒目标到达率与总迭代数，使用步长映射保证 `{{iter}}` 全局互斥并在 `metrics.json` 中记录紧凑稀疏对数线性 HDR 直方图；`lc merge` 通过桶相加重算分位数（绝不平均分位数）、强校验 `1..=N` 完整性与时间窗重叠，并按秒取各分片发压机 CPU / 内存的**最大值**（任意单分片饱和即可触发 `GENERATOR_SATURATED`）。
