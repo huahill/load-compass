@@ -731,7 +731,7 @@ where
         Commands::Observe { config, data, out } => cmd_observe(config, data, out, lang),
         Commands::Collect(args) => cmd_collect(*args, lang),
         Commands::Plan { spec, out } => cmd_plan(spec, out, lang),
-        Commands::Quick(args) => cmd_quick(*args, show_progress, cli.quiet),
+        Commands::Quick(args) => cmd_quick(*args, lang, show_progress, cli.quiet),
         Commands::Run(args) => cmd_run(*args, show_progress, cli.quiet),
         Commands::Merge(args) => cmd_merge(*args),
         Commands::Discover(args) => cmd_discover(*args, lang, show_progress),
@@ -906,8 +906,9 @@ fn cmd_plan(spec: PathBuf, out: PathBuf, lang: Lang) -> u8 {
 }
 
 #[inline(never)]
-fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
+fn cmd_quick(args: QuickCmdArgs, lang: Lang, show_progress: bool, quiet: bool) -> u8 {
     let out_opt = args.out;
+    let display_url = args.url.clone();
     if let Some(ref out) = out_opt {
         if let Err(m) = ensure_new_out_dir(out) {
             return cli_err(m);
@@ -1110,18 +1111,96 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
             return cli_err(m);
         }
     }
-    if !args.dry_run && (!quiet || out_opt.is_none()) {
-        let sum = &outcome.descriptor["summary"];
-        let dur_s = outcome.descriptor["window"]["actual_duration_seconds"]
+    let status = outcome.descriptor["status"].as_str().unwrap_or("");
+    if quiet {
+        if let Some(ref out) = out_opt {
+            println!(
+                "{BRAND} L1 · {status} · {}",
+                out.join("execution.json").display()
+            );
+        } else {
+            println!("{BRAND} L1 · {status} · terminal");
+        }
+    } else {
+        let use_color = std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
+        let card = format_quick_terminal_report(
+            &outcome.descriptor,
+            &method_upper,
+            &display_url,
+            &proto_lower,
+            args.duration as f64,
+            out_opt.as_deref(),
+            lang,
+            use_color,
+        );
+        print!("{card}");
+    }
+    outcome.exit_code
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_quick_terminal_report(
+    descriptor: &Value,
+    method: &str,
+    url: &str,
+    protocol: &str,
+    planned_dur_s: f64,
+    out_dir: Option<&Path>,
+    lang: Lang,
+    use_color: bool,
+) -> String {
+    use crate::i18n;
+    use std::fmt::Write as _;
+
+    let status = descriptor["status"].as_str().unwrap_or("unknown");
+    let (status_lbl, status_ansi) = match status {
+        "passed" => (i18n::quick_term("passed", lang), "\x1b[1;32m"),
+        "stopped" => (i18n::quick_term("stopped", lang), "\x1b[1;33m"),
+        "dry-run" => (i18n::quick_term("dry_run", lang), "\x1b[1;36m"),
+        _ => (i18n::quick_term("failed", lang), "\x1b[1;31m"),
+    };
+    let proto_badge = match protocol {
+        "http1" => "HTTP/1.1",
+        "http2" => "HTTP/2",
+        "http3" => "HTTP/3",
+        "sse" => "SSE",
+        "websocket" => "WebSocket",
+        other => other,
+    };
+    let (bold, dim, reset, st_col) = if use_color {
+        ("\x1b[1m", "\x1b[2m", "\x1b[0m", status_ansi)
+    } else {
+        ("", "", "", "")
+    };
+    let rule = "─".repeat(64);
+    let label_pad = |key: &str| -> String {
+        let lbl = i18n::quick_term(key, lang);
+        // CJK chars occupy ~2 terminal cells; compute approximate display width for crisp alignment.
+        let width: usize = lbl.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+        let pad = 12usize.saturating_sub(width);
+        format!("{lbl}{}", " ".repeat(pad))
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{bold}{}{reset} · {st_col}{status_lbl}{reset}  {dim}[{proto_badge}]{reset}",
+        i18n::quick_term("title", lang)
+    );
+    let _ = writeln!(out, "{dim}{rule}{reset}");
+    let _ = writeln!(out, "  {dim}{}{reset}{method} {url}", label_pad("target"));
+
+    if status != "dry-run" {
+        let sum = &descriptor["summary"];
+        let dur_s = descriptor["window"]["actual_duration_seconds"]
             .as_f64()
-            .unwrap_or(args.duration as f64)
+            .unwrap_or(planned_dur_s)
             .max(0.001);
         let reqs = sum["actual_requests"].as_u64().unwrap_or(0);
         let failed = sum["http_failed_requests"].as_u64().unwrap_or(0);
         let biz_ok = sum["business_ok_requests"].as_u64().unwrap_or(0);
-        let p50 = sum["latency_ms"]["p50"].as_f64().unwrap_or(0.0);
-        let p95 = sum["latency_ms"]["p95"].as_f64().unwrap_or(0.0);
-        let p99 = sum["latency_ms"]["p99"].as_f64().unwrap_or(0.0);
+        let peak_vus = sum["peak_vus"].as_u64();
         let rps = reqs as f64 / dur_s;
         let err_pct = if reqs > 0 {
             (failed as f64 / reqs as f64) * 100.0
@@ -1133,40 +1212,116 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         } else {
             0.0
         };
-        let summary_line = format!(
-            "[lc quick] {reqs} reqs in {dur_s:.1}s ({rps:.1} rps) | P50 {p50:.1}ms · P95 {p95:.1}ms · P99 {p99:.1}ms | err {err_pct:.2}% | ok {ok_pct:.1}%"
+        let _ = writeln!(
+            out,
+            "  {dim}{}{reset}{}",
+            label_pad("throughput"),
+            i18n::quick_term_throughput(reqs, dur_s, rps, peak_vus, lang)
         );
-        if out_opt.is_none() {
-            println!("{summary_line}");
-            if let Some(sse) = sum.get("sse_metrics").filter(|v| v.is_object()) {
-                let evs = sse["events_total"].as_u64().unwrap_or(0);
-                let ttft50 = sse["ttft_ms"]["p50"].as_f64().unwrap_or(0.0);
-                let ttft95 = sse["ttft_ms"]["p95"].as_f64().unwrap_or(0.0);
-                println!("[lc sse] events {evs} | TTFT P50 {ttft50:.1}ms · P95 {ttft95:.1}ms");
+        let _ = writeln!(
+            out,
+            "  {dim}{}{reset}{}",
+            label_pad("result"),
+            i18n::quick_term_result(ok_pct, biz_ok, reqs, err_pct, failed, lang)
+        );
+        if reqs > 0 {
+            let lat = &sum["latency_ms"];
+            let p50 = lat["p50"].as_f64().unwrap_or(0.0);
+            let p95 = lat["p95"].as_f64().unwrap_or(0.0);
+            let p99 = lat["p99"].as_f64().unwrap_or(0.0);
+            let max = lat["max"].as_f64().unwrap_or(0.0);
+            let _ = writeln!(
+                out,
+                "  {dim}{}{reset}{}",
+                label_pad("latency"),
+                i18n::quick_term_latency(p50, p95, p99, max, lang)
+            );
+            let tb = &sum["timing_breakdown_ms"];
+            if tb.is_object() {
+                let conn = tb["connecting"]["p95"].as_f64().unwrap_or(0.0);
+                let tls = tb["tls_handshaking"]["p95"].as_f64().unwrap_or(0.0);
+                let wait = tb["waiting"]["p95"].as_f64().unwrap_or(0.0);
+                let recv = tb["receiving"]["p95"].as_f64().unwrap_or(0.0);
+                let _ = writeln!(
+                    out,
+                    "  {dim}{}{reset}{}",
+                    label_pad("phases"),
+                    i18n::quick_term_phases(conn, tls, wait, recv, lang)
+                );
             }
-            if let Some(ws) = sum.get("websocket_metrics").filter(|v| v.is_object()) {
-                let recv = ws["messages_received"].as_u64().unwrap_or(0);
-                let rtt50 = ws["rtt_ms"]["p50"].as_f64().unwrap_or(0.0);
-                let rtt95 = ws["rtt_ms"]["p95"].as_f64().unwrap_or(0.0);
-                println!("[lc ws] replies {recv} | RTT P50 {rtt50:.1}ms · P95 {rtt95:.1}ms");
-            }
-        } else {
-            eprintln!("{summary_line}");
         }
-        if !quiet {
-            print_error_breakdown_summary(sum);
+        if let Some(wu) = descriptor.get("warmup").filter(|v| v.is_object()) {
+            let conv = wu["converged"].as_bool().unwrap_or(false);
+            let act = wu["actual_seconds"].as_f64().unwrap_or(0.0);
+            let wreqs = wu["warmup_requests"].as_u64().unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "  {dim}{}{reset}{}",
+                label_pad("warmup"),
+                i18n::quick_term_warmup(conv, act, wreqs, lang)
+            );
+        }
+        if let Some(sse) = sum.get("sse_metrics").filter(|v| v.is_object()) {
+            let evs = sse["events_total"].as_u64().unwrap_or(0);
+            let avg = sse["avg_events_per_stream"].as_f64().unwrap_or(0.0);
+            let ttft50 = sse["ttft_ms"]["p50"].as_f64().unwrap_or(0.0);
+            let ttft95 = sse["ttft_ms"]["p95"].as_f64().unwrap_or(0.0);
+            let _ = writeln!(
+                out,
+                "  {dim}{}{reset}{}",
+                label_pad("sse"),
+                i18n::quick_term_sse(evs, avg, ttft50, ttft95, lang)
+            );
+        }
+        if let Some(ws) = sum.get("websocket_metrics").filter(|v| v.is_object()) {
+            let recv = ws["messages_received"].as_u64().unwrap_or(0);
+            let comp_pct = ws["connection_completion_rate"].as_f64().unwrap_or(0.0) * 100.0;
+            let rtt50 = ws["rtt_ms"]["p50"].as_f64().unwrap_or(0.0);
+            let rtt95 = ws["rtt_ms"]["p95"].as_f64().unwrap_or(0.0);
+            let _ = writeln!(
+                out,
+                "  {dim}{}{reset}{}",
+                label_pad("ws"),
+                i18n::quick_term_ws(recv, comp_pct, rtt50, rtt95, lang)
+            );
+        }
+        if status != "passed" {
+            if let Some(reason) = descriptor
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .filter(|r| !r.is_empty() && *r != "process_exit")
+            {
+                let _ = writeln!(out, "  {dim}{}{reset}{reason}", label_pad("stop_reason"));
+            }
+        }
+        if let Some(arr) = sum.get("error_breakdown").and_then(|v| v.as_array()) {
+            for (idx, item) in arr.iter().take(3).enumerate() {
+                let code = item["code"].as_str().unwrap_or("error");
+                let count = item["count"].as_u64().unwrap_or(0);
+                let sample = item["sample"].as_str().unwrap_or("");
+                let prefix = if idx == 0 {
+                    label_pad("errors")
+                } else {
+                    " ".repeat(12)
+                };
+                if sample.is_empty() {
+                    let _ = writeln!(out, "  {dim}{prefix}{reset}{code} x{count}");
+                } else {
+                    let _ = writeln!(out, "  {dim}{prefix}{reset}{code} x{count}: {sample}");
+                }
+            }
         }
     }
-    let status = outcome.descriptor["status"].as_str().unwrap_or("");
-    if let Some(ref out) = out_opt {
-        println!(
-            "{BRAND} L1 · {status} · {}",
-            out.join("execution.json").display()
+    if let Some(dir) = out_dir {
+        let _ = writeln!(
+            out,
+            "  {dim}{}{reset}{}",
+            label_pad("artifacts"),
+            dir.join("execution.json").display()
         );
-    } else {
-        println!("{BRAND} L1 · {status} · terminal");
     }
-    outcome.exit_code
+    let _ = writeln!(out, "{dim}{rule}{reset}");
+    out
 }
 
 fn print_error_breakdown_summary(summary: &Value) {

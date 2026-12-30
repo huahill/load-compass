@@ -3683,6 +3683,106 @@ pub fn rpt_cold_start_notice_html(open_ms: f64, steady_ms: f64, ratio: f64, lang
     }
 }
 
+pub fn quick_term(key: &str, lang: Lang) -> &'static str {
+    match key {
+        "title" => lang.t("LoadCompass Quick", "LoadCompass 快速探测"),
+        "passed" => lang.t("PASS", "通过"),
+        "stopped" => lang.t("STOPPED", "已停测"),
+        "failed" => lang.t("FAIL", "失败"),
+        "dry_run" => lang.t("DRY-RUN", "演练"),
+        "target" => lang.t("Target", "目标"),
+        "throughput" => lang.t("Throughput", "吞吐"),
+        "result" => lang.t("Result", "结果"),
+        "latency" => lang.t("Latency", "延迟"),
+        "phases" => lang.t("Phases P95", "阶段 P95"),
+        "warmup" => lang.t("Warmup", "预热"),
+        "sse" => lang.t("SSE", "SSE 流"),
+        "ws" => lang.t("WebSocket", "WebSocket"),
+        "errors" => lang.t("Errors", "错误"),
+        "artifacts" => lang.t("Artifacts", "产物目录"),
+        "stop_reason" => lang.t("Stop Guard", "停测原因"),
+        _ => "",
+    }
+}
+
+pub fn quick_term_throughput(
+    reqs: u64,
+    dur_s: f64,
+    rps: f64,
+    peak_vus: Option<u64>,
+    lang: Lang,
+) -> String {
+    match (lang, peak_vus) {
+        (Lang::En, Some(v)) => {
+            format!("{reqs} reqs in {dur_s:.1}s ({rps:.1} req/s · peak {v} VUs)")
+        }
+        (Lang::En, None) => format!("{reqs} reqs in {dur_s:.1}s ({rps:.1} req/s)"),
+        (Lang::Zh, Some(v)) => {
+            format!("{reqs} 次请求 · 耗时 {dur_s:.1}s · {rps:.1} req/s · 并发峰值 {v}")
+        }
+        (Lang::Zh, None) => format!("{reqs} 次请求 · 耗时 {dur_s:.1}s · {rps:.1} req/s"),
+    }
+}
+
+pub fn quick_term_result(
+    ok_pct: f64,
+    biz_ok: u64,
+    reqs: u64,
+    err_pct: f64,
+    failed: u64,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => {
+            format!("Biz OK {ok_pct:.1}% ({biz_ok}/{reqs}) · HTTP Error {err_pct:.2}% ({failed})")
+        }
+        Lang::Zh => {
+            format!("业务通过 {ok_pct:.1}% ({biz_ok}/{reqs}) · HTTP 失败 {err_pct:.2}% ({failed})")
+        }
+    }
+}
+
+pub fn quick_term_latency(p50: f64, p95: f64, p99: f64, max: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("P50 {p50:.1}ms · P95 {p95:.1}ms · P99 {p99:.1}ms · Max {max:.1}ms"),
+        Lang::Zh => format!("P50 {p50:.1}ms · P95 {p95:.1}ms · P99 {p99:.1}ms · 最大 {max:.1}ms"),
+    }
+}
+
+pub fn quick_term_phases(conn: f64, tls: f64, wait: f64, recv: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "connect {conn:.1}ms · tls {tls:.1}ms · wait(TTFB) {wait:.1}ms · recv {recv:.1}ms"
+        ),
+        Lang::Zh => {
+            format!("建连 {conn:.1}ms · TLS {tls:.1}ms · 等待(TTFB) {wait:.1}ms · 接收 {recv:.1}ms")
+        }
+    }
+}
+
+pub fn quick_term_warmup(converged: bool, actual_s: f64, reqs: u64, lang: Lang) -> String {
+    match (lang, converged) {
+        (Lang::En, true) => format!("converged in {actual_s:.1}s ({reqs} warmup reqs excluded)"),
+        (Lang::En, false) => format!("cap reached at {actual_s:.1}s ({reqs} warmup reqs excluded)"),
+        (Lang::Zh, true) => format!("{actual_s:.1}s 自动收敛（已剔除 {reqs} 次预热请求）"),
+        (Lang::Zh, false) => format!("达上限 {actual_s:.1}s 切入采样（已剔除 {reqs} 次预热请求）"),
+    }
+}
+
+pub fn quick_term_sse(events: u64, avg: f64, ttft50: f64, ttft95: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{events} events ({avg:.1}/stream) · TTFT P50 {ttft50:.1}ms · P95 {ttft95:.1}ms"),
+        Lang::Zh => format!("共 {events} 条事件（均 {avg:.1}/流）· 首事件 TTFT P50 {ttft50:.1}ms · P95 {ttft95:.1}ms"),
+    }
+}
+
+pub fn quick_term_ws(recv: u64, comp_pct: f64, rtt50: f64, rtt95: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{recv} replies ({comp_pct:.1}% completed) · RTT P50 {rtt50:.1}ms · P95 {rtt95:.1}ms"),
+        Lang::Zh => format!("收到 {recv} 条回复（完成率 {comp_pct:.1}%）· 往返 RTT P50 {rtt50:.1}ms · P95 {rtt95:.1}ms"),
+    }
+}
+
 pub fn rpt_bystep_heading(sel_note: &str, count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("<h2>Per-Endpoint Traffic &amp; Latency Breakdown <small>{sel_note} · {count} endpoints</small></h2>"),
