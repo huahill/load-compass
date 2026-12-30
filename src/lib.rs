@@ -10,4 +10,5 @@ pub mod planning;
 pub mod prometheus;
 pub mod regression;
 pub mod report;
+pub mod signal_profiles;
 pub mod tracing;

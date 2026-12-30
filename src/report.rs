@@ -1160,6 +1160,51 @@ fn render_app_subchecks(
                     lang,
                 ));
             }
+            for (ptr, kind) in [
+                ("/metrics/middleware_engines", "middleware"),
+                ("/metrics/gateway_engines", "gateway"),
+            ] {
+                if let Some(profs) = dep.pointer(ptr).and_then(|v| v.as_array()) {
+                    for prof in profs {
+                        let eng_esc = escape_html(
+                            prof.get("engine").and_then(|v| v.as_str()).unwrap_or(kind),
+                        );
+                        let degraded = prof["degraded"].as_bool().unwrap_or(false);
+                        let summary_parts: Vec<String> = prof["signals"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|s| !degraded || s["breached"].as_bool() == Some(true))
+                                    .take(4)
+                                    .map(|s| {
+                                        let lbl = s["label"]
+                                            .as_str()
+                                            .or_else(|| s["name"].as_str())
+                                            .unwrap_or("signal");
+                                        format!(
+                                            "{lbl} {}",
+                                            crate::signal_profiles::format_signal_value(s)
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let summary_esc = escape_html(&if summary_parts.is_empty() {
+                            i18n::na_label(lang).to_string()
+                        } else {
+                            summary_parts.join(" · ")
+                        });
+                        items.push(i18n::rpt_signal_profile_li(
+                            kind,
+                            &name_esc,
+                            &eng_esc,
+                            &summary_esc,
+                            degraded,
+                            lang,
+                        ));
+                    }
+                }
+            }
         }
     }
     if items.is_empty() {

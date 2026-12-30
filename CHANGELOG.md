@@ -8,7 +8,7 @@ This file records notable changes to LoadCompass. It follows
 
 ### Added
 
-- Zero-credential cache and message queue engine diagnostics (`M3.1`): `lc collect` auto-discovers Deployment-scoped Redis (`redis_exporter`) and Kafka / RabbitMQ / RocketMQ exporter telemetry (hit ratio, evictions, memory/fragmentation, blocked clients, consumer lag peak & load-window growth, partition/queue skew, unacked/broker issues), and `lc diagnose` / `lc report` attribute real bottlenecks via `CACHE_ENGINE_BOTTLENECK` and `MQ_ENGINE_BOTTLENECK` hypotheses, tuning cards, and EN/ZH HTML subchecks while preserving mock-dependency safeguards.
+- Zero-credential cache and message queue engine diagnostics (`M3.1`) plus a unified environment-agnostic declarative signal profile engine (`lc collect --signal-profile <file.json>` supporting `kind: "middleware" | "runtime" | "gateway"`): built-in coverage now includes Redis (`redis_exporter`), Kafka / RabbitMQ / RocketMQ, Elasticsearch / OpenSearch, MongoDB, Memcached, NGINX Ingress, and Envoy, with strict `{{scope}}` / zero-credential validation, `CACHE_ENGINE_BOTTLENECK`, `MQ_ENGINE_BOTTLENECK`, `MIDDLEWARE_ENGINE_BOTTLENECK`, and `GATEWAY_ENGINE_BOTTLENECK` hypotheses, tuning cards, and safe EN/ZH HTML subchecks.
 
 ## [0.1.0] - 2026-12-30
 

@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "kind": "middleware",
+  "engine": "clickhouse",
+  "category": "olap",
+  "deployment_hints": ["clickhouse", "ch"],
+  "detect_metrics": ["ClickHouseMetrics_Query", "ClickHouseMetrics_MemoryTracking"],
+  "advice": "Inspect ClickHouse active query concurrency, merge backlog, memory tracker usage, and ORDER BY primary key pruning before scaling query clients.",
+  "typical_knobs": "max_concurrent_queries, max_memory_usage, MergeTree ORDER BY / PARTITION BY keys, and materialized views",
+  "signals": [
+    {
+      "name": "active_queries",
+      "label": "Active queries",
+      "unit": "count",
+      "promql": "sum(ClickHouseMetrics_Query{{{scope}}}{{member_filter}})",
+      "required_metrics": ["ClickHouseMetrics_Query"],
+      "aggregation": "peak",
+      "threshold": {
+        "op": "gte",
+        "value": 80.0
+      },
+      "clamp01": false
+    },
+    {
+      "name": "memory_tracking_bytes",
+      "label": "Memory tracked",
+      "unit": "bytes",
+      "promql": "sum(ClickHouseMetrics_MemoryTracking{{{scope}}}{{member_filter}})",
+      "required_metrics": ["ClickHouseMetrics_MemoryTracking"],
+      "aggregation": "peak",
+      "threshold": null,
+      "clamp01": false
+    }
+  ]
+}

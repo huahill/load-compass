@@ -108,6 +108,7 @@ fn l0_collect_with_mock_k8s_and_prometheus_multi_standard_adapters() {
         service: None,
         qps_counter: None,
         backlog_gauge: None,
+        signal_profiles: Vec::new(),
     };
 
     let mock_get = |_a: &CollectArgs,
@@ -3638,6 +3639,7 @@ fn collect_auto_filters_sidecars_headless_prometheus_and_short_window_sampling()
         service: None,
         qps_counter: None,
         backlog_gauge: None,
+        signal_profiles: Vec::new(),
     };
     let (cfg, raw) = collect_with(&args, mock_get).expect("auto-filtered collect succeeds");
     assert_eq!(cfg["container"], "order-api");
@@ -5105,4 +5107,183 @@ fn cache_and_mq_engine_diagnostics_detects_redis_kafka_rabbitmq_rocketmq_bottlen
         .iter()
         .any(|h| h["code"] == "CACHE_ENGINE_BOTTLENECK"));
     assert!(!ok_hyps.iter().any(|h| h["code"] == "MQ_ENGINE_BOTTLENECK"));
+}
+
+#[test]
+fn declarative_signal_profiles_support_es_gateway_custom_json_and_escape_html() {
+    let tmp = TempDir::new("signal-profiles-e2e");
+    let base_dir = repo_root().join("examples/l1.4-synthetic");
+    let exec_doc = read_json_file(&base_dir.join("execution.json"));
+    let start_ts = exec_doc["window"]["started_unix"].as_i64().unwrap();
+
+    // 1. Repository example custom signal profile passes strict offline validation
+    let example_prof = loadcompass::signal_profiles::load_signal_profile(
+        &repo_root().join("examples/signal-profile.example.json"),
+    )
+    .expect("examples/signal-profile.example.json must validate");
+    assert_eq!(example_prof.engine, "clickhouse");
+
+    // 2. CLI `lc collect --signal-profile` rejects unscoped PromQL offline before any network call
+    let bad_prof = tmp.path().join("bad-profile.json");
+    write_json_file(
+        &bad_prof,
+        &json!({
+            "schema": 1,
+            "kind": "middleware",
+            "engine": "unsafe-mw",
+            "category": "custom",
+            "signals": [{
+                "name": "q",
+                "label": "Queries",
+                "unit": "count",
+                "promql": "sum(unscoped_metric_total)"
+            }]
+        }),
+    );
+    let fake_kube = tmp.path().join("kube.yml");
+    fs::write(&fake_kube, "apiVersion: v1\nkind: Config\n").unwrap();
+    let bad_out = tmp.path().join("collect-bad-prof");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "collect",
+            "--kubeconfig",
+            fake_kube.to_str().unwrap(),
+            "--environment",
+            "staging",
+            "--namespace",
+            "app",
+            "--minutes",
+            "5",
+            "--signal-profile",
+            bad_prof.to_str().unwrap(),
+            "--out",
+            bad_out.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    // 3. Target service with gateway bottleneck + ES & custom middleware bottlenecks (including XSS payload escaping check)
+    let svc_doc = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "bbbb1111111111111111111111111111",
+        "source": "prometheus-live",
+        "target": exec_doc["target"],
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 2048.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.2, 0.7, 0.75, 0.7, 0.65, 0.3, 0.2, 0.2]},
+            "memory": {"values": [400.0, 460.0, 470.0, 465.0, 460.0, 450.0, 440.0, 440.0]}
+        },
+        "diagnostics": {
+            "gateway_engines": [{
+                "kind": "gateway",
+                "engine": "envoy",
+                "category": "gateway",
+                "advice": "Raise max_pending_requests or relieve upstream.",
+                "typical_knobs": "Envoy circuit_breakers",
+                "signals": [{
+                    "name": "upstream_overflow_per_sec",
+                    "label": "Circuit-breaker overflow",
+                    "unit": "/s",
+                    "aggregation": "peak",
+                    "threshold": {"op": "gte", "value": 1.0},
+                    "values": [0.0, 4.0, 12.5, 9.0, 5.0, 0.0, 0.0, 0.0]
+                }]
+            }]
+        }
+    });
+    let svc_path = tmp.path().join("svc-gw.json");
+    write_json_file(&svc_path, &svc_doc);
+
+    let es_dep = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "bbbb2222222222222222222222222222",
+        "source": "prometheus-live",
+        "target": {"service": "search-es", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 4096.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.2, 1.2, 1.4, 1.3, 1.1, 0.3, 0.2, 0.2]},
+            "memory": {"values": [1200.0, 1600.0, 1650.0, 1620.0, 1600.0, 1500.0, 1450.0, 1400.0]}
+        },
+        "diagnostics": {
+            "middleware_engines": [{
+                "kind": "middleware",
+                "engine": "elasticsearch",
+                "category": "search",
+                "advice": "Tune ES bulk/search queues.",
+                "typical_knobs": "Shard count & heap",
+                "signals": [
+                    {
+                        "name": "thread_pool_rejected_per_sec",
+                        "label": "Rejected <script>x</script>",
+                        "unit": "/s",
+                        "aggregation": "peak",
+                        "threshold": {"op": "gte", "value": 1.0},
+                        "values": [0.0, 3.0, 9.5, 7.0, 4.0, 0.0, 0.0, 0.0]
+                    },
+                    {
+                        "name": "jvm_heap_used_ratio",
+                        "label": "JVM heap",
+                        "unit": "ratio",
+                        "aggregation": "peak",
+                        "threshold": {"op": "gte", "value": 0.85},
+                        "values": [0.60, 0.88, 0.92, 0.90, 0.87, 0.65, 0.62, 0.60]
+                    }
+                ]
+            }]
+        }
+    });
+    let es_path = tmp.path().join("dep-es.json");
+    write_json_file(&es_path, &es_dep);
+
+    let diag_dir = tmp.path().join("diag-sp");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_path.to_str().unwrap(),
+        "--dep-service",
+        &format!("es:search={}", es_path.to_str().unwrap()),
+        "--out",
+        diag_dir.to_str().unwrap(),
+    ]);
+    let diag = read_json_file(&diag_dir.join("diagnosis.json"));
+    let hyps = diag["hypotheses"].as_array().unwrap();
+    assert!(hyps
+        .iter()
+        .any(|h| h["code"] == "MIDDLEWARE_ENGINE_BOTTLENECK"));
+    assert!(hyps
+        .iter()
+        .any(|h| h["code"] == "GATEWAY_ENGINE_BOTTLENECK"));
+    let levers = diag["tuning_recommendations"].as_array().unwrap();
+    assert!(levers.iter().any(|l| l["category"] == "middleware_engine"));
+    assert!(levers
+        .iter()
+        .any(|l| l["category"] == "gateway_and_timeout"));
+
+    let html_en =
+        loadcompass::report::render_diagnosis_lang(&diag, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_en);
+    assert!(html_en.contains("elasticsearch"));
+    assert!(!html_en.contains("<script>x</script>"));
+    assert!(!html_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let html_zh =
+        loadcompass::report::render_diagnosis_lang(&diag, None, loadcompass::i18n::Lang::Zh);
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("中间件引擎"));
 }

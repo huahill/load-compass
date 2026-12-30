@@ -109,6 +109,9 @@ struct CollectCmdArgs {
     /// Backlog gauge metric name
     #[arg(long = "backlog-gauge")]
     backlog_gauge: Option<String>,
+    /// Repeatable declarative JSON signal profile (kind: middleware | runtime | gateway)
+    #[arg(long = "signal-profile")]
+    signal_profiles: Vec<PathBuf>,
     /// New output directory (refuses existing paths)
     #[arg(long)]
     out: PathBuf,
@@ -732,6 +735,7 @@ fn cmd_collect(args: CollectCmdArgs, lang: Lang) -> u8 {
         service: args.service,
         qps_counter: args.qps_counter,
         backlog_gauge: args.backlog_gauge,
+        signal_profiles: args.signal_profiles,
     };
     let (cfg, raw) = match cluster::collect(&cargs) {
         Ok(pair) => pair,
@@ -1165,6 +1169,7 @@ fn cmd_discover(args: DiscoverCmdArgs, lang: Lang, show_progress: bool) -> u8 {
             service: None,
             qps_counter: None,
             backlog_gauge: None,
+            signal_profiles: Vec::new(),
         };
         let (proxy_base, meta_ctr, cpu_lim, mem_lim, reps) = if args.dry_run {
             (

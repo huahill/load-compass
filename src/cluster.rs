@@ -31,6 +31,7 @@ pub struct CollectArgs {
     pub service: Option<String>,
     pub qps_counter: Option<String>,
     pub backlog_gauge: Option<String>,
+    pub signal_profiles: Vec<PathBuf>,
 }
 
 pub fn preflight(args: &CollectArgs) -> Result<()> {
@@ -67,6 +68,9 @@ pub fn preflight(args: &CollectArgs) -> Result<()> {
     }
     if let Some(ctx) = &args.context {
         require(!ctx.trim().is_empty(), "context must not be empty")?;
+    }
+    for prof_path in &args.signal_profiles {
+        crate::signal_profiles::load_signal_profile(prof_path)?;
     }
     require(
         !(args.days.is_some() && args.minutes.is_some()),

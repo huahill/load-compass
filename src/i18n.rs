@@ -408,6 +408,14 @@ pub fn hyp_label(c: &str, lang: Lang) -> &str {
             "Message Queue Bottleneck (Consumer Lag / Partition Skew / Unacked Backlog)",
             "消息队列内部瓶颈（消费积压增长 / 分区倾斜 / 未确认堆积）",
         ),
+        "MIDDLEWARE_ENGINE_BOTTLENECK" => lang.t(
+            "Middleware Engine Bottleneck (Search / NoSQL / Cache / Custom Exporter)",
+            "中间件引擎内部瓶颈（搜索 / NoSQL / 缓存 / 自定义画像）",
+        ),
+        "GATEWAY_ENGINE_BOTTLENECK" => lang.t(
+            "Gateway / Ingress Engine Bottleneck (5xx / 429 Rate Limit / Overflow)",
+            "网关 / Ingress 引擎瓶颈（5xx / 429 限流 / 连接池溢出）",
+        ),
         "DEPENDENCY_BOTTLENECK" => {
             lang.t("Downstream Dependency Degradation", "下游依赖异常/慢响应")
         }
@@ -498,6 +506,14 @@ pub fn hyp_next_step(c: &str, lang: Lang) -> Option<&'static str> {
         "MQ_ENGINE_BOTTLENECK" => Some(lang.t(
             "Inspect consumer concurrency/prefetch, hot partition/queue key skew, slow message handlers, and broker replication or redelivery storms until consumer lag stops growing under load.",
             "优先排查消费者并发度与 prefetch、热点分区/队列路由倾斜、单条消费慢处理及 Broker 副本/重投递异常，确保压测窗内消费积压不再上涨。",
+        )),
+        "MIDDLEWARE_ENGINE_BOTTLENECK" => Some(lang.t(
+            "Inspect the saturated middleware engine signals (thread-pool rejections, heap/memory pressure, lock queues, evictions, or query latency) before scaling upstream application Pods.",
+            "优先排查受限中间件的内部引擎指标（线程池拒绝、堆/内存压力、锁队列、键驱逐或查询耗时），解除中间件瓶颈后再评估应用扩容。",
+        )),
+        "GATEWAY_ENGINE_BOTTLENECK" => Some(lang.t(
+            "Inspect Ingress/API gateway rate-limit policies (429), upstream circuit-breaker limits, keep-alive pools, and upstream 5xx timeouts before blaming application code.",
+            "优先核查 Ingress / API 网关限流策略（429）、上游熔断与连接池上限（overflow）、Keep-Alive 复用与上游超时配置，再排查应用内部逻辑。",
         )),
         "DEPENDENCY_BOTTLENECK" => Some(lang.t(
             "Correlate dependency logs, slow queries, and saturation during latency/error spike buckets.",
@@ -1056,6 +1072,14 @@ pub fn hyp_summary(code: &str, lang: Lang) -> &'static str {
         "MQ_ENGINE_BOTTLENECK" => lang.t(
             "Message queue telemetry showed growing consumer lag, hot partition/queue skew, elevated unacked messages, or broker replication/retry pressure during load.",
             "消息队列在主窗内出现消费积压持续增长、分区/队列倾斜、未确认消息堆积或 Broker 副本/重投递异常，成为异步处理主瓶颈。",
+        ),
+        "MIDDLEWARE_ENGINE_BOTTLENECK" => lang.t(
+            "Middleware engine profile signals breached saturation thresholds during the load window.",
+            "中间件引擎画像指标在主窗内触发饱和阈值，成为系统主要性能瓶颈。",
+        ),
+        "GATEWAY_ENGINE_BOTTLENECK" => lang.t(
+            "Gateway / Ingress telemetry showed upstream 5xx errors, 429 rate-limit rejections, or circuit-breaker/queue overflow during load.",
+            "网关 / Ingress 指标在主窗内出现上游 5xx、429 限流拒绝或连接池/熔断溢出，直接截断或拖慢请求。",
         ),
         "DEPENDENCY_BOTTLENECK" => lang.t(
             "Downstream dependencies showed elevated errors, latency spikes, or saturation during load.",
@@ -2104,6 +2128,7 @@ pub fn tuning_category_label(cat: &str, lang: Lang) -> &'static str {
         "database_engine" => lang.t("Database Engine & Query Plans", "数据库引擎与 SQL 执行计划"),
         "cache_engine" => lang.t("Cache Engine & Hit Efficiency", "缓存引擎与命中效率"),
         "mq_engine" => lang.t("Message Queue & Consumer Lag", "消息队列与消费积压"),
+        "middleware_engine" => lang.t("Middleware Engine Signals", "中间件引擎内部指标"),
         "runtime_and_quota" => lang.t("Container Quota & Runtime", "容器配额与运行时"),
         _ => lang.t("Mechanism Tuning", "机制调优"),
     }
@@ -2163,6 +2188,10 @@ pub fn tuning_knobs(kind: &str, lang: Lang) -> &'static str {
         "mq_engine_tuning" => lang.t(
             "Consumer group concurrency & prefetch/batch size, partition/queue sharding keys to eliminate skew, handler latency/downstream DB bottlenecks, and broker ISR / retry backoff settings",
             "消费组并发度与 prefetch / 批量拉取大小、分区/队列路由键打散防倾斜、单条消费下游耗时治理以及 Broker 副本同步（ISR）与重试退避策略",
+        ),
+        "middleware_engine_tuning" => lang.t(
+            "Middleware thread-pool/queue limits, heap/cache sizing, shard/index routing, eviction policies, and client connection pool bounds",
+            "中间件线程池与队列上限、堆/缓存内存配额、分片/索引路由、淘汰策略及客户端连接池配比",
         ),
         "jvm_gc_tuning" => lang.t(
             "Runtime heap sizing (-Xmx vs container memory limit), GC algorithm / max pause target, and object allocation rate",
@@ -2858,6 +2887,117 @@ pub fn rpt_dep_mq_engine_li(d: &DepMqEngineSubcheck<'_>, lang: Lang) -> String {
         (false, Lang::Zh) => format!(
             r#"<li class="sub-ok">✓ 消息队列 <code>{}</code>（{}）健康（{}）</li>"#,
             d.name_esc, d.engine_esc, summary
+        ),
+    }
+}
+
+pub fn hyp_signal_profile_summary(kind: &str, issues: &[serde_json::Value], lang: Lang) -> String {
+    let parts: Vec<String> = issues
+        .iter()
+        .map(|iss| {
+            let name = iss["name"].as_str().unwrap_or(kind);
+            let eng = iss["engine"].as_str().unwrap_or(kind);
+            let sigs: Vec<String> = iss["signals"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|s| s["breached"].as_bool() == Some(true))
+                        .map(|s| {
+                            let lbl = s["label"]
+                                .as_str()
+                                .or_else(|| s["name"].as_str())
+                                .unwrap_or("signal");
+                            format!("{lbl} {}", crate::signal_profiles::format_signal_value(s))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if sigs.is_empty() {
+                format!("{name} ({eng})")
+            } else {
+                format!("{name} ({eng}: {})", sigs.join(" · "))
+            }
+        })
+        .collect();
+    let joined = parts.join(list_sep(lang));
+    let first_advice = issues
+        .iter()
+        .filter_map(|iss| iss["advice"].as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty());
+    match (kind, first_advice, lang) {
+        ("gateway", Some(adv), Lang::En) => format!(
+            "Gateway / Ingress telemetry detected bottlenecks during load: {joined}. {adv}"
+        ),
+        ("gateway", Some(adv), Lang::Zh) => format!(
+            "网关 / Ingress 引擎在主窗内检出瓶颈：{joined}。建议参考：{adv}"
+        ),
+        ("gateway", None, Lang::En) => format!(
+            "Gateway / Ingress telemetry detected bottlenecks during load: {joined}. Inspect rate-limit rules, circuit-breaker overflow, and upstream timeouts before scaling backend Pods."
+        ),
+        ("gateway", None, Lang::Zh) => format!(
+            "网关 / Ingress 引擎在主窗内检出瓶颈：{joined}。请优先核查限流规则、上游连接池/熔断溢出与超时配置。"
+        ),
+        (_, Some(adv), Lang::En) => format!(
+            "Middleware engine telemetry detected internal bottlenecks during load: {joined}. {adv}"
+        ),
+        (_, Some(adv), Lang::Zh) => format!(
+            "中间件引擎指标在主窗内检出内部瓶颈：{joined}。建议参考：{adv}"
+        ),
+        (_, None, Lang::En) => format!(
+            "Middleware engine telemetry detected internal bottlenecks during load: {joined}. Inspect engine saturation signals before scaling application Pods."
+        ),
+        (_, None, Lang::Zh) => format!(
+            "中间件引擎指标在主窗内检出内部瓶颈：{joined}。请优先排查受限引擎内部指标，勿盲目扩容应用 Pod。"
+        ),
+    }
+}
+
+pub fn tuning_middleware_profile_guardrail(lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            "Confirm all breached middleware engine signals return within healthy thresholds under the same load tier before increasing upstream concurrency."
+                .into()
+        }
+        Lang::Zh => {
+            "先在同档负载下复测确认所有超阈中间件指标回落至健康区间，再考虑提升上游并发度。"
+                .into()
+        }
+    }
+}
+
+pub fn rpt_signal_profile_li(
+    kind: &str,
+    name_esc: &str,
+    engine_esc: &str,
+    summary_esc: &str,
+    degraded: bool,
+    lang: Lang,
+) -> String {
+    match (kind, degraded, lang) {
+        ("gateway", true, Lang::En) => format!(
+            r#"<li class="sub-bad">● Gateway <code>{name_esc}</code> ({engine_esc}) bottleneck: {summary_esc}</li>"#
+        ),
+        ("gateway", true, Lang::Zh) => format!(
+            r#"<li class="sub-bad">● 网关引擎 <code>{name_esc}</code>（{engine_esc}）瓶颈：{summary_esc}</li>"#
+        ),
+        ("gateway", false, Lang::En) => format!(
+            r#"<li class="sub-ok">✓ Gateway <code>{name_esc}</code> ({engine_esc}) healthy ({summary_esc})</li>"#
+        ),
+        ("gateway", false, Lang::Zh) => format!(
+            r#"<li class="sub-ok">✓ 网关引擎 <code>{name_esc}</code>（{engine_esc}）健康（{summary_esc}）</li>"#
+        ),
+        (_, true, Lang::En) => format!(
+            r#"<li class="sub-bad">● Middleware <code>{name_esc}</code> ({engine_esc}) bottleneck: {summary_esc}</li>"#
+        ),
+        (_, true, Lang::Zh) => format!(
+            r#"<li class="sub-bad">● 中间件引擎 <code>{name_esc}</code>（{engine_esc}）内部瓶颈：{summary_esc}</li>"#
+        ),
+        (_, false, Lang::En) => format!(
+            r#"<li class="sub-ok">✓ Middleware <code>{name_esc}</code> ({engine_esc}) healthy ({summary_esc})</li>"#
+        ),
+        (_, false, Lang::Zh) => format!(
+            r#"<li class="sub-ok">✓ 中间件引擎 <code>{name_esc}</code>（{engine_esc}）健康（{summary_esc}）</li>"#
         ),
     }
 }

@@ -745,6 +745,43 @@ where
         Value::Null
     };
 
+    let mut all_profiles = crate::signal_profiles::builtin_signal_profiles();
+    for prof_path in &args.signal_profiles {
+        if let Ok(custom) = crate::signal_profiles::load_signal_profile(prof_path) {
+            all_profiles.push(custom);
+        }
+    }
+
+    let middleware_engines = crate::signal_profiles::collect_profiles_of_kind(
+        crate::signal_profiles::SignalKind::Middleware,
+        &all_profiles,
+        &safe_range,
+        &discovered_metrics,
+        &args.namespace,
+        args.deployment.as_deref().unwrap_or(""),
+        scope,
+        &member_filter,
+        rate_window,
+        start,
+        end,
+        step,
+    );
+
+    let gateway_engines = crate::signal_profiles::collect_profiles_of_kind(
+        crate::signal_profiles::SignalKind::Gateway,
+        &all_profiles,
+        &safe_range,
+        &discovered_metrics,
+        &args.namespace,
+        args.deployment.as_deref().unwrap_or(""),
+        scope,
+        &member_filter,
+        rate_window,
+        start,
+        end,
+        step,
+    );
+
     json!({
         "cpu_throttling_ratio": cpu_throttling,
         "network_drops_per_second": network_drops,
@@ -759,6 +796,8 @@ where
         "db_engine": db_engine,
         "cache_engine": cache_engine,
         "mq_engine": mq_engine,
+        "middleware_engines": middleware_engines,
+        "gateway_engines": gateway_engines,
         "app_runtime": {
             "hikaricp_pending": hikari_pending,
             "hikaricp_active_ratio": hikari_active_ratio,

@@ -43,9 +43,15 @@ fn normalize_dep_kind(raw: &str) -> std::result::Result<&'static str, String> {
         "db" | "database" => Ok("db"),
         "cache" => Ok("cache"),
         "queue" | "mq" | "broker" => Ok("queue"),
+        "search" => Ok("search"),
+        "nosql" => Ok("nosql"),
+        "olap" => Ok("olap"),
+        "gateway" | "ingress" | "proxy" => Ok("gateway"),
+        "storage" => Ok("storage"),
+        "middleware" => Ok("middleware"),
         "downstream_http" | "http" | "service" | "rpc" => Ok("downstream_http"),
         other => Err(format!(
-            "unsupported dependency kind '{other}'; expected db, cache, queue, or downstream_http"
+            "unsupported dependency kind '{other}'; expected db, cache, queue, search, nosql, olap, gateway, storage, middleware, or downstream_http"
         )),
     }
 }
@@ -66,12 +72,17 @@ fn infer_dep_kind(name: &str) -> &'static str {
         || low.contains("postgres")
         || low.contains("pg")
         || low.contains("mariadb")
-        || low.contains("mongo")
         || low.contains("oracle")
         || low.contains("sql")
         || low.contains("db")
     {
         "db"
+    } else if low.contains("mongo") || low.contains("cassandra") || low.contains("scylla") {
+        "nosql"
+    } else if low.contains("elastic") || low.contains("opensearch") || low.contains("solr") {
+        "search"
+    } else if low.contains("clickhouse") || low.contains("doris") || low.contains("starrocks") {
+        "olap"
     } else if low.contains("redis")
         || low.contains("valkey")
         || low.contains("memcache")
@@ -89,6 +100,18 @@ fn infer_dep_kind(name: &str) -> &'static str {
         || low.contains("mq")
     {
         "queue"
+    } else if low.contains("envoy")
+        || low.contains("istio")
+        || low.contains("nginx")
+        || low.contains("traefik")
+        || low.contains("apisix")
+        || low.contains("kong")
+        || low.contains("gateway")
+        || low.contains("ingress")
+    {
+        "gateway"
+    } else if low.contains("minio") || low.contains("etcd") || low.contains("storage") {
+        "storage"
     } else {
         "downstream_http"
     }
@@ -871,6 +894,8 @@ fn analyze_service_diagnostics(
             "db_engine": Value::Null,
             "cache_engine": Value::Null,
             "mq_engine": Value::Null,
+            "middleware_engines": [],
+            "gateway_engines": [],
             "hikaricp_pending_peak": Value::Null,
             "hikaricp_active_ratio_peak": Value::Null,
             "jvm_gc_pause_peak": Value::Null,
@@ -941,6 +966,20 @@ fn analyze_service_diagnostics(
         load_start,
         load_end,
     );
+    let mw_engines_summary = crate::signal_profiles::summarize_signal_profiles(
+        diag.get("middleware_engines"),
+        start,
+        step,
+        load_start,
+        load_end,
+    );
+    let gw_engines_summary = crate::signal_profiles::summarize_signal_profiles(
+        diag.get("gateway_engines"),
+        start,
+        step,
+        load_start,
+        load_end,
+    );
 
     json!({
         "available": true,
@@ -955,6 +994,8 @@ fn analyze_service_diagnostics(
         "db_engine": db_eng_summary,
         "cache_engine": cache_eng_summary,
         "mq_engine": mq_eng_summary,
+        "middleware_engines": mw_engines_summary,
+        "gateway_engines": gw_engines_summary,
         "hikaricp_pending_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_pending"))),
         "hikaricp_active_ratio_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_active_ratio"))),
         "jvm_gc_pause_peak": peak_of(app_rt.and_then(|a| a.get("jvm_gc_pause_ratio"))),
@@ -1470,6 +1511,18 @@ fn analyze_dependencies(
             }
             if let Some(mq) = ddiag.get("mq_engine").filter(|v| v.is_object()) {
                 dep_metrics.insert("mq_engine".into(), mq.clone());
+            }
+            if let Some(mws) = ddiag
+                .get("middleware_engines")
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                dep_metrics.insert("middleware_engines".into(), mws.clone());
+            }
+            if let Some(gws) = ddiag
+                .get("gateway_engines")
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                dep_metrics.insert("gateway_engines".into(), gws.clone());
             }
             let sat = [cpu_ratio_peak, mem_ratio_peak, thr_peak]
                 .into_iter()
@@ -2982,9 +3035,15 @@ pub fn diagnose_run_with_options(
         .unwrap_or(&[]);
     let cache_engine_issues = crate::middleware::detect_cache_engine_issues(dep_items_slice);
     let mq_engine_issues = crate::middleware::detect_mq_engine_issues(dep_items_slice);
+    let middleware_profile_issues =
+        crate::signal_profiles::detect_middleware_profile_issues(dep_items_slice);
+    let gateway_profile_issues =
+        crate::signal_profiles::detect_gateway_profile_issues(svc_diag, dep_items_slice);
     let app_dep_status = if !degraded_deps.is_empty()
         || !cache_engine_issues.is_empty()
         || !mq_engine_issues.is_empty()
+        || !middleware_profile_issues.is_empty()
+        || !gateway_profile_issues.is_empty()
         || hikari_blocked
         || gc_stalled
         || (breached && ttfb_dominant)
@@ -3972,12 +4031,107 @@ pub fn diagnose_run_with_options(
         hypotheses.insert(insert_idx, mq_hyp);
     }
 
+    if !middleware_profile_issues.is_empty() {
+        let mut ev: Vec<String> = Vec::new();
+        for iss in &middleware_profile_issues {
+            let name = iss["name"].as_str().unwrap_or("middleware");
+            let eng = iss["engine"].as_str().unwrap_or("custom");
+            let parts: Vec<String> = iss["signals"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|s| s["breached"].as_bool() == Some(true))
+                        .map(|s| {
+                            format!(
+                                "{}={}",
+                                s["name"].as_str().unwrap_or("signal"),
+                                crate::signal_profiles::format_signal_value(s)
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ev.push(format!("{name}({eng}): {}", parts.join(", ")));
+        }
+        let mw_hyp = json!({
+            "code": "MIDDLEWARE_ENGINE_BOTTLENECK",
+            "confidence": "high",
+            "summary": i18n::hyp_signal_profile_summary("middleware", &middleware_profile_issues, lang),
+            "supporting_evidence": ev,
+            "missing_evidence": [],
+        });
+        let insert_idx = hypotheses
+            .iter()
+            .position(|h| {
+                !matches!(
+                    h["code"].as_str(),
+                    Some(
+                        "GENERATOR_BOTTLENECK"
+                            | "MOCK_DEPENDENCY_SATURATED"
+                            | "DEPENDENCY_BOTTLENECK"
+                            | "DB_ENGINE_BOTTLENECK"
+                            | "CACHE_ENGINE_BOTTLENECK"
+                            | "MQ_ENGINE_BOTTLENECK"
+                    )
+                )
+            })
+            .unwrap_or(hypotheses.len());
+        hypotheses.insert(insert_idx, mw_hyp);
+    }
+
+    if !gateway_profile_issues.is_empty() {
+        let mut ev: Vec<String> = Vec::new();
+        for iss in &gateway_profile_issues {
+            let name = iss["name"].as_str().unwrap_or("gateway");
+            let eng = iss["engine"].as_str().unwrap_or("gateway");
+            let parts: Vec<String> = iss["signals"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|s| s["breached"].as_bool() == Some(true))
+                        .map(|s| {
+                            format!(
+                                "{}={}",
+                                s["name"].as_str().unwrap_or("signal"),
+                                crate::signal_profiles::format_signal_value(s)
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ev.push(format!("{name}({eng}): {}", parts.join(", ")));
+        }
+        let gw_hyp = json!({
+            "code": "GATEWAY_ENGINE_BOTTLENECK",
+            "confidence": "high",
+            "summary": i18n::hyp_signal_profile_summary("gateway", &gateway_profile_issues, lang),
+            "supporting_evidence": ev,
+            "missing_evidence": [],
+        });
+        let insert_idx = hypotheses
+            .iter()
+            .position(|h| {
+                !matches!(
+                    h["code"].as_str(),
+                    Some(
+                        "GENERATOR_BOTTLENECK"
+                            | "MOCK_DEPENDENCY_SATURATED"
+                            | "DEPENDENCY_BOTTLENECK"
+                    )
+                )
+            })
+            .unwrap_or(hypotheses.len());
+        hypotheses.insert(insert_idx, gw_hyp);
+    }
+
     if breached
         && !trace_span_dominant
         && degraded_deps.is_empty()
         && db_engine_issues.is_empty()
         && cache_engine_issues.is_empty()
         && mq_engine_issues.is_empty()
+        && middleware_profile_issues.is_empty()
+        && gateway_profile_issues.is_empty()
         && !service_saturated
         && !pod_throttled
         && !node_saturated
@@ -4345,6 +4499,74 @@ pub fn diagnose_run_with_options(
             "evidence": ev,
             "guardrails": i18n::tuning_mq_engine_guardrail(lang),
             "typical_knobs": i18n::tuning_knobs("mq_engine_tuning", lang),
+        }));
+    }
+
+    // 4e. Declarative Middleware Profile lever (Elasticsearch / MongoDB / Memcached / custom)
+    if !middleware_profile_issues.is_empty() {
+        let ev: Vec<String> = middleware_profile_issues
+            .iter()
+            .map(|iss| {
+                let name = iss["name"].as_str().unwrap_or("middleware");
+                let eng = iss["engine"].as_str().unwrap_or("custom");
+                let syms: Vec<&str> = iss["breached_signals"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                format!("{name}({eng}): {}", syms.join("+"))
+            })
+            .collect();
+        let knobs = middleware_profile_issues
+            .iter()
+            .filter_map(|iss| iss["typical_knobs"].as_str())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| i18n::tuning_knobs("middleware_engine_tuning", lang).to_string());
+        tuning_recommendations.push(json!({
+            "category": "middleware_engine",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("middleware_engine", lang),
+            "summary": i18n::hyp_signal_profile_summary("middleware", &middleware_profile_issues, lang),
+            "suggested_value": Value::Null,
+            "evidence": ev,
+            "guardrails": i18n::tuning_middleware_profile_guardrail(lang),
+            "typical_knobs": knobs,
+        }));
+    }
+
+    // 4f. Declarative Gateway Profile lever (NGINX Ingress / Envoy / custom)
+    if !gateway_profile_issues.is_empty() {
+        let ev: Vec<String> = gateway_profile_issues
+            .iter()
+            .map(|iss| {
+                let name = iss["name"].as_str().unwrap_or("gateway");
+                let eng = iss["engine"].as_str().unwrap_or("gateway");
+                let syms: Vec<&str> = iss["breached_signals"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                format!("{name}({eng}): {}", syms.join("+"))
+            })
+            .collect();
+        let knobs = gateway_profile_issues
+            .iter()
+            .filter_map(|iss| iss["typical_knobs"].as_str())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| i18n::tuning_knobs("gateway_and_timeout", lang).to_string());
+        tuning_recommendations.push(json!({
+            "category": "gateway_and_timeout",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("gateway_and_timeout", lang),
+            "summary": i18n::hyp_signal_profile_summary("gateway", &gateway_profile_issues, lang),
+            "suggested_value": Value::Null,
+            "evidence": ev,
+            "guardrails": i18n::tuning_guardrails("gateway_and_timeout", "", lang),
+            "typical_knobs": knobs,
         }));
     }
 
