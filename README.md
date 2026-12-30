@@ -61,19 +61,50 @@ lc --help
 # Windows (PowerShell):
 .\lc-windows-x86_64.exe --help
 
-# Option B: try a guarded 10-second read-only probe right away (zero spec file needed)
-lc quick --url http://127.0.0.1:8080/health --rate 20 --duration 10 --out /tmp/lc-quick
+# Option B: install via cargo-binstall or build from source (Rust 1.80+)
+cargo binstall load-compass
+# or: cargo install --path .
 
-# Option C: build & install from source with Cargo (Rust 1.80+)
-cargo install --path .
-lc --help               # also installs `loadcompass`
-
-# Option C: build release binaries locally
-cargo build --release
-./target/release/lc --help
+# Option C: run via official multi-arch container image (linux/amd64 & linux/arm64)
+docker run --rm ghcr.io/huahill/load-compass:latest --help
 ```
 
-### 2. Try Offline in 30 Seconds (Zero Cluster Access)
+### 2. Quick Read-Only Probe in 30 Seconds (`lc quick`, Zero Config File)
+
+Need a fast read-only check on a local or authorized non-production HTTP endpoint without writing a `spec.json` first? `lc quick` enforces read-only `GET`/`HEAD`, built-in error/staleness stop guards, live terminal progress, and writes standard `plan.json`, `execution.json`, and `metrics.json` artifacts:
+
+```sh
+out=$(mktemp -d)
+
+# 1) Localhost probe (defaults to HTTP 200 + non-empty body assertion)
+lc quick \
+  --url http://127.0.0.1:8080/api/items?page=1 \
+  --rate 20 \
+  --duration 10 \
+  --expect-json-path '$.items' \
+  --expect-json-type array \
+  --out "$out/quick"
+
+# 2) Authorized non-production remote probe with runtime LC_* auth header (zero secrets on disk)
+export LC_AUTH_TOKEN="Bearer <ephemeral-token>"
+lc quick \
+  --url https://staging-api.example.internal/api/items \
+  --allow-remote-host staging-api.example.internal \
+  --environment staging \
+  --header-from-env Authorization=LC_AUTH_TOKEN \
+  --expect-contains '"items"' \
+  --rate 20 \
+  --duration 15 \
+  --out "$out/quick-remote"
+
+# 3) Pipe straight into offline diagnosis & zero-JS HTML report
+lc diagnose --execution "$out/quick/execution.json" --out "$out/diag"
+lc report --diagnosis "$out/diag/diagnosis.json" --metrics "$out/quick/metrics.json" --out "$out/report"
+```
+
+> Pass `-q` / `--quiet` to suppress live `stderr` progress output in CI scripts. When you need weighted multi-endpoint mixes, stepped ceiling discovery (`lc discover`), or L2/L3 write verification, graduate to a reviewed `spec.json` via `lc plan` → `lc run`.
+
+### 3. Try Offline Demo & Synthetic Reports (Zero Network Access)
 
 ```sh
 out=$(mktemp -d)
@@ -98,7 +129,7 @@ lc report \
   --out "$out/report"
 ```
 
-### 3. L0 · Live Read-Only Cluster Observation
+### 4. L0 · Live Read-Only Cluster Observation
 
 Collect short-window Prometheus history + K8s backend diagnostics + read-only endpoint traffic shares (requires authorized kubeconfig & `kubectl`):
 
@@ -116,7 +147,7 @@ lc collect \
   --out "$out/l0"
 ```
 
-### 4. L1 · Guarded Read-Only Load, Diagnosis & Regression
+### 5. L1 · Guarded Read-Only Load, Diagnosis & Regression
 
 Start directly from the multi-endpoint weighted template [examples/l1-weighted-mix.example.json](examples/l1-weighted-mix.example.json) (or single-endpoint [examples/l1.1-plan.example.json](examples/l1.1-plan.example.json)):
 
@@ -158,7 +189,7 @@ lc compare \
   --out "$out/compare"
 ```
 
-### 5. L2 Isolated Writes & L3 Multi-Service Full-Chain
+### 6. L2 Isolated Writes & L3 Multi-Service Full-Chain
 
 Review the bundled synthetic L2 and L3 specifications offline, or deploy the reusable Kubernetes sandbox kit ([examples/k8s-l2-sandbox/README.md](examples/k8s-l2-sandbox/README.md)) with shared WireMock, zero-code Nginx misrouting guard, and cleanup sidecar:
 

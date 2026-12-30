@@ -62,9 +62,27 @@ lc collect \
 
 ---
 
-## 3. L1 · 只读计划、运行时认证头与加权混合
+## 3. L1 · 只读计划、快速探测、运行时认证头与加权混合
 
 单接口示例见 [examples/l1.1-plan.example.json](../../examples/l1.1-plan.example.json)，可直接复制套用的**多接口加权混合标准模板**见 [examples/l1-weighted-mix.example.json](../../examples/l1-weighted-mix.example.json)。
+
+### 零配置只读快速探测（`lc quick`）
+
+无需手写 `spec.json`，一条命令即可对单个只读接口发起受护栏保护的快速压测：
+
+```sh
+out=$(mktemp -d)
+lc quick \
+  --url http://127.0.0.1:8080/api/items?page=1 \
+  --rate 20 \
+  --duration 10 \
+  --expect-status 200 \
+  --expect-contains '"items"' \
+  --out "$out/quick"
+```
+
+- **内置安全护栏**：`lc quick` 严格仅允许 `GET`/`HEAD`（拒绝任何写方法），默认开启 `--max-error-rate 0.05` 与 `--max-stale-seconds 10` 自动停测；默认仅允许本机回环，访问非生产远程目标必须显式指定 `--allow-remote-host` 与非生产 `--environment`，并支持通过 `--header-from-env HEADER=LC_ENV_VAR` 传入运行时鉴权头（零凭据落盘）。
+- **无缝衔接诊断报告**：自动输出标准的 `plan.json`、`execution.json`、`metrics.json` 与 W3C `slow_traces`，可直接交给 `lc diagnose`、`lc traces` 与 `lc report`。支持 `--expect-json-path <$.path> --expect-json-type <type>` 或 `--expect-contains <文本>` 业务断言（`GET` 默认校验响应体非空）。
 
 ### 运行时认证头（`headers_from_env`，零凭据落盘）
 

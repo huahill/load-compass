@@ -61,19 +61,50 @@ lc --help
 # Windows（PowerShell）：
 .\lc-windows-x86_64.exe --help
 
-# 方式 B：一条命令快速体验受护栏保护的只读探测（无需手写 spec.json）
-lc quick --url http://127.0.0.1:8080/health --rate 20 --duration 10 --out /tmp/lc-quick
+# 方式 B：通过 cargo-binstall 快速安装或使用 Cargo 从源码安装（Rust 1.80+）
+cargo binstall load-compass
+# 或：cargo install --path .
 
-# 方式 C：使用 Cargo 从源码安装到全局（Rust 1.80+，同时安装 lc 与 loadcompass）
-cargo install --path .
-lc --help
-
-# 方式 C：本地构建 release 二进制
-cargo build --release
-./target/release/lc --help
+# 方式 C：使用官方多架构容器镜像（linux/amd64 与 linux/arm64）
+docker run --rm ghcr.io/huahill/load-compass:latest --help
 ```
 
-### 2. 30 秒离线体验（无需连接任何集群）
+### 2. 30 秒零配置只读快测（`lc quick`）
+
+如果想先对本机或授权非生产测试环境的单个接口做一次快速压测、不想一开始就手写 `spec.json`，直接使用 `lc quick`：严格限定只读 `GET`/`HEAD`、内置错误率/停滞守卫与终端实时进度，并产出标准 `plan.json`、`execution.json` 和 `metrics.json`：
+
+```sh
+out=$(mktemp -d)
+
+# 1) 本机服务快测（默认校验 HTTP 200 + 响应体非空；可追加 JSON 结构或子串业务断言）
+lc quick \
+  --url http://127.0.0.1:8080/api/items?page=1 \
+  --rate 20 \
+  --duration 10 \
+  --expect-json-path '$.items' \
+  --expect-json-type array \
+  --out "$out/quick"
+
+# 2) 授权非生产远程服务快测 + LC_* 运行时鉴权头（零密钥落盘）
+export LC_AUTH_TOKEN="Bearer <ephemeral-token>"
+lc quick \
+  --url https://staging-api.example.internal/api/items \
+  --allow-remote-host staging-api.example.internal \
+  --environment staging \
+  --header-from-env Authorization=LC_AUTH_TOKEN \
+  --expect-contains '"items"' \
+  --rate 20 \
+  --duration 15 \
+  --out "$out/quick-remote"
+
+# 3) 测完直接衔接离线诊断与零 JS HTML 报告
+lc diagnose --execution "$out/quick/execution.json" --out "$out/diag"
+lc report --diagnosis "$out/diag/diagnosis.json" --metrics "$out/quick/metrics.json" --out "$out/report"
+```
+
+> 在 CI 脚本中可传入 `-q` / `--quiet` 关闭终端实时进度刷新。如需多接口加权混合、带宿主机/Pod 反压护栏的阶梯摸顶（`lc discover`）或 L2/L3 写入与全链路验证，再平滑过渡到 `lc plan` → `lc run`。
+
+### 3. 离线演示与合成报告体验（零网络请求）
 
 ```sh
 out=$(mktemp -d)
@@ -98,7 +129,7 @@ lc report \
   --out "$out/report"
 ```
 
-### 3. L0 · 授权集群只读观测
+### 4. L0 · 授权集群只读观测
 
 采集短窗口 Prometheus 历史、容器 CFS 限流、宿主机 CPU、运行时指标与只读接口流量占比（需可信 kubeconfig 与 `kubectl`）：
 
@@ -116,7 +147,7 @@ lc collect \
   --out "$out/l0"
 ```
 
-### 4. L1 · 受控只读压测、瓶颈诊断与回归对比
+### 5. L1 · 受控只读压测、瓶颈诊断与回归对比
 
 可直接从多接口加权混合标准模板 [examples/l1-weighted-mix.example.json](examples/l1-weighted-mix.example.json)（或单接口示例 [examples/l1.1-plan.example.json](examples/l1.1-plan.example.json)）起步：
 
@@ -158,7 +189,7 @@ lc compare \
   --out "$out/compare"
 ```
 
-### 5. L2 隔离写入与 L3 多服务全链路
+### 6. L2 隔离写入与 L3 多服务全链路
 
 离线审查仓库自带的 L2 与 L3 合成计划，或直接套用可跨项目复用的 K8s L2 隔离沙箱套件（[examples/k8s-l2-sandbox/README.zh-CN.md](examples/k8s-l2-sandbox/README.zh-CN.md)，含共享 WireMock、零代码 Nginx 防误路由与清理 Sidecar）：
 

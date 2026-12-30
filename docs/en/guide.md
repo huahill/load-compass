@@ -62,9 +62,27 @@ Short-window collection (`--minutes 2..120`, `--step-seconds 5..300`) automatica
 
 ---
 
-## 3. L1 · Read-Only Planning, Runtime Auth & Weighted Mixes
+## 3. L1 · Read-Only Planning, Quick Probe, Runtime Auth & Weighted Mixes
 
 See the single-endpoint example [examples/l1.1-plan.example.json](../../examples/l1.1-plan.example.json) and the ready-to-copy multi-endpoint weighted template [examples/l1-weighted-mix.example.json](../../examples/l1-weighted-mix.example.json).
+
+### Zero-Config Read-Only Quick Probe (`lc quick`)
+
+For a fast single-URL read-only check without authoring a `spec.json` first:
+
+```sh
+out=$(mktemp -d)
+lc quick \
+  --url http://127.0.0.1:8080/api/items?page=1 \
+  --rate 20 \
+  --duration 10 \
+  --expect-status 200 \
+  --expect-contains '"items"' \
+  --out "$out/quick"
+```
+
+- **Built-in guardrails**: `lc quick` only permits `GET`/`HEAD` (refusing writes), enables `--max-error-rate 0.05` and `--max-stale-seconds 10` by default, enforces loopback-only unless `--allow-remote-host` and a non-production `--environment` alias are supplied, and supports `--header-from-env HEADER=LC_ENV_VAR` with zero credential persistence.
+- **Seamless handoff**: writes standard `plan.json`, `execution.json`, and `metrics.json` (plus W3C `slow_traces`) ready for `lc diagnose`, `lc traces`, and `lc report`. Use `--expect-json-path <$.path> --expect-json-type <type>` or `--expect-contains <text>` for business assertions (defaults to non-empty response body for `GET`).
 
 ### Runtime Authentication Headers (`headers_from_env`)
 
