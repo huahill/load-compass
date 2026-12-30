@@ -4,11 +4,11 @@ default-members = ["."]
 
 [package]
 name = "load-compass"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
-description = "Stateless Rust CLI for HTTP/1.1, HTTP/2, HTTP/3, and gRPC load testing, sharded HDR merge, 6-layer bottleneck isolation, and MCP/CI gates"
+description = "Stateless Rust CLI for HTTP/1.1, HTTP/2, HTTP/3, gRPC, SSE, and WebSocket load testing, sharded HDR merge, 6-layer bottleneck isolation, and MCP/CI gates"
 readme = "README.md"
 homepage = "https://github.com/huahill/load-compass"
 repository = "https://github.com/huahill/load-compass"

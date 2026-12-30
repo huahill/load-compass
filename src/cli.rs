@@ -47,7 +47,7 @@ use std::os::unix::fs::DirBuilderExt;
 #[command(
     name = "lc",
     version,
-    about = "LoadCompass · Stateless HTTP/1.1, HTTP/2, HTTP/3, and gRPC load engine, multi-stack baselines, sharded merge, and 6-layer L0-L3 diagnosis"
+    about = "LoadCompass · Stateless HTTP/1.1, HTTP/2, HTTP/3, gRPC, SSE, and WebSocket load engine, multi-stack baselines, sharded merge, and 6-layer L0-L3 diagnosis"
 )]
 struct Cli {
     /// Report and output language (en or zh; overrides LC_LANG and OS/shell locale auto-detection)

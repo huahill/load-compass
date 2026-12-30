@@ -1,6 +1,6 @@
 # Contributing to LoadCompass
 
-Thank you for contributing to LoadCompass! LoadCompass is a standalone Rust CLI with a built-in native async load engine (`tokio` + `hyper` + `native-tls`), zero external load-generator binaries (`k6`), and zero Python runtime dependencies.
+Thank you for contributing to LoadCompass! LoadCompass is a standalone Rust CLI with a built-in native async load engine (`tokio` + `hyper` + `quinn`/`h3` + `tokio-tungstenite` + pure-Rust `rustls`), zero external load-generator binaries (`k6`), zero C OpenSSL, and zero Python runtime dependencies.
 
 ## Development Workflow
 

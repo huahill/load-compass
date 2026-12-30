@@ -6,6 +6,8 @@ This file records notable changes to LoadCompass. It follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Changed
 
 - Unified the TLS stack onto pure-Rust `rustls` (`ring` + `webpki-roots` + OS `rustls-native-certs`) across HTTP/1.1, HTTP/2, gRPC, HTTP/3, SSE, and WebSocket, removing `native-tls` and vendored Linux C OpenSSL (`openssl-sys` / `openssl-src`) completely while preserving strict certificate verification.
@@ -117,6 +119,7 @@ This file records notable changes to LoadCompass. It follows
   - Bilingual English-first `README.md` & `README.zh-CN.md`, language-grouped `docs/en/` & `docs/zh-CN/` (`guide.md`, `architecture.md`, `roadmap.md`), `SECURITY.md`, `CHANGELOG.md`, `LICENSE` (Apache-2.0), and synthetic example suites (`examples/`, including a Kubernetes L2 sandbox kit with write guard, mock services, cleanup harness, and stepped load plans).
   - Automatic OS/shell locale detection for Markdown & HTML report output (`--lang` > `LC_LANG` > POSIX locale env vars > OS preferred locale > `en`).
 
-[Unreleased]: https://github.com/huahill/load-compass/compare/v0.2.0...main
+[Unreleased]: https://github.com/huahill/load-compass/compare/v0.3.0...main
+[0.3.0]: https://github.com/huahill/load-compass/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/huahill/load-compass/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/huahill/load-compass/compare/4d935d14a38944fd66a6714f2cd28f0b9d6107f7...v0.1.0
