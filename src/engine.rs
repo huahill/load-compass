@@ -1176,6 +1176,13 @@ impl HttpConnPool {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SseStreamStats {
+    pub events: u64,
+    pub ttft_ms: Option<f64>,
+    pub completed: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: Option<u16>,
@@ -2295,6 +2302,290 @@ async fn send_timed_http3_inner(
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_timed_sse_with_tls(
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    max_events: Option<u64>,
+    done_marker: &str,
+    timeout: Duration,
+    tls: &TlsContext,
+) -> (HttpResponse, SseStreamStats) {
+    let t_start = Instant::now();
+    let res = tokio::time::timeout(
+        timeout,
+        send_timed_sse_inner(
+            method_str,
+            full_url,
+            headers,
+            body_bytes,
+            max_events,
+            done_marker,
+            t_start,
+            tls,
+        ),
+    )
+    .await;
+    match res {
+        Ok(pair) => pair,
+        Err(_) => (
+            HttpResponse {
+                status: None,
+                grpc_status: None,
+                grpc_message: None,
+                body: Vec::new(),
+                blocked_ms: 0.0,
+                connecting_ms: 0.0,
+                tls_ms: 0.0,
+                sending_ms: 0.0,
+                waiting_ms: 0.0,
+                receiving_ms: 0.0,
+                duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                error: Some("timeout".into()),
+            },
+            SseStreamStats::default(),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_timed_sse_inner(
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    max_events: Option<u64>,
+    done_marker: &str,
+    t_start: Instant,
+    tls: &TlsContext,
+) -> (HttpResponse, SseStreamStats) {
+    let err_pair = |msg: String, conn: f64, tls_ms: f64| {
+        (
+            HttpResponse {
+                status: None,
+                grpc_status: None,
+                grpc_message: None,
+                body: Vec::new(),
+                blocked_ms: 0.0,
+                connecting_ms: conn,
+                tls_ms,
+                sending_ms: 0.0,
+                waiting_ms: 0.0,
+                receiving_ms: 0.0,
+                duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                error: Some(msg),
+            },
+            SseStreamStats::default(),
+        )
+    };
+
+    let Ok(parsed) = Url::parse(full_url) else {
+        return err_pair("invalid_url".into(), 0.0, 0.0);
+    };
+    let is_https = match parsed.scheme() {
+        "http" => false,
+        "https" => true,
+        _ => return err_pair("unsupported_scheme".into(), 0.0, 0.0),
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return err_pair("missing_host".into(), 0.0, 0.0);
+    };
+    let host_clean = host_raw.trim_matches(|c| c == '[' || c == ']');
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if is_https { 443 } else { 80 });
+    let host_header = match parsed.port() {
+        Some(p) => format!("{host_raw}:{p}"),
+        None => host_raw.to_string(),
+    };
+    let path_and_q = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    let Ok(uri) = path_and_q.parse::<Uri>() else {
+        return err_pair("invalid_uri".into(), 0.0, 0.0);
+    };
+    let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
+        return err_pair("invalid_method".into(), 0.0, 0.0);
+    };
+
+    let mut req_headers = headers.to_vec();
+    if !req_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
+    {
+        req_headers.push(("accept".into(), "text/event-stream".into()));
+    }
+    let payload = body_bytes.map(Bytes::from).unwrap_or_default();
+    let Some(req) = build_http1_request(&method, &uri, &host_header, &req_headers, payload, false)
+    else {
+        return err_pair("request_build_failed".into(), 0.0, 0.0);
+    };
+
+    let t_conn0 = Instant::now();
+    let tcp = match TcpStream::connect((host_clean, port)).await {
+        Ok(s) => s,
+        Err(e) => {
+            return err_pair(
+                format!("connect:{e}"),
+                t_conn0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+            )
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    let connecting_ms = t_conn0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut tls_ms = 0.0;
+    let t_send0 = Instant::now();
+    let resp_res = if is_https {
+        let t_tls0 = Instant::now();
+        let server_name = match parse_server_name(host_clean) {
+            Ok(sn) => sn,
+            Err(e) => return err_pair(format!("tls:{e}"), connecting_ms, 0.0),
+        };
+        let tls_stream = match tls.h1_connector().connect(server_name, tcp).await {
+            Ok(s) => s,
+            Err(e) => {
+                return err_pair(
+                    format!("tls:{e}"),
+                    connecting_ms,
+                    t_tls0.elapsed().as_secs_f64() * 1000.0,
+                )
+            }
+        };
+        tls_ms = t_tls0.elapsed().as_secs_f64() * 1000.0;
+        let io = TokioIo::new(tls_stream);
+        let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
+            Ok(pair) => pair,
+            Err(e) => return err_pair(format!("http1_handshake:{e}"), connecting_ms, tls_ms),
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await
+    } else {
+        let io = TokioIo::new(tcp);
+        let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
+            Ok(pair) => pair,
+            Err(e) => return err_pair(format!("http1_handshake:{e}"), connecting_ms, 0.0),
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.send_request(req).await
+    };
+
+    let response = match resp_res {
+        Ok(r) => r,
+        Err(e) => return err_pair(format!("sse_send:{e}"), connecting_ms, tls_ms),
+    };
+    let status = response.status().as_u16();
+    let t_hdr_ms = t_send0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut body_stream = response.into_body();
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut collected_body: Vec<u8> = Vec::new();
+    const MAX_SSE_BODY_BYTES: usize = 256 * 1024;
+    let mut stats = SseStreamStats::default();
+    let mut stream_err: Option<String> = None;
+
+    let process_line = |line: &str,
+                        stats: &mut SseStreamStats,
+                        collected: &mut Vec<u8>,
+                        t_send0: Instant|
+     -> bool {
+        if let Some(rest) = line.strip_prefix("data:") {
+            let payload_txt = rest.strip_prefix(' ').unwrap_or(rest);
+            if !done_marker.is_empty() && payload_txt.trim() == done_marker {
+                stats.completed = true;
+                return true;
+            }
+            if !payload_txt.is_empty() {
+                if stats.ttft_ms.is_none() {
+                    stats.ttft_ms = Some(t_send0.elapsed().as_secs_f64() * 1000.0);
+                }
+                stats.events += 1;
+                if collected.len() < MAX_SSE_BODY_BYTES {
+                    if !collected.is_empty() {
+                        collected.push(b'\n');
+                    }
+                    let remain = MAX_SSE_BODY_BYTES - collected.len();
+                    let bytes = payload_txt.as_bytes();
+                    collected.extend_from_slice(&bytes[..bytes.len().min(remain)]);
+                }
+                if let Some(cap) = max_events {
+                    if stats.events >= cap {
+                        stats.completed = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let mut stopped_early = false;
+    while let Some(frame_res) = body_stream.frame().await {
+        match frame_res {
+            Ok(frame) => {
+                if let Some(chunk) = frame.data_ref() {
+                    line_buf.extend_from_slice(chunk);
+                    while let Some(nl_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                        let raw_line: Vec<u8> = line_buf.drain(..=nl_pos).collect();
+                        let line_str = String::from_utf8_lossy(&raw_line);
+                        let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
+                        if process_line(trimmed, &mut stats, &mut collected_body, t_send0) {
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                    if stopped_early {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                stream_err = Some(format!("sse_stream:{e}"));
+                break;
+            }
+        }
+    }
+    if !stopped_early && stream_err.is_none() {
+        if !line_buf.is_empty() {
+            let line_str = String::from_utf8_lossy(&line_buf);
+            let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
+            let _ = process_line(trimmed, &mut stats, &mut collected_body, t_send0);
+        }
+        if status < 400 {
+            stats.completed = true;
+        }
+    }
+
+    let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    let waiting_ms = stats.ttft_ms.unwrap_or(t_hdr_ms);
+    let receiving_ms = (total_ms - connecting_ms - tls_ms - waiting_ms).max(0.0);
+    (
+        HttpResponse {
+            status: Some(status),
+            grpc_status: None,
+            grpc_message: None,
+            body: collected_body,
+            blocked_ms: 0.0,
+            connecting_ms,
+            tls_ms,
+            sending_ms: 0.0,
+            waiting_ms,
+            receiving_ms,
+            duration_ms: total_ms,
+            error: stream_err,
+        },
+        stats,
+    )
+}
+
 fn fill_template(
     val: &Value,
     run_id: &str,
@@ -2406,7 +2697,11 @@ fn resolve_runtime_headers(execution: &Value, step: Option<&Value>) -> Vec<(Stri
     merged.into_values().collect()
 }
 
-fn check_assertions(resp: &HttpResponse, assertions: &[Value]) -> bool {
+fn check_assertions_with_sse(
+    resp: &HttpResponse,
+    assertions: &[Value],
+    sse: Option<&SseStreamStats>,
+) -> bool {
     let Some(status) = resp.status else {
         return false;
     };
@@ -2422,6 +2717,14 @@ fn check_assertions(resp: &HttpResponse, assertions: &[Value]) -> bool {
         if kind == "grpc_status" {
             let want = a["equals"].as_i64().map(|v| v as i32);
             if resp.grpc_status != want {
+                return false;
+            }
+            continue;
+        }
+        if kind == "sse_events_min" {
+            let want = a["equals"].as_u64().unwrap_or(0);
+            let got = sse.map(|s| s.events).unwrap_or(0);
+            if got < want {
                 return false;
             }
             continue;
@@ -3183,6 +3486,10 @@ struct AggState {
     actual_requests: u64,
     http_failed_requests: u64,
     error_counts: BTreeMap<String, (u64, String)>,
+    sse_streams_total: u64,
+    sse_streams_completed: u64,
+    sse_events_total: u64,
+    sse_ttfts: Vec<f64>,
     biz_ok_reqs: u64,
     biz_fail_reqs: u64,
     biz_ok_iters: u64,
@@ -3227,6 +3534,10 @@ impl AggState {
             actual_requests: 0,
             http_failed_requests: 0,
             error_counts: BTreeMap::new(),
+            sse_streams_total: 0,
+            sse_streams_completed: 0,
+            sse_events_total: 0,
+            sse_ttfts: Vec::new(),
             biz_ok_reqs: 0,
             biz_fail_reqs: 0,
             biz_ok_iters: 0,
@@ -3310,6 +3621,17 @@ impl AggState {
         out["peak_pod_memory_mib"] = json!(max_opt(|s| s.pod_memory_mib));
         out["peak_pod_memory_ratio"] = json!(max_opt(|s| s.pod_memory_ratio));
         out
+    }
+
+    fn record_sse_stream(&mut self, sse: &SseStreamStats) {
+        self.sse_streams_total += 1;
+        if sse.completed {
+            self.sse_streams_completed += 1;
+        }
+        self.sse_events_total += sse.events;
+        if let Some(ttft) = sse.ttft_ms {
+            self.sse_ttfts.push(ttft);
+        }
     }
 
     fn record_vu(&mut self, ts: i64, vus: usize) {
@@ -3691,6 +4013,23 @@ impl AggState {
                 "receiving": latency_summary(&self.receiving),
             },
         });
+        if self.sse_streams_total > 0 {
+            let comp_rate = (self.sse_streams_completed as f64 / self.sse_streams_total as f64
+                * 10000.0)
+                .round()
+                / 10000.0;
+            let avg_events = (self.sse_events_total as f64 / self.sse_streams_total as f64 * 100.0)
+                .round()
+                / 100.0;
+            summary["sse_metrics"] = json!({
+                "streams_total": self.sse_streams_total,
+                "streams_completed": self.sse_streams_completed,
+                "stream_completion_rate": comp_rate,
+                "events_total": self.sse_events_total,
+                "avg_events_per_stream": avg_events,
+                "ttft_ms": latency_summary(&self.sse_ttfts),
+            });
+        }
         if !self.error_counts.is_empty() {
             let mut items: Vec<(&String, &(u64, String))> = self.error_counts.iter().collect();
             items.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
@@ -4157,12 +4496,16 @@ async fn execute_step(
             headers.push(("content-type".into(), default_ct.into()));
         }
         Some(crate::grpc::encode_grpc_frame(&raw_payload).unwrap_or_default())
-    } else if is_write_lvl {
+    } else if is_write_lvl || protocol == "sse" {
         step.get("body").filter(|v| !v.is_null()).map(|b| {
             if !has_ct {
                 headers.push(("Content-Type".into(), "application/json".into()));
             }
-            let filled = fill_template(b, run_id, iter, vu_id, trace_id, extracted);
+            let filled = if is_write_lvl {
+                fill_template(b, run_id, iter, vu_id, trace_id, extracted)
+            } else {
+                b.clone()
+            };
             serde_json::to_vec(&filled).unwrap_or_default()
         })
     } else {
@@ -4170,25 +4513,51 @@ async fn execute_step(
     };
 
     let t_submit = Instant::now();
-    let resp = send_timed_http_protocol_with_tls(
-        protocol,
-        method_str,
-        &url,
-        &headers,
-        body_bytes,
-        Duration::from_secs(30),
-        pool,
-        tls,
-    )
-    .await;
+    let (resp, sse_stats) = if protocol == "sse" {
+        let max_ev = step.get("sse_max_events").and_then(|v| v.as_u64());
+        let done_marker = step
+            .get("sse_done_marker")
+            .and_then(|v| v.as_str())
+            .unwrap_or("[DONE]");
+        let (r, st) = send_timed_sse_with_tls(
+            method_str,
+            &url,
+            &headers,
+            body_bytes,
+            max_ev,
+            done_marker,
+            Duration::from_secs(60),
+            tls,
+        )
+        .await;
+        (r, Some(st))
+    } else {
+        (
+            send_timed_http_protocol_with_tls(
+                protocol,
+                method_str,
+                &url,
+                &headers,
+                body_bytes,
+                Duration::from_secs(30),
+                pool,
+                tls,
+            )
+            .await,
+            None,
+        )
+    };
     let assertions = step["assertions"]
         .as_array()
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
-    let ok = check_assertions(&resp, assertions);
+    let ok = check_assertions_with_sse(&resp, assertions, sse_stats.as_ref());
     let ts = unix_secs_i64();
     {
         let mut st = agg.lock().unwrap();
+        if let Some(ref sse) = sse_stats {
+            st.record_sse_stream(sse);
+        }
         st.record_http_request(
             ts,
             step_name,

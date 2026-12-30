@@ -7641,3 +7641,176 @@ fn auto_warmup_converges_excludes_cold_start_and_cold_start_hint_triggers_when_d
 
     let _ = shutdown_tx.send(());
 }
+
+#[test]
+fn sse_native_streaming_ttft_events_done_marker_and_quick_probe_e2e() {
+    use bytes::Bytes;
+    use hyper::body::Frame;
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    struct ChanBody(tokio::sync::mpsc::Receiver<Bytes>);
+    impl hyper::body::Body for ChanBody {
+        type Data = Bytes;
+        type Error = Infallible;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            match self.0.poll_recv(cx) {
+                Poll::Ready(Some(b)) => Poll::Ready(Some(Ok(Frame::data(b)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    let tmp = TempDir::new("sse-native");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Loopback SSE server simulating an LLM streaming endpoint (initial TTFT delay + 3 tokens + [DONE])
+    let (port, shutdown_tx) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    Ok((stream, _)) = listener.accept() => {
+                        tokio::spawn(async move {
+                            let io = hyper_util::rt::TokioIo::new(stream);
+                            let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                                let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                    let _ = chunk_tx.send(Bytes::from_static(b"data: {\"token\":\"hello\"}\n\n")).await;
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                    let _ = chunk_tx.send(Bytes::from_static(b"data: {\"token\":\"load\"}\n\n")).await;
+                                    let _ = chunk_tx.send(Bytes::from_static(b"data: {\"token\":\"compass\"}\n\n")).await;
+                                    let _ = chunk_tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+                                });
+                                Ok::<_, Infallible>(
+                                    hyper::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .body(ChanBody(chunk_rx))
+                                        .unwrap(),
+                                )
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+        (port, tx)
+    });
+
+    // 1. L1 POST SSE plan (LLM chat completions style)
+    let sse_spec = tmp.path().join("sse-spec.json");
+    write_json_file(
+        &sse_spec,
+        &json!({
+            "schema": 1,
+            "level": "L1",
+            "target": {"service": "llm-gateway", "environment": "lab", "revision": "v1"},
+            "load": {"iterations_per_second": 4, "duration_seconds": 2, "max_total_requests": 30, "max_concurrency": 4},
+            "scenarios": [{
+                "name": "chat_stream",
+                "protocol": "sse",
+                "steps": [{
+                    "name": "stream_chunks",
+                    "method": "POST",
+                    "path": "/v1/chat/completions",
+                    "effect": "read",
+                    "body": {"model": "demo", "stream": true, "prompt": "hi"},
+                    "sse_done_marker": "[DONE]",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "sse_events_min", "equals": 3},
+                        {"kind": "body_contains", "equals": "compass"}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let plan_dir = tmp.path().join("sse-plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            sse_spec.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let run_dir = tmp.path().join("sse-run");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "chat_stream",
+            "--base-url",
+            &format!("http://127.0.0.1:{port}"),
+            "--out",
+            run_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let exec_doc = read_json_file(&run_dir.join("execution.json"));
+    assert_eq!(exec_doc["status"], "passed");
+    let reqs = exec_doc["summary"]["actual_requests"].as_u64().unwrap();
+    assert!(reqs >= 6, "expected >=6 SSE streams, got {reqs}");
+    assert_eq!(exec_doc["summary"]["business_failed_requests"], 0);
+    let sse_m = &exec_doc["summary"]["sse_metrics"];
+    assert_eq!(sse_m["streams_total"].as_u64().unwrap(), reqs);
+    assert_eq!(sse_m["streams_completed"].as_u64().unwrap(), reqs);
+    assert_eq!(sse_m["events_total"].as_u64().unwrap(), reqs * 3);
+    assert!(sse_m["ttft_ms"]["p50"].as_f64().unwrap() >= 10.0);
+
+    // 2. `lc quick --protocol sse` read-only GET probe
+    let quick_dir = tmp.path().join("sse-quick");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "quick",
+            "--url",
+            &format!("http://127.0.0.1:{port}/events"),
+            "--protocol",
+            "sse",
+            "--rate",
+            "3",
+            "--duration",
+            "2",
+            "--out",
+            quick_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let qexec = read_json_file(&quick_dir.join("execution.json"));
+    assert_eq!(qexec["status"], "passed");
+    assert_eq!(qexec["summary"]["business_failed_requests"], 0);
+    assert!(
+        qexec["summary"]["sse_metrics"]["events_total"]
+            .as_u64()
+            .unwrap()
+            >= 12
+    );
+
+    let _ = shutdown_tx.send(());
+}

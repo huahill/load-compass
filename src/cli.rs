@@ -128,7 +128,7 @@ struct QuickCmdArgs {
     /// Read-only HTTP method (GET or HEAD, default: GET)
     #[arg(long, default_value = "GET")]
     method: String,
-    /// HTTP transport protocol (http1, http2, or http3; http3 requires https://)
+    /// Transport protocol (http1, http2, http3, or sse; http3 requires https://)
     #[arg(long, default_value = "http1")]
     protocol: String,
     /// Optional custom PEM root CA certificate file for non-prod/self-signed HTTPS or HTTP/3 endpoints
@@ -917,8 +917,11 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         );
     }
     let proto_lower = args.protocol.trim().to_ascii_lowercase();
-    if !matches!(proto_lower.as_str(), "http1" | "http2" | "http3") {
-        return cli_err("lc quick --protocol must be http1, http2, or http3");
+    if !matches!(proto_lower.as_str(), "http1" | "http2" | "http3" | "sse") {
+        return cli_err("lc quick --protocol must be http1, http2, http3, or sse");
+    }
+    if proto_lower == "sse" && method_upper == "HEAD" {
+        return cli_err("lc quick --protocol sse requires GET");
     }
     if let Err(e) = crate::tls::TlsContext::from_ca_cert(args.ca_cert.as_deref()) {
         return cli_err(&e);
@@ -938,6 +941,8 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         assertions.push(json!({"kind": "json_type", "path": jp, "equals": jt}));
     } else if let Some(needle) = args.expect_contains {
         assertions.push(json!({"kind": "body_contains", "equals": needle}));
+    } else if proto_lower == "sse" {
+        assertions.push(json!({"kind": "sse_events_min", "equals": 1}));
     } else {
         assertions.push(json!({
             "kind": "body_non_empty",

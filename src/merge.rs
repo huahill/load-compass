@@ -959,6 +959,36 @@ pub fn merge_shards(inputs: &[PathBuf], allow_non_overlapping: bool) -> Result<M
     if let Some(l2m) = l2m_opt {
         summary["l2_metrics"] = l2m;
     }
+
+    // Merge SSE stream summary counts if any shard emitted sse_metrics.
+    let mut sse_total = 0_u64;
+    let mut sse_comp = 0_u64;
+    let mut sse_events = 0_u64;
+    for s in &shards {
+        if let Some(sm) = s.execution["summary"]["sse_metrics"].as_object() {
+            sse_total = sse_total.saturating_add(
+                sm.get("streams_total")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+            sse_comp = sse_comp.saturating_add(
+                sm.get("streams_completed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+            sse_events = sse_events
+                .saturating_add(sm.get("events_total").and_then(|v| v.as_u64()).unwrap_or(0));
+        }
+    }
+    if sse_total > 0 {
+        summary["sse_metrics"] = json!({
+            "streams_total": sse_total,
+            "streams_completed": sse_comp,
+            "stream_completion_rate": (sse_comp as f64 / sse_total as f64 * 10000.0).round() / 10000.0,
+            "events_total": sse_events,
+            "avg_events_per_stream": (sse_events as f64 / sse_total as f64 * 100.0).round() / 100.0,
+        });
+    }
     if let Some(h) = l2_sub_h {
         merged_hists.insert("l2_submit".into(), h.to_json());
     }

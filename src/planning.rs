@@ -535,7 +535,13 @@ fn validate_assertion(val: &Value, label: &str) -> Result<Value> {
     let kind = non_empty_string(map.get("kind"), &format!("{label}.kind"))?;
     if !matches!(
         kind.as_str(),
-        "status" | "grpc_status" | "json_type" | "json_value" | "body_non_empty" | "body_contains"
+        "status"
+            | "grpc_status"
+            | "sse_events_min"
+            | "json_type"
+            | "json_value"
+            | "body_non_empty"
+            | "body_contains"
     ) {
         return fail(format!("{label}.kind is unsupported"));
     }
@@ -560,6 +566,19 @@ fn validate_assertion(val: &Value, label: &str) -> Result<Value> {
             return fail(format!("{label}.equals must be a gRPC status code (0-16)"));
         }
         return Ok(json!({"kind": kind, "equals": code}));
+    }
+    if kind == "sse_events_min" {
+        let min_ev = eq.as_i64().filter(|_| !eq.is_boolean()).ok_or_else(|| {
+            PlanInputError(format!(
+                "{label}.equals must be a non-negative integer event count"
+            ))
+        })?;
+        if !(0..=100_000).contains(&min_ev) {
+            return fail(format!(
+                "{label}.equals must be between 0 and 100000 for sse_events_min"
+            ));
+        }
+        return Ok(json!({"kind": kind, "equals": min_ev}));
     }
     if kind == "body_non_empty" {
         let want = eq
@@ -1151,13 +1170,13 @@ fn validate_chain(val: &Value, label: &str) -> Result<Value> {
 fn validate_protocol(val: Option<&Value>, label: &str, default_proto: &str) -> Result<String> {
     let raw = match val.filter(|v| !v.is_null()) {
         Some(v) => v.as_str().ok_or_else(|| {
-            PlanInputError(format!("{label} must be http1, http2, http3, or grpc"))
+            PlanInputError(format!("{label} must be http1, http2, http3, grpc, or sse"))
         })?,
         None => default_proto,
     };
     let lower = raw.trim().to_ascii_lowercase();
-    if !matches!(lower.as_str(), "http1" | "http2" | "http3" | "grpc") {
-        return fail(format!("{label} must be http1, http2, http3, or grpc"));
+    if !matches!(lower.as_str(), "http1" | "http2" | "http3" | "grpc" | "sse") {
+        return fail(format!("{label} must be http1, http2, http3, grpc, or sse"));
     }
     Ok(lower)
 }
@@ -1186,6 +1205,8 @@ fn validate_step(
             "headers_from_env",
             "body",
             "body_base64",
+            "sse_max_events",
+            "sse_done_marker",
             "extract",
             "poll",
         ],
@@ -1197,10 +1218,22 @@ fn validate_step(
         default_proto,
     )?;
     let is_grpc = protocol == "grpc";
+    let is_sse = protocol == "sse";
     let is_write_lvl = matches!(level, "L2" | "L3");
     if !is_grpc && map.get("body_base64").filter(|v| !v.is_null()).is_some() {
         return fail(format!(
             "{label}.body_base64 is only supported when protocol is grpc"
+        ));
+    }
+    if !is_sse
+        && (map.get("sse_max_events").filter(|v| !v.is_null()).is_some()
+            || map
+                .get("sse_done_marker")
+                .filter(|v| !v.is_null())
+                .is_some())
+    {
+        return fail(format!(
+            "{label}.sse_max_events/sse_done_marker are only supported when protocol is sse"
         ));
     }
     if is_grpc
@@ -1215,7 +1248,7 @@ fn validate_step(
                 return fail(format!("{label}.{f} is only supported in L2/L3 plans"));
             }
         }
-        if !is_grpc && map.get("body").filter(|v| !v.is_null()).is_some() {
+        if !is_grpc && !is_sse && map.get("body").filter(|v| !v.is_null()).is_some() {
             return fail(format!("{label}.body is only supported in L2/L3 plans"));
         }
     }
@@ -1309,9 +1342,22 @@ fn validate_step(
     if !headers.is_empty() {
         out["headers_from_env"] = json!(headers);
     }
-    if is_write_lvl || is_grpc {
+    if is_write_lvl || is_grpc || is_sse {
         if let Some(b) = map.get("body").filter(|v| !v.is_null()) {
             out["body"] = validate_body_value(b, &format!("{label}.body"), 0)?;
+        }
+    }
+    if is_sse {
+        if let Some(mv) = map.get("sse_max_events").filter(|v| !v.is_null()) {
+            let n = positive_int(Some(mv), &format!("{label}.sse_max_events"), Some(10_000))?;
+            out["sse_max_events"] = json!(n);
+        }
+        if let Some(dm) = map.get("sse_done_marker").filter(|v| !v.is_null()) {
+            let s = non_empty_string(Some(dm), &format!("{label}.sse_done_marker"))?;
+            if s.len() > 64 {
+                return fail(format!("{label}.sse_done_marker is too long"));
+            }
+            out["sse_done_marker"] = json!(s);
         }
     }
     if is_grpc {
@@ -2104,6 +2150,8 @@ pub fn review_plan(spec: &Value) -> Result<Value> {
             let proto = st["protocol"].as_str().unwrap_or("http1");
             let method_ok = if proto == "grpc" {
                 method == "POST"
+            } else if proto == "sse" {
+                matches!(method, "GET" | "POST")
             } else if is_write_lvl {
                 matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
             } else {
