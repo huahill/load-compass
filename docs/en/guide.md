@@ -204,3 +204,25 @@ Declare `"level": "L3"` with both `"isolation"` and `"chain"`:
 - **Real & Mock Dependency Telemetry (`--dep-service NAME[:KIND][:MODE]=SUMMARY_JSON`)**: Pass repeatable `--dep-service` flags to `lc diagnose` (for example `--dep-service mysql:db=mysql-l0/summary.json --dep-service wiremock:mock=wiremock-l0/summary.json`) using standard L0 `summary.json` files produced by `lc collect`. LoadCompass aligns each real middleware/downstream Pod's CPU, memory, CFS CPU throttling, and restarts to the load window, elevating saturated real dependencies (`DEPENDENCY_BOTTLENECK`) ahead of secondary app-side symptoms. When a sandbox mock Pod (`mode=mock`, explicit via `:mock` or inferred from mock/stub names) saturates CPU/memory, throttles, restarts, or errors, LoadCompass classifies it as test-fixture distortion (`MOCK_DEPENDENCY_SATURATED` → `invalid_measurement`, action `relieve_mock_dependency_fixture`) instead of misattributing the bottleneck to the target service.
 - **Capacity Discovery When Peak Traffic Is Unknown**: When business peak traffic is not known upfront, fix your target baseline Pod and dependency quotas first (do not endlessly add CPU/memory on every bottleneck). Derive the starting tier from L0 production RPS (if available) or a conservative low-rate baseline, step up gradually until the first real bottleneck appears, then stop and publish the verified capacity envelope plus overload behavior—only optimize obvious software inefficiencies or scale quotas if the verified lower bound falls below actual business needs.
 - **6-Dimension Comparability (`lc compare`)**: verifies `scenario_and_load` (including `level`, weights, and L3 topology), `revision`, `quota_and_replicas`, `data_scale` (blocks by default when unverified unless `--allow-unverified-scale` is passed with both missing), `sampling`, and `dependencies`.
+
+---
+
+## 7. Multi-Replica Scaling, Built-In MCP Server & CI/CD Regression Gates
+
+LoadCompass works in **any environment** (bare-metal Linux, VMs, Docker/Compose, or Kubernetes):
+
+- **Multi-Replica Horizontal Scaling Audit (`lc compare --mode scaling`)**: compare a `1`-replica baseline diagnosis against a `2..N`-replica candidate diagnosis on the same revision and per-replica quota to measure throughput scaling efficiency (`scaling_linear` >= 85% vs. `scaling_sublinear`) and surface multi-replica concurrency contention (`SUBLINEAR_THROUGHPUT`, `TAIL_LATENCY_AMPLIFICATION`, `CONFLICT_OR_ERROR_AMPLIFICATION`, `DB_LOCK_AMPLIFICATION`, `CPU_EFFICIENCY_DROP`).
+- **Native Stdio MCP Server (`lc mcp`)**: expose strictly offline/read-only analysis tools (`lc_demo`, `lc_observe`, `lc_plan`, `lc_diagnose`, `lc_report`, `lc_compare`, `lc_profile`) over JSON-RPC 2.0 stdio to coding agents. Remote load execution (`run`/`discover`) and cluster mutations are intentionally never exposed via MCP so agents cannot bypass explicit per-run human authorization:
+  ```json
+  {
+    "mcpServers": {
+      "load-compass": {
+        "command": "lc",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+- **Turnkey CI/CD Regression Gates**: copy and adapt the ready-to-use templates to fail pull/merge requests non-zero (`exit 3`) on performance regressions while posting `comparison.md` and uploading zero-JS HTML reports:
+  - GitHub Actions: [examples/ci/github-actions-regression.yml](../../examples/ci/github-actions-regression.yml)
+  - GitLab CI: [examples/ci/gitlab-ci-regression.yml](../../examples/ci/gitlab-ci-regression.yml)

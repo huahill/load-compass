@@ -6409,3 +6409,116 @@ fn m4_2_mcp_stdio_server_exercises_observe_plan_diagnose_compare() {
         .unwrap()
         .contains("unknown tool"));
 }
+
+#[test]
+fn m4_3_ci_regression_gate_templates_and_nonzero_regression_exit() {
+    let root = repo_root();
+    let gh_tpl = fs::read_to_string(root.join("examples/ci/github-actions-regression.yml"))
+        .expect("GitHub Actions regression template must exist");
+    let gl_tpl = fs::read_to_string(root.join("examples/ci/gitlab-ci-regression.yml"))
+        .expect("GitLab CI regression template must exist");
+
+    // 1. Validate both CI templates stay safe, least-privilege, loopback-only, and reference real CLI commands
+    for (name, tpl) in [
+        ("github-actions-regression.yml", &gh_tpl),
+        ("gitlab-ci-regression.yml", &gl_tpl),
+    ] {
+        assert!(tpl.contains("lc plan"), "{name} missing lc plan");
+        assert!(tpl.contains("lc run"), "{name} missing lc run");
+        assert!(tpl.contains("lc diagnose"), "{name} missing lc diagnose");
+        assert!(tpl.contains("lc compare"), "{name} missing lc compare");
+        assert!(
+            tpl.contains("127.0.0.1:8080"),
+            "{name} should default to loopback"
+        );
+        assert!(
+            tpl.contains("comparison.md"),
+            "{name} should publish comparison.md PR/MR summary"
+        );
+        assert!(
+            !tpl.contains("--allow-remote-host"),
+            "{name} must not authorize remote hosts by default"
+        );
+    }
+    assert!(gh_tpl.contains("contents: read"));
+    assert!(gh_tpl.contains("pull-requests: write"));
+    assert!(gh_tpl.contains("sha256sum -c"));
+    assert!(gl_tpl.contains("ghcr.io/huahill/load-compass"));
+    assert!(gl_tpl.contains("when: always"));
+
+    // 2. Exercise the exact CI compare regression gate offline: pass (exit 0) vs regression (exit 3) + PR Markdown
+    let tmp = TempDir::new("m4-3-ci-gate");
+    let syn = root.join("examples/l1.5-synthetic");
+    let base_diag = read_json_file(&syn.join("baseline-diagnosis.json"));
+    let mut pass_diag = base_diag.clone();
+    pass_diag["target"]["revision"] = json!("v2-pr-pass");
+    pass_diag["facts"]["runtime_params"] = json!({"db_pool_max": "20"});
+
+    let mut reg_diag = base_diag.clone();
+    reg_diag["target"]["revision"] = json!("v2-pr-regressed");
+    reg_diag["facts"]["latency_ms"]["p95"] = json!(420.0);
+    reg_diag["facts"]["runtime_params"] = json!({"db_pool_max": "8"});
+
+    let mut base_with_param = base_diag;
+    base_with_param["facts"]["runtime_params"] = json!({"db_pool_max": "20"});
+
+    let base_p = tmp.path().join("base.json");
+    let pass_p = tmp.path().join("pass.json");
+    let reg_p = tmp.path().join("regressed.json");
+    write_json_file(&base_p, &base_with_param);
+    write_json_file(&pass_p, &pass_diag);
+    write_json_file(&reg_p, &reg_diag);
+
+    let out_pass = tmp.path().join("ci-pass");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "compare",
+            "--baseline",
+            base_p.to_str().unwrap(),
+            "--candidate",
+            pass_p.to_str().unwrap(),
+            "--baseline-meta",
+            syn.join("baseline-meta.json").to_str().unwrap(),
+            "--candidate-meta",
+            syn.join("candidate-meta.json").to_str().unwrap(),
+            "--criteria",
+            syn.join("regression-criteria.json").to_str().unwrap(),
+            "--out",
+            out_pass.to_str().unwrap(),
+        ]),
+        0
+    );
+    let pass_md = fs::read_to_string(out_pass.join("comparison.md")).unwrap();
+    assert!(pass_md.contains("no_regression"));
+
+    let out_reg = tmp.path().join("ci-regressed");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "compare",
+            "--baseline",
+            base_p.to_str().unwrap(),
+            "--candidate",
+            reg_p.to_str().unwrap(),
+            "--baseline-meta",
+            syn.join("baseline-meta.json").to_str().unwrap(),
+            "--candidate-meta",
+            syn.join("candidate-meta.json").to_str().unwrap(),
+            "--criteria",
+            syn.join("regression-criteria.json").to_str().unwrap(),
+            "--out",
+            out_reg.to_str().unwrap(),
+        ]),
+        3
+    );
+    let reg_md = fs::read_to_string(out_reg.join("comparison.md")).unwrap();
+    assert!(reg_md.contains("regressed"));
+    assert!(reg_md.contains("db_pool_max"));
+    let reg_html = fs::read_to_string(out_reg.join("report.html")).unwrap();
+    assert_safe_html(&reg_html);
+}

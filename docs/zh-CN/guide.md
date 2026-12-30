@@ -204,3 +204,25 @@ lc discover \
 - **真实依赖与沙盒 Mock 观测并入（`--dep-service NAME[:KIND][:MODE]=SUMMARY_JSON`）**：在 `lc diagnose` 中可重复传入 `--dep-service`（例如 `--dep-service mysql:db=mysql-l0/summary.json --dep-service wiremock:mock=wiremock-l0/summary.json`），直接复用 `lc collect` 产出的标准 L0 `summary.json`。LoadCompass 会将真实数据库、缓存、消息队列或下游服务的 CPU、内存、CFS 限流与重启对齐到压测主窗，一旦真实依赖率先限流或饱和，直接提升为主瓶颈（`DEPENDENCY_BOTTLENECK`）并阻止盲目调大应用侧连接池；当沙盒 Mock 依赖（通过 `:mock` 显式标记或按 mock/stub 名称推断）自身出现 CPU/内存过载、CFS 限流、重启或报错时，直接判定为测试夹具失真（`MOCK_DEPENDENCY_SATURATED` → `invalid_measurement`，给出 `relieve_mock_dependency_fixture` 复测动作），避免误归因给被测服务。
 - **未知业务峰值时的「定配额、阶梯摸底」原则**：如果上线前尚不清楚真实业务峰值，请先固定目标基线配额（应用与真实依赖均对齐目标规格，不要压不动就反复加 CPU/内存），优先用 L0 观测到的线上峰值或保守低档位起步，按阶梯逐步加压直至遇到首个真实瓶颈即停止——产出当前固定配置下的「可验证容量下界 + 过载保护表现」能力基线，再由业务决定是直接验收上线、做低成本代码/配置调优，还是确实需要扩容。
 - **六维可比性门禁（`lc compare`）**：核验 `scenario_and_load`（含级别、混合权重与 L3 拓扑）、`revision`、`quota_and_replicas`、`data_scale`（未声明默认阻断，两侧均缺失时可经 `--allow-unverified-scale` 降级提示）、`sampling` 与 `dependencies`。
+
+---
+
+## 7. 多副本扩展审计、内置 MCP Server 与 CI/CD 回归门禁
+
+LoadCompass 不绑定 Kubernetes，可在**任意环境**（物理机、虚拟机、Docker / Compose 或 Kubernetes）一致运行：
+
+- **多副本水平扩展线性度审计（`lc compare --mode scaling`）**：在同一代码版本与单副本配额下对比 `1` 副本与 `2..N` 副本诊断报告，量化吞吐扩展效率（`scaling_linear` >= 85% 对比 `scaling_sublinear`），并自动检出单副本难以暴露的多副本并发争用（`SUBLINEAR_THROUGHPUT`、`TAIL_LATENCY_AMPLIFICATION`、`CONFLICT_OR_ERROR_AMPLIFICATION`、`DB_LOCK_AMPLIFICATION`、`CPU_EFFICIENCY_DROP`）。
+- **内置 Stdio MCP Server（`lc mcp`）**：通过标准 JSON-RPC 2.0 stdio 向 Coding Agent 暴露严格只读/离线的分析工具（`lc_demo`、`lc_observe`、`lc_plan`、`lc_diagnose`、`lc_report`、`lc_compare`、`lc_profile`）；刻意不暴露远程发压（`run` / `discover`）与集群写操作，防止 Agent 绕过逐次人工授权：
+  ```json
+  {
+    "mcpServers": {
+      "load-compass": {
+        "command": "lc",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+- **开箱即用 CI/CD 回归门禁模板**：直接复制到仓库即可在性能退化时非零阻断 PR / MR（退出码 `3`），同时自动评论 `comparison.md` 摘要并归档零 JS HTML 报告：
+  - GitHub Actions：[examples/ci/github-actions-regression.yml](../../examples/ci/github-actions-regression.yml)
+  - GitLab CI：[examples/ci/gitlab-ci-regression.yml](../../examples/ci/gitlab-ci-regression.yml)

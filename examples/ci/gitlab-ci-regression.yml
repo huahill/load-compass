@@ -1,0 +1,87 @@
+# LoadCompass Turnkey GitLab CI Performance Regression Gate (M4.3)
+#
+# Include or copy this template into `.gitlab-ci.yml` and adapt the
+# loopback candidate startup / baseline artifact paths for your service.
+#
+# Safety defaults:
+# - Uses the stateless official image `ghcr.io/huahill/load-compass:latest`
+#   (or any runner with `lc` on PATH) and defaults to loopback `127.0.0.1:8080`.
+# - Never stores credentials or production URLs in YAML.
+# - Fails the pipeline job non-zero (`exit 3`) when `lc compare` detects a
+#   regression (`regressed`), non-comparable run (`not_comparable`), or
+#   sub-linear scaling (`scaling_sublinear`).
+
+stages:
+  - verify
+
+performance_regression_gate:
+  stage: verify
+  image: ghcr.io/huahill/load-compass:latest
+  variables:
+    LC_SPEC: "examples/l1-weighted-mix.example.json"
+    LC_SCENARIO: "readonly-weighted-mix"
+    LC_BASE_URL: "http://127.0.0.1:8080"
+    LC_BASELINE_DIAG: "examples/l1.5-synthetic/baseline-diagnosis.json"
+    LC_BASELINE_META: "examples/l1.5-synthetic/baseline-meta.json"
+    LC_CRITERIA: "examples/l1.5-synthetic/regression-criteria.json"
+    LC_COMPARE_MODE: "regression" # or "scaling" for 1 -> N replica audits
+    LC_OUT_DIR: "lc-ci-artifacts"
+  script:
+    - set -euo pipefail
+    - rm -rf "${LC_OUT_DIR}"
+    - mkdir -p "${LC_OUT_DIR}"
+
+    # 1. Offline plan safety review
+    - lc plan --spec "${LC_SPEC}" --out "${LC_OUT_DIR}/plan"
+
+    # 2. Run guarded loopback load (or pass LC_CANDIDATE_DIAG_OVERRIDE for offline verification)
+    - |
+      if [ -n "${LC_CANDIDATE_DIAG_OVERRIDE:-}" ]; then
+        CANDIDATE_DIAG="${LC_CANDIDATE_DIAG_OVERRIDE}"
+      else
+        lc run \
+          --plan "${LC_OUT_DIR}/plan/plan.json" \
+          --scenario "${LC_SCENARIO}" \
+          --base-url "${LC_BASE_URL}" \
+          --max-error-rate 0.05 \
+          --max-stale-seconds 10 \
+          --out "${LC_OUT_DIR}/run"
+        lc diagnose \
+          --execution "${LC_OUT_DIR}/run/execution.json" \
+          --out "${LC_OUT_DIR}/diag"
+        CANDIDATE_DIAG="${LC_OUT_DIR}/diag/diagnosis.json"
+      fi
+
+    # 3. 6-dimension comparability & regression check
+    - |
+      set +e
+      lc compare \
+        --baseline "${LC_BASELINE_DIAG}" \
+        --candidate "${CANDIDATE_DIAG}" \
+        --baseline-meta "${LC_BASELINE_META}" \
+        --criteria "${LC_CRITERIA}" \
+        --mode "${LC_COMPARE_MODE}" \
+        --out "${LC_OUT_DIR}/compare"
+      CMP_EXIT=$?
+      set -e
+      echo "LoadCompass compare exit code: ${CMP_EXIT}"
+      cat "${LC_OUT_DIR}/compare/comparison.md"
+
+    # 4. Optional Merge Request note (requires CI/CD masked variable LC_GITLAB_COMMENT_TOKEN)
+    - |
+      if [ -n "${CI_MERGE_REQUEST_IID:-}" ] && [ -n "${LC_GITLAB_COMMENT_TOKEN:-}" ] && command -v curl >/dev/null 2>&1; then
+        curl -fsS --request POST \
+          --header "PRIVATE-TOKEN: ${LC_GITLAB_COMMENT_TOKEN}" \
+          --data-urlencode "body@${LC_OUT_DIR}/compare/comparison.md" \
+          "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/merge_requests/${CI_MERGE_REQUEST_IID}/notes" >/dev/null || true
+      fi
+
+    - exit "${CMP_EXIT}"
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - lc-ci-artifacts/compare/comparison.json
+      - lc-ci-artifacts/compare/comparison.md
+      - lc-ci-artifacts/compare/report.html
+      - lc-ci-artifacts/diag/diagnosis.json

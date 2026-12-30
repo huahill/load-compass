@@ -1,0 +1,154 @@
+# LoadCompass Turnkey GitHub Actions Performance Regression Gate (M4.3)
+#
+# Copy into `.github/workflows/perf-regression-gate.yml` and customize the
+# service startup / baseline artifact paths for your repository.
+#
+# Safety defaults:
+# - Targets loopback (`http://127.0.0.1:8080`) by default; never points at
+#   production endpoints or embeds credentials.
+# - Fails the workflow non-zero (`exit 3`) whenever `lc compare` detects a
+#   regression (`regressed`), non-comparable run (`not_comparable`), or
+#   sub-linear scaling (`scaling_sublinear`).
+# - Always uploads offline zero-JS HTML/JSON artifacts and updates a single
+#   sticky PR comment with `comparison.md` (6-dimension comparability,
+#   parameter diff, and 6-layer diagnosis summary).
+
+name: Performance Regression Gate (LoadCompass)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  LC_VERSION: "0.1.0"
+  LC_SPEC: "examples/l1-weighted-mix.example.json"
+  LC_SCENARIO: "readonly-weighted-mix"
+  LC_BASE_URL: "http://127.0.0.1:8080"
+  LC_BASELINE_DIAG: "examples/l1.5-synthetic/baseline-diagnosis.json"
+  LC_BASELINE_META: "examples/l1.5-synthetic/baseline-meta.json"
+  LC_CRITERIA: "examples/l1.5-synthetic/regression-criteria.json"
+  LC_COMPARE_MODE: "regression" # or "scaling" for 1 -> N replica audits
+
+jobs:
+  perf-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LoadCompass CLI (verified release archive)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/huahill/load-compass/releases/download/v${LC_VERSION}"
+          ARCHIVE="lc-linux-x86_64.tar.gz"
+          curl -fsSLO "${BASE}/${ARCHIVE}"
+          curl -fsSLO "${BASE}/SHA256SUMS.txt"
+          grep " ${ARCHIVE}\$" SHA256SUMS.txt | sha256sum -c -
+          tar -xzf "${ARCHIVE}"
+          install -m 0755 lc /usr/local/bin/lc
+          lc --version
+
+      # Replace this step with your own local/containerized service startup.
+      # Works identically for bare-metal binaries, Docker Compose, or kind/K8s.
+      - name: Start isolated candidate service on loopback
+        shell: bash
+        run: |
+          echo "Start your isolated candidate service listening on ${LC_BASE_URL} here."
+          echo "For offline dry-runs without a live service, skip lc run and pass a pre-collected candidate diagnosis.json."
+
+      - name: Plan, run (loopback), diagnose, and compare
+        id: lc_gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/lc-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "${OUT_DIR}"
+
+          # 1. Offline safety plan review
+          lc plan --spec "${LC_SPEC}" --out "${OUT_DIR}/plan"
+
+          # 2. Guarded loopback load execution (override with pre-built candidate if running offline)
+          if [ -n "${LC_CANDIDATE_DIAG_OVERRIDE:-}" ]; then
+            CANDIDATE_DIAG="${LC_CANDIDATE_DIAG_OVERRIDE}"
+          else
+            lc run \
+              --plan "${OUT_DIR}/plan/plan.json" \
+              --scenario "${LC_SCENARIO}" \
+              --base-url "${LC_BASE_URL}" \
+              --max-error-rate 0.05 \
+              --max-stale-seconds 10 \
+              --out "${OUT_DIR}/run"
+            lc diagnose \
+              --execution "${OUT_DIR}/run/execution.json" \
+              --out "${OUT_DIR}/diag"
+            CANDIDATE_DIAG="${OUT_DIR}/diag/diagnosis.json"
+          fi
+
+          # 3. 6-dimension comparability & regression gate (capture exit code so report & PR comment still publish)
+          set +e
+          lc compare \
+            --baseline "${LC_BASELINE_DIAG}" \
+            --candidate "${CANDIDATE_DIAG}" \
+            --baseline-meta "${LC_BASELINE_META}" \
+            --criteria "${LC_CRITERIA}" \
+            --mode "${LC_COMPARE_MODE}" \
+            --out "${OUT_DIR}/compare"
+          CMP_EXIT=$?
+          set -e
+
+          echo "compare_exit=${CMP_EXIT}" >> "${GITHUB_OUTPUT}"
+          echo "compare_dir=${OUT_DIR}/compare" >> "${GITHUB_OUTPUT}"
+          echo "out_dir=${OUT_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload offline LoadCompass HTML & JSON artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-compass-regression-report
+          path: ${{ steps.lc_gate.outputs.out_dir }}
+          retention-days: 14
+
+      - name: Post or update PR summary comment
+        if: always() && github.event_name == 'pull_request' && steps.lc_gate.outputs.compare_dir != ''
+        uses: actions/github-script@v7
+        env:
+          COMPARE_MD: ${{ steps.lc_gate.outputs.compare_dir }}/comparison.md
+          COMPARE_EXIT: ${{ steps.lc_gate.outputs.compare_exit }}
+        with:
+          script: |
+            const fs = require('fs');
+            const mdPath = process.env.COMPARE_MD;
+            if (!fs.existsSync(mdPath)) {
+              core.info('No comparison.md found; skipping PR comment.');
+              return;
+            }
+            const marker = '<!-- load-compass-regression-gate -->';
+            const statusLine = process.env.COMPARE_EXIT === '0'
+              ? '✅ **LoadCompass Regression Gate: PASSED**'
+              : `❌ **LoadCompass Regression Gate: FAILED (exit ${process.env.COMPARE_EXIT})**`;
+            const body = `${marker}\n${statusLine}\n\n${fs.readFileSync(mdPath, 'utf8')}`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Enforce regression gate exit code
+        if: steps.lc_gate.outputs.compare_exit != '0'
+        shell: bash
+        run: |
+          echo "LoadCompass regression gate failed with exit code ${{ steps.lc_gate.outputs.compare_exit }}" >&2
+          exit "${{ steps.lc_gate.outputs.compare_exit }}"
