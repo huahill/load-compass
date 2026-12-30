@@ -6,8 +6,8 @@ rust-version = "1.80"
 license = "Apache-2.0"
 description = "Stateless Kubernetes performance baselines, native load engine, and staged L0-L3 capacity verification"
 readme = "README.md"
-homepage = "https://github.com/huahill/LoadCompass"
-repository = "https://github.com/huahill/LoadCompass"
+homepage = "https://github.com/huahill/load-compass"
+repository = "https://github.com/huahill/load-compass"
 keywords = ["kubernetes", "load-testing", "benchmark", "prometheus", "observability"]
 categories = ["command-line-utilities", "development-tools::profiling", "network-programming"]
 
