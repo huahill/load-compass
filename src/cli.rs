@@ -47,7 +47,7 @@ use std::os::unix::fs::DirBuilderExt;
 #[command(
     name = "lc",
     version,
-    about = "LoadCompass · Kubernetes baseline observation, native async load engine, and offline L0-L3 diagnosis"
+    about = "LoadCompass · Stateless HTTP/HTTP2/gRPC load engine, multi-stack baselines, sharded merge, and 6-layer L0-L3 diagnosis"
 )]
 struct Cli {
     /// Report and output language (en or zh; overrides LC_LANG and OS/shell locale auto-detection)

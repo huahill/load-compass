@@ -7,17 +7,17 @@
 [![Single Native Binary](https://img.shields.io/badge/runtime%20deps-0%20(native%20engine)-brightgreen.svg)](#compatibility)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> **Evidence-driven performance baselines, bottleneck isolation, and staged capacity verification for Kubernetes services — in a single standalone native Rust binary with a built-in async load engine.**
+> **Evidence-driven performance baselines, HTTP/HTTP2/gRPC load testing, stateless sharding, and 6-layer bottleneck isolation — in a single standalone Rust binary for bare-metal, VMs, Docker, and Kubernetes.**
 
 ---
 
 ## What Is LoadCompass?
 
-LoadCompass (`lc` / `loadcompass`) is a lightweight, stateless native Rust CLI (`tokio` + `hyper` + `native-tls`) that helps engineering teams answer three high-stakes performance questions using verifiable data instead of guesswork — with **zero Python, zero external `k6`, and zero external runtime dependencies**:
+LoadCompass (`lc` / `loadcompass`) is a lightweight, stateless, **environment-agnostic** native Rust CLI (`tokio` + `hyper` + `native-tls`) that works identically on **bare-metal Linux, VMs, Docker / Compose, and Kubernetes** — with **zero Python, zero external `k6`, and zero external runtime dependencies**. It helps teams answer three high-stakes performance questions with verifiable evidence instead of guesswork:
 
-1. **Where are resources actually spent today?** (L0 read-only observability baselines)
-2. **Which layer breaks first under load — should we scale Pods or fix a bottleneck?** (L1–L3 staged native load testing & layered root-cause diagnosis)
-3. **Did our optimization really make the service faster under comparable conditions?** (L1.5 comparability-gated regression comparison)
+1. **Where are resources actually spent today?** (L0 read-only observability across app runtimes, databases, caches, queues, and gateways)
+2. **Which layer breaks first under load — should we scale replicas or fix a bottleneck?** (L1–L3 native HTTP/1.1, HTTP/2 & gRPC load testing, stepped ceiling discovery, stateless sharding, and 6-layer root-cause diagnosis)
+3. **Did our change really improve performance — and does adding replicas scale linearly?** (6-dimension comparability-gated regression & `1 -> 2 -> N` scaling audits, turnkey CI gates, and built-in MCP server)
 
 Every HTML report LoadCompass generates is a **single self-contained offline file** with **zero JavaScript, zero external assets, and strict CSP**. Output language automatically follows your OS/shell locale (Chinese or English, falling back to English), and can be overridden anytime via `--lang en|zh` or `LC_LANG=en|zh`.
 
@@ -27,21 +27,22 @@ Every HTML report LoadCompass generates is a **single self-contained offline fil
 
 | Common Engineering Pain Point | How LoadCompass Solves It |
 | --- | --- |
-| **Guessing whether to scale Pods** — Latency spikes, so teams blindly add replicas without knowing if CPU, CFS throttling, host nodes, GC, DB pools, or downstream RPCs are the bottleneck. | **6-layer elimination audit** separates generator limits, network/TLS, payload transfer, Pod CPU/memory/CFS throttling, host node saturation, and app runtime/downstream I/O, spotlighting the real bottleneck in one glance. |
-| **"HTTP 200 / 202" false positives** — Load tools report 100% HTTP success while business assertions fail, the load generator silently caps concurrency, or async workers die behind a fast `202 Accepted`. | **4-layer traffic accounting** (planned vs. arrived vs. HTTP vs. business success) + **submit vs. terminal completion tracking** + automatic distortion counterexamples (`CONCURRENCY_CAPPED`, `HTTP_OK_BUSINESS_FAILED`, `SUBMIT_OK_TERMINAL_FAILED`). |
-| **Uncomparable "before vs. after" tests** — Comparing runs with different replica counts, data volumes, sampling steps, or mocked vs. real dependencies produces misleading regression claims. | **6-dimension comparability gate** checks scenario/load, revision, quota/replicas, data scale, sampling, dependencies, and chain topology — refusing regression verdicts whenever conditions are incomparable. |
+| **Guessing whether to scale instances** — Latency spikes, so teams blindly add replicas without knowing if CPU, CFS throttling, host nodes, GC/event-loop, DB/Redis/MQ, or downstream RPCs are the bottleneck. | **6-layer elimination audit** separates generator limits, network/TLS, payload transfer, container/host resources, multi-language runtimes (JVM / Go / Node.js / Python / Rust / .NET), DB/Cache/MQ/Gateway engines, distributed trace spans, and CPU profiles — spotlighting the real bottleneck at a glance. |
+| **"HTTP 200 / 202" false positives** — Load tools report 100% HTTP success while business assertions fail, the load generator silently caps concurrency, or async workers die behind a fast `202 Accepted`. | **4-layer traffic accounting** (planned vs. arrived vs. HTTP vs. business success) + **submit vs. terminal completion tracking** + **async queue starvation detection** + automatic distortion counterexamples (`CONCURRENCY_CAPPED`, `HTTP_OK_BUSINESS_FAILED`, `SUBMIT_OK_TERMINAL_FAILED`). |
+| **Uncomparable "before vs. after" & multi-replica tests** — Comparing runs with different replica counts, data volumes, sampling steps, or mocked vs. real dependencies produces misleading claims. | **6-dimension comparability gate** (`lc compare`) checks scenario/load, revision, quota/replicas, data scale, sampling, dependencies, and topology — plus **`--mode scaling`** to expose sub-linear `1 -> 2 -> N` scaling and multi-replica contention. |
 | **Fear of load-testing write & multi-service flows** — Teams avoid testing writes or async pipelines for fear of polluting shared databases, leaking secrets, or leaving orphan tasks. | **Strict staged guardrails**: `LC_*` runtime env headers (never written to disk), loopback-first execution, explicit non-prod remote gate, pre-flight misrouting & late-callback rejection probes, graceful drain, cleanup, and zero-residue verification. |
 
 ---
 
 ## Capabilities (L0 → L3)
 
-| Level | Focus | Key Capabilities |
+| Level / Mode | Focus | Key Capabilities |
 | --- | --- | --- |
-| **L0 · Observe** | Resource baselines | Offline demo & export analysis (`demo`, `observe`); read-only K8s snapshots & Prometheus range collection (`collect`) with historical limits, CFS throttling, Pod packet drops, anonymized host CPU, JVM/HikariCP signals, and **multi-standard HTTP traffic shares** (OpenTelemetry / Micrometer / generic Prometheus). |
-| **L1 · Read-Only Load** | Query capacity & diagnosis | Offline plan safety review (`plan`), runtime `LC_*` auth headers (zero secrets on disk), deterministic smooth-weighted multi-endpoint mixes, built-in native Rust async load engine (`run`) with HTTP/1.1 Keep-Alive connection pooling (`--no-keepalive`), automatic W3C `traceparent` injection & slow `trace_id` capture (`--no-trace-w3c`), sanitized experiment parameter snapshots (`--param KEY=VALUE`), microsecond HTTP phase timing & real-time auto-stop, read-only distributed trace collection from Tempo / Jaeger / Zipkin (`traces`), 6-layer + internal Span bottleneck diagnosis + 5-lever framework-agnostic tuning recommendations (`diagnose --traces`), zero-JS HTML reports (`report`), and 6-dimension regression comparison with parameter change diffs (`compare`). |
-| **L2 · Isolated Writes** | Writes & async jobs | Explicit `level: "L2"` 6-domain isolation gate (`credentials`, `database`, `cache`, `queue`, `scheduler`, `external_calls`), declarative JSON body templates & response extraction, async polling & cancel, pre-flight misrouting probe, `--max-terminal-failure-rate` stop guard, graceful drain, cleanup, and zero-residue verification. |
-| **L3 · Full-Chain** | Multi-service flows | Explicit `level: "L3"` topology gate (`>= 2` real isolated services, blocking shared/unknown), per-iteration `X-LoadCompass-Trace` correlation, pre-flight late-callback rejection probe, post-drain hop trace collection, end-to-end multi-hop bottleneck attribution (`CHAIN_HOP_BOTTLENECK`), and explicit mock/environment-diff disclosure. |
+| **L0 · Observe** | Multi-stack resource baselines | Offline demo & export analysis (`demo`, `observe`); read-only Prometheus & optional Kubernetes collection (`collect`) covering container/host resources, MySQL/PostgreSQL, Redis, Kafka/RabbitMQ/RocketMQ, Elasticsearch/OpenSearch, MongoDB, Memcached, NGINX Ingress, Envoy, multi-language runtimes (JVM / Go / Node.js / Python / Rust / .NET), custom declarative `--signal-profile` JSON, and multi-standard HTTP traffic shares (OpenTelemetry / Micrometer / Prometheus). |
+| **L1 · Read-Only Load** | Query capacity, ceiling & diagnosis | Zero-spec 30s probe (`quick`), offline plan review (`plan`), native Rust async engine (`run`) supporting **HTTP/1.1 Keep-Alive, HTTP/2 multiplexing, and zero-`protoc` gRPC unary calls**, smooth-weighted mixes, W3C `traceparent` capture, **stepped ceiling discovery with live host/Pod backpressure guards (`discover`)**, **stateless horizontal sharding & offline HDR merge (`run --shard i/N` + `merge`)**, Tempo/Jaeger/Zipkin span attribution (`traces`), Pyroscope/`pprof`/folded-stack CPU profiling (`profile`), 6-layer diagnosis (`diagnose`), zero-JS HTML reports (`report`), and regression + scaling audits (`compare --mode regression\|scaling`). |
+| **L2 · Isolated Writes** | Writes, mixed loads & lifecycles | Explicit `level: "L2"` 6-domain isolation gate, concurrent mixed `workloads` (L1 reads + L2 writes), stateful sequential `phases` (`CREATE -> STOP -> DELETE` with `export_pool`/`from_pool`), pre-flight misrouting probe, async polling & queue fairness detection, `--max-terminal-failure-rate` stop guard, graceful drain, cleanup, and zero-residue verification. |
+| **L3 · Full-Chain** | Multi-service flows & shadow routing | Explicit `level: "L3"` topology gate (`>= 2` real isolated services), `X-LoadCompass-Trace` correlation, late-callback rejection probe, progressive de-mocking & header-routed shadow traffic playbooks, hop bottleneck (`CHAIN_HOP_BOTTLENECK`), and cross-service timeout/backpressure retry-storm attribution (`CHAIN_RETRY_STORM`). |
+| **CI & AI Agents** | Closed-loop automation | Built-in read-only/offline **stdio JSON-RPC 2.0 MCP server (`lc mcp`)**, turnkey GitHub Actions & GitLab CI regression gate templates (`examples/ci/`), and bundled Agent Skills (`skills/load-compass/`). |
 
 ---
 
@@ -49,17 +50,18 @@ Every HTML report LoadCompass generates is a **single self-contained offline fil
 
 ### 1. Install
 
-Standalone native binaries for **Linux (`x86_64`, `arm64`)**, **macOS (`arm64`, `x86_64`)**, and **Windows (`x86_64`)**, plus official multi-arch container images (`ghcr.io/huahill/load-compass`) — zero runtime dependencies.
+Prebuilt archives for **Linux (`x86_64`, `arm64`)**, **macOS (`arm64`, `x86_64`)**, and **Windows (`x86_64`)**, plus official multi-arch container images (`ghcr.io/huahill/load-compass`) — zero runtime dependencies.
 
 ```sh
-# Option A: download the raw binary directly from GitHub Releases
+# Option A: download and extract from GitHub Releases
 # macOS / Linux:
-chmod +x lc-<os>-<arch>
-mv lc-<os>-<arch> /usr/local/bin/lc
+tar -xzf lc-<os>-<arch>.tar.gz
+mv lc /usr/local/bin/lc
 lc --help
 
 # Windows (PowerShell):
-.\lc-windows-x86_64.exe --help
+Expand-Archive lc-windows-x86_64.zip -DestinationPath .\lc
+.\lc\lc.exe --help
 
 # Option B: install via cargo-binstall or build from source (Rust 1.80+)
 cargo binstall load-compass
@@ -71,7 +73,7 @@ docker run --rm ghcr.io/huahill/load-compass:latest --help
 
 ### 2. Quick Read-Only Probe in 30 Seconds (`lc quick`, Zero Config File)
 
-Need a fast read-only check on a local or authorized non-production HTTP endpoint without writing a `spec.json` first? `lc quick` enforces read-only `GET`/`HEAD`, built-in error/staleness stop guards, live terminal progress, and writes standard `plan.json`, `execution.json`, and `metrics.json` artifacts:
+Need a fast read-only check on any local or authorized non-production HTTP endpoint (bare-metal, VM, Docker, or Kubernetes) without writing a `spec.json` first? `lc quick` enforces read-only `GET`/`HEAD`, built-in error/staleness stop guards, live terminal progress, and writes standard `plan.json`, `execution.json`, and `metrics.json` artifacts:
 
 ```sh
 out=$(mktemp -d)
@@ -102,7 +104,7 @@ lc diagnose --execution "$out/quick/execution.json" --out "$out/diag"
 lc report --diagnosis "$out/diag/diagnosis.json" --metrics "$out/quick/metrics.json" --out "$out/report"
 ```
 
-> Pass `-q` / `--quiet` to suppress live `stderr` progress output in CI scripts. When you need weighted multi-endpoint mixes, stepped ceiling discovery (`lc discover`), or L2/L3 write verification, graduate to a reviewed `spec.json` via `lc plan` → `lc run`.
+> Pass `-q` / `--quiet` to suppress live `stderr` progress output in CI scripts. Graduate to `lc plan` → `lc run` / `lc discover` when you need HTTP/2, gRPC, weighted mixes, sharding, or L2/L3 write verification.
 
 ### 3. Try Offline Demo & Synthetic Reports (Zero Network Access)
 
@@ -129,103 +131,64 @@ lc report \
   --out "$out/report"
 ```
 
-### 4. L0 · Live Read-Only Cluster Observation
-
-Collect short-window Prometheus history + K8s backend diagnostics + read-only endpoint traffic shares (requires authorized kubeconfig & `kubectl`):
-
-```sh
-out=$(mktemp -d)
-lc collect \
-  --kubeconfig /path/to/nonprod.kubeconfig \
-  --environment staging \
-  --namespace app-ns \
-  --deployment my-service \
-  --container my-service \
-  --prom-namespace monitoring \
-  --minutes 30 \
-  --step-seconds 15 \
-  --out "$out/l0"
-```
-
-### 5. L1 · Guarded Read-Only Load, Diagnosis & Regression
-
-Start directly from the multi-endpoint weighted template [examples/l1-weighted-mix.example.json](examples/l1-weighted-mix.example.json) (or single-endpoint [examples/l1.1-plan.example.json](examples/l1.1-plan.example.json)):
+### 4. Stepped Ceiling Discovery, Stateless Sharding & Multi-Replica Audits
 
 ```sh
 out=$(mktemp -d)
 
-# 1) Offline safety review (zero network requests)
+# Review a weighted HTTP/1.1, HTTP/2, or gRPC spec offline
 lc plan --spec examples/l1-weighted-mix.example.json --out "$out/plan"
 
-# 2) Dry-run to validate execution config without sending traffic (runtime auth uses LC_* env vars only)
-export LC_AUTH_TOKEN="Bearer your-nonprod-token"
-lc run --plan "$out/plan/plan.json" --scenario readonly-weighted-mix \
-  --base-url http://127.0.0.1:8080 --dry-run --out "$out/dry"
+# Stepped ceiling discovery with live Prometheus/host CPU backpressure guard (works via --telemetry-url or --kubeconfig)
+lc discover --plan "$out/plan/plan.json" --scenario readonly-weighted-mix \
+  --base-url http://127.0.0.1:8080 --rates 25,50,100,150 \
+  --telemetry-url http://127.0.0.1:9090 --max-host-cpu-ratio 0.80 \
+  --out "$out/discover"
 
-# 3) Guarded execution via built-in native Rust engine (remote non-prod requires --allow-remote-host + stop guards)
-lc run --plan "$out/plan/plan.json" --scenario readonly-weighted-mix \
-  --base-url https://staging.example.test \
-  --allow-remote-host staging.example.test \
-  --max-error-rate 0.05 --max-stale-seconds 10 --max-p95-latency-ms 1000 \
-  --out "$out/run"
+# Stateless horizontal sharding across bare-metal/VM hosts, Docker Compose, or K8s Indexed Jobs + offline HDR merge
+for i in 1 2 3; do
+  lc run --plan "$out/plan/plan.json" --scenario readonly-weighted-mix \
+    --base-url http://127.0.0.1:8080 --shard "${i}/3" --run-group "scale-1" \
+    --out "$out/shard-${i}" &
+done
+wait
+lc merge --input "$out/shard-1" --input "$out/shard-2" --input "$out/shard-3" --out "$out/merged"
 
-# 4) Optional: pull slow-request spans from Grafana Tempo / Jaeger / Zipkin (read-only via K8s proxy or --backend-url)
-lc traces --execution "$out/run/execution.json" \
-  --kubeconfig /path/to/nonprod.kubeconfig \
-  --trace-namespace monitoring --trace-service tempo \
-  --out "$out/traces"
-
-# 5) Offline diagnosis & zero-JS HTML report (add --traces to pinpoint slow SQL / downstream RPCs & N+1 loops)
-lc diagnose --execution "$out/run/execution.json" --service "$out/l0/summary.json" \
-  --traces "$out/traces/traces.json" --out "$out/diag"
-lc report --diagnosis "$out/diag/diagnosis.json" --metrics "$out/run/metrics.json" --out "$out/report"
-
-# 6) Cross-run regression comparison (6-dimension comparability gate)
-lc compare \
-  --baseline "$out/baseline/diagnosis.json" \
-  --candidate "$out/candidate/diagnosis.json" \
-  --baseline-meta "$out/baseline-meta.json" \
-  --candidate-meta "$out/candidate-meta.json" \
-  --out "$out/compare"
+# Regression comparison or 1 -> 2 -> N multi-replica scaling linearity audit
+lc compare --mode scaling \
+  --baseline "$out/diag-1rep/diagnosis.json" \
+  --candidate "$out/diag-2rep/diagnosis.json" \
+  --out "$out/scaling"
 ```
 
-### 6. L2 Isolated Writes & L3 Multi-Service Full-Chain
+### 5. L2 Isolated Writes, L3 Shadow-Routing & Turnkey CI Gates
 
-Review the bundled synthetic L2 and L3 specifications offline, or deploy the reusable Kubernetes sandbox kit ([examples/k8s-l2-sandbox/README.md](examples/k8s-l2-sandbox/README.md)) with shared WireMock, zero-code Nginx misrouting guard, and cleanup sidecar:
+- **L2 / L3 plans & progressive de-mocking**: review [examples/l2-write-plan.example.json](examples/l2-write-plan.example.json), [examples/l3-chain-plan.example.json](examples/l3-chain-plan.example.json), the progressive de-mocking & shadow-routing kit ([examples/l3-progressive-democking/README.md](examples/l3-progressive-democking/README.md)), or the Kubernetes L2 sandbox kit ([examples/k8s-l2-sandbox/README.md](examples/k8s-l2-sandbox/README.md)).
+- **Turnkey CI/CD regression gates**: drop [examples/ci/github-actions-regression.yml](examples/ci/github-actions-regression.yml) or [examples/ci/gitlab-ci-regression.yml](examples/ci/gitlab-ci-regression.yml) into your repo to comment `comparison.md` on PRs/MRs and fail non-zero (`exit 3`) on regressions.
 
-```sh
-out=$(mktemp -d)
-lc plan --spec examples/l2-write-plan.example.json --out "$out/plan-l2"
-lc plan --spec examples/l3-chain-plan.example.json --out "$out/plan-l3"
-```
-
-See the [Complete Usage Guide](docs/en/guide.md) for full JSON schemas (`headers_from_env`, `selection: "weighted"`, L2 `isolation` & `poll`, L3 `chain` & `trace_query`) and exit codes.
+See the [Complete Usage Guide](docs/en/guide.md) for all subcommands (`collect`, `traces`, `profile`, `merge`, `mcp`), custom `--signal-profile` JSON, and exit codes.
 
 ---
 
-## AI & Agent Integration (Agent Skills)
+## AI & Agent Integration (MCP Server & Agent Skills)
 
-LoadCompass is designed to be **agent-native** — every command is stateless, writes structured JSON (`summary.json`, `plan.json`, `diagnosis.json`, `comparison.json`) alongside a zero-JS offline HTML report, uses deterministic exit codes (`0` pass, `2` invalid input, `3` blocked/breached/not comparable, `4` failed, `5` stopped by guard), and enforces hard safety guardrails so an AI agent cannot accidentally hit production or persist credentials.
+LoadCompass is **agent-native** out of the box:
 
-This repository bundles ready-to-use **Agent Skills** ([skills/load-compass/SKILL.md](skills/load-compass/SKILL.md) and short trigger [skills/lc/SKILL.md](skills/lc/SKILL.md)) compatible with **Claude Code**, **Codex**, **Antigravity**, **Cursor**, and other Agent Skills clients:
-
-```sh
-# 1) Make sure `lc` is on PATH (download from Releases or `cargo install --path .`)
-lc --version
-
-# 2) Install the bundled skills via the Agent Skills CLI
-npx skills add huahill/LoadCompass
-
-# Or clone and symlink manually into your agent's skills directory (e.g. ~/.agents/skills or ~/.claude/skills)
-git clone https://github.com/huahill/LoadCompass.git
-ln -s "$PWD/LoadCompass/skills/load-compass" ~/.agents/skills/load-compass
-ln -s "$PWD/LoadCompass/skills/lc" ~/.agents/skills/lc
-```
-
-Once installed, ask your AI agent directly:
-- *"Use `$lc` to generate an offline demo baseline and walk me through the report."*
-- *"Use `$lc` with kubeconfig `<path>` to collect a 30-minute read-only L0 baseline and endpoint traffic shares for `<deployment>` in `<namespace>`."*
-- *"Use `$lc` to review this L1/L2 plan offline, run a guarded non-prod load test with stop thresholds, and diagnose which layer bottlenecks first."*
+- **Built-in Stdio MCP Server (`lc mcp`)**: exposes strictly offline/read-only analysis tools (`lc_demo`, `lc_observe`, `lc_plan`, `lc_diagnose`, `lc_report`, `lc_compare`, `lc_profile`) over JSON-RPC 2.0 stdio without ever exposing remote load generation (`run`/`discover`) or cluster mutations:
+  ```json
+  {
+    "mcpServers": {
+      "load-compass": {
+        "command": "lc",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+- **Bundled Agent Skills**: [skills/load-compass/SKILL.md](skills/load-compass/SKILL.md) and short trigger [skills/lc/SKILL.md](skills/lc/SKILL.md) for **Claude Code**, **Codex**, **Antigravity**, **Cursor**, and other Agent Skills clients:
+  ```sh
+  npx skills add huahill/load-compass
+  ```
 
 ---
 
@@ -233,8 +196,8 @@ Once installed, ask your AI agent directly:
 
 | Capability | Required | Optional |
 | --- | --- | --- |
-| `demo`, `observe`, `plan`, `run`, `diagnose`, `report`, `compare` | Standalone `lc` binary (Linux / macOS / Windows) | None (native Rust async load engine built in) |
-| `collect`, `traces` (live read-only K8s / Prometheus / Tempo / Jaeger / Zipkin) | Standalone `lc` binary & trusted kubeconfig (or `--backend-url`) | `kubectl` (for K8s API service proxy) |
+| `demo`, `observe`, `plan`, `quick`, `run`, `merge`, `discover`, `diagnose`, `report`, `compare`, `mcp` | Standalone `lc` binary (Linux / macOS / Windows) | None (works on bare-metal, VMs, Docker, or Kubernetes) |
+| `collect`, `traces`, `profile` (live read-only Prometheus / Tempo / Jaeger / Zipkin / Pyroscope) | Standalone `lc` binary + direct `--backend-url` / `--telemetry-url` or trusted `--kubeconfig` | `kubectl` (only when querying via Kubernetes API service proxy) |
 
 ---
 
