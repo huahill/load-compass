@@ -95,7 +95,9 @@ fn validated_base_url(value: &str, allow_remote_host: Option<&str>) -> Result<(S
         return Ok((origin, "loopback".into()));
     }
     let Some(allowed_raw) = allow_remote_host else {
-        return fail("base URL must be a plain loopback origin");
+        return fail(
+            "base URL must be a plain loopback origin (for explicitly authorized non-production remote hosts, pass --allow-remote-host <host>)",
+        );
     };
     static HOST_RE: OnceLock<Regex> = OnceLock::new();
     let host_re =
