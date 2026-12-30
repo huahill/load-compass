@@ -6,6 +6,15 @@ This file records notable changes to LoadCompass. It follows
 
 ## [Unreleased]
 
+### Changed
+
+- Unified the TLS stack onto pure-Rust `rustls` (`ring` + `webpki-roots` + OS `rustls-native-certs`) across HTTP/1.1, HTTP/2, gRPC, and HTTP/3, removing `native-tls` and vendored Linux C OpenSSL (`openssl-sys` / `openssl-src`) completely while preserving strict certificate verification.
+
+### Added
+
+- Native HTTP/3 (QUIC) load generation (`quinn` + `h3`): scenarios, steps, workloads, and phases now accept `"protocol": "http3"`, and `lc quick` accepts `--protocol http1|http2|http3`, with pre-flight `https://` enforcement, multiplexed QUIC connection reuse, microsecond phase timing, and W3C `traceparent` propagation.
+- Optional `--ca-cert <PEM>` flag on `lc quick`, `lc run`, and `lc discover` to trust custom/internal non-production CA certificates via `rustls` without ever disabling TLS certificate verification.
+
 ## [0.2.0] - 2026-12-30
 
 ### Security

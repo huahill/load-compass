@@ -1150,14 +1150,14 @@ fn validate_chain(val: &Value, label: &str) -> Result<Value> {
 
 fn validate_protocol(val: Option<&Value>, label: &str, default_proto: &str) -> Result<String> {
     let raw = match val.filter(|v| !v.is_null()) {
-        Some(v) => v
-            .as_str()
-            .ok_or_else(|| PlanInputError(format!("{label} must be http1, http2, or grpc")))?,
+        Some(v) => v.as_str().ok_or_else(|| {
+            PlanInputError(format!("{label} must be http1, http2, http3, or grpc"))
+        })?,
         None => default_proto,
     };
     let lower = raw.trim().to_ascii_lowercase();
-    if !matches!(lower.as_str(), "http1" | "http2" | "grpc") {
-        return fail(format!("{label} must be http1, http2, or grpc"));
+    if !matches!(lower.as_str(), "http1" | "http2" | "http3" | "grpc") {
+        return fail(format!("{label} must be http1, http2, http3, or grpc"));
     }
     Ok(lower)
 }

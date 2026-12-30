@@ -47,7 +47,7 @@ use std::os::unix::fs::DirBuilderExt;
 #[command(
     name = "lc",
     version,
-    about = "LoadCompass · Stateless HTTP/HTTP2/gRPC load engine, multi-stack baselines, sharded merge, and 6-layer L0-L3 diagnosis"
+    about = "LoadCompass · Stateless HTTP/1.1, HTTP/2, HTTP/3, and gRPC load engine, multi-stack baselines, sharded merge, and 6-layer L0-L3 diagnosis"
 )]
 struct Cli {
     /// Report and output language (en or zh; overrides LC_LANG and OS/shell locale auto-detection)
@@ -128,6 +128,12 @@ struct QuickCmdArgs {
     /// Read-only HTTP method (GET or HEAD, default: GET)
     #[arg(long, default_value = "GET")]
     method: String,
+    /// HTTP transport protocol (http1, http2, or http3; http3 requires https://)
+    #[arg(long, default_value = "http1")]
+    protocol: String,
+    /// Optional custom PEM root CA certificate file for non-prod/self-signed HTTPS or HTTP/3 endpoints
+    #[arg(long = "ca-cert")]
+    ca_cert: Option<PathBuf>,
     /// Target arrival rate in requests per second (default: 10)
     #[arg(long, default_value_t = 10)]
     rate: i64,
@@ -237,6 +243,9 @@ struct RunCmdArgs {
     /// Optional sanitized shared run-group identifier across sibling shards (requires --shard)
     #[arg(long = "run-group", value_parser = validate_run_group)]
     run_group: Option<String>,
+    /// Optional custom PEM root CA certificate file for non-prod/self-signed HTTPS or HTTP/3 endpoints
+    #[arg(long = "ca-cert")]
+    ca_cert: Option<PathBuf>,
     /// New output directory (refuses existing paths)
     #[arg(long)]
     out: PathBuf,
@@ -344,6 +353,9 @@ struct DiscoverCmdArgs {
     /// Optional sanitized experiment parameters (repeatable KEY=VALUE)
     #[arg(long = "param", value_parser = validate_runtime_param)]
     params: Vec<(String, String)>,
+    /// Optional custom PEM root CA certificate file for non-prod/self-signed HTTPS or HTTP/3 endpoints
+    #[arg(long = "ca-cert")]
+    ca_cert: Option<PathBuf>,
     /// New output directory (refuses existing paths)
     #[arg(long)]
     out: PathBuf,
@@ -898,6 +910,13 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
             "lc quick is strictly read-only and only allows GET or HEAD (use lc plan + lc run for L2 writes)",
         );
     }
+    let proto_lower = args.protocol.trim().to_ascii_lowercase();
+    if !matches!(proto_lower.as_str(), "http1" | "http2" | "http3") {
+        return cli_err("lc quick --protocol must be http1, http2, or http3");
+    }
+    if let Err(e) = crate::tls::TlsContext::from_ca_cert(args.ca_cert.as_deref()) {
+        return cli_err(&e);
+    }
     if args.rate <= 0 || args.duration <= 0 {
         return cli_err("--rate and --duration must be positive integers");
     }
@@ -930,6 +949,7 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
     let mut step = json!({
         "name": "quick-probe",
         "method": method_upper,
+        "protocol": proto_lower,
         "path": rel_path,
         "query": Value::Object(query),
         "effect": "read",
@@ -1023,6 +1043,7 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         show_progress,
         shard: None,
         run_group: None,
+        ca_cert: args.ca_cert,
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1088,6 +1109,9 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
     if args.run_group.is_some() && args.shard.is_none() {
         return cli_err("--run-group requires --shard INDEX/TOTAL");
     }
+    if let Err(e) = crate::tls::TlsContext::from_ca_cert(args.ca_cert.as_deref()) {
+        return cli_err(&e);
+    }
     let mut execution = match load_execution_plan_for_shard(
         &args.plan,
         &args.scenario,
@@ -1152,6 +1176,7 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
         show_progress,
         shard: args.shard,
         run_group: args.run_group,
+        ca_cert: args.ca_cert,
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -1231,6 +1256,9 @@ fn cmd_discover(args: DiscoverCmdArgs, lang: Lang, show_progress: bool) -> u8 {
     }
     if args.telemetry_url.is_some() && args.kubeconfig.is_some() {
         return cli_err("specify either --telemetry-url or --kubeconfig, not both");
+    }
+    if let Err(e) = crate::tls::TlsContext::from_ca_cert(args.ca_cert.as_deref()) {
+        return cli_err(&e);
     }
     let execution = match load_execution_plan_with_guard_mode(
         &args.plan,
@@ -1363,6 +1391,7 @@ fn cmd_discover(args: DiscoverCmdArgs, lang: Lang, show_progress: bool) -> u8 {
         show_progress,
         shard: None,
         run_group: None,
+        ca_cert: args.ca_cert,
     };
     let cfg = DiscoverConfig {
         execution,

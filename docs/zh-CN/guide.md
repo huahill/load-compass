@@ -81,7 +81,7 @@ lc quick \
   --out "$out/quick"
 ```
 
-- **内置安全护栏**：`lc quick` 严格仅允许 `GET`/`HEAD`（拒绝任何写方法），默认开启 `--max-error-rate 0.05` 与 `--max-stale-seconds 10` 自动停测；默认仅允许本机回环，访问非生产远程目标必须显式指定 `--allow-remote-host` 与非生产 `--environment`，并支持通过 `--header-from-env HEADER=LC_ENV_VAR` 传入运行时鉴权头（零凭据落盘）。
+- **内置安全护栏**：`lc quick` 严格仅允许 `GET`/`HEAD`（拒绝任何写方法），支持 `--protocol http1|http2|http3`（`http3` 强制要求 `https://`）与可选 `--ca-cert <PEM>`（向纯 Rust `rustls` 追加内部非生产 CA 证书，绝不跳过证书校验），默认开启 `--max-error-rate 0.05` 与 `--max-stale-seconds 10` 自动停测；默认仅允许本机回环，访问非生产远程目标必须显式指定 `--allow-remote-host` 与非生产 `--environment`，并支持通过 `--header-from-env HEADER=LC_ENV_VAR` 传入运行时鉴权头（零凭据落盘）。
 - **无缝衔接诊断报告**：自动输出标准的 `plan.json`、`execution.json`、`metrics.json` 与 W3C `slow_traces`，可直接交给 `lc diagnose`、`lc traces` 与 `lc report`。支持 `--expect-json-path <$.path> --expect-json-type <type>` 或 `--expect-contains <文本>` 业务断言（`GET` 默认校验响应体非空）。
 
 ### 运行时认证头（`headers_from_env`，零凭据落盘）
@@ -121,7 +121,7 @@ lc quick \
 
 ### 受控执行、分布式链路追踪与非生产远程门禁
 
-- `lc run` 默认开启按目标 Origin 复用的 **HTTP/1.1 Keep-Alive 连接池**（避免每次请求重复 TCP/TLS 握手掩盖真实业务吞吐）；如需专门压测网关建连/TLS 握手能力，可传入 `--no-keepalive` 强制每次请求新建短连接。
+- `lc run` 默认开启按目标 Origin 复用的**连接池与多路复用**，并在全协议上统一采用纯 Rust `rustls` TLS 栈（场景/步骤/负载流/阶段支持 `"protocol": "http1" | "http2" | "http3" | "grpc"`，涵盖 HTTP/1.1 Keep-Alive、HTTP/2 ALPN/`h2c`、零 `protoc` gRPC 一元调用与原生 HTTP/3 QUIC 多路复用）。在 `lc quick` / `lc run` / `lc discover` 中可通过 `--ca-cert <PEM>` 信任非生产内部 CA（始终保持严格证书校验）；如需专门压测网关建连/TLS 握手能力，可传入 `--no-keepalive` 强制每次请求新建短连接。
 - `lc run` 默认自动为每次请求注入标准 W3C Trace Context `traceparent: 00-<trace_id>-<span_id>-01` 请求头，并自动将最慢的 Top-N 请求 `trace_id` 写入 `execution.json`（`summary.slow_traces`）；如需关闭可传入 `--no-trace-w3c`。
 - 使用 `lc traces --execution <execution.json> --kubeconfig <文件> --trace-namespace <ns> --trace-service <svc> --out <目录>`（或 `--backend-url <http(s)://...>`）可经 K8s API Service Proxy（免端口转发）或直连方式只读拉取 **Grafana Tempo**（OTLP JSON）、**Jaeger** 或 **Zipkin v2** 链路并聚合脱敏内部 Span；在 `lc diagnose` 中传入 `--traces <traces.json>` 即可在离线 HTML 报告中直接标出最慢 SQL、下游 RPC 热点（`TRACE_SPAN_BOTTLENECK`）与疑似 `N+1` 循环调用。
 - 默认仅允许本机回环地址（`localhost`、`127.0.0.1`、`[::1]`）。

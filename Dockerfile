@@ -23,7 +23,7 @@ USER 10001:10001
 WORKDIR /work
 
 LABEL org.opencontainers.image.title="LoadCompass" \
-      org.opencontainers.image.description="Stateless Rust CLI for HTTP/HTTP2/gRPC load testing, sharded HDR merge, and 6-layer L0-L3 diagnosis" \
+      org.opencontainers.image.description="Stateless Rust CLI for HTTP/1.1, HTTP/2, HTTP/3, and gRPC load testing, sharded HDR merge, and 6-layer L0-L3 diagnosis" \
       org.opencontainers.image.source="https://github.com/huahill/load-compass" \
       org.opencontainers.image.licenses="Apache-2.0"
 

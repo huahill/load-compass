@@ -30,7 +30,7 @@ flowchart LR
 | L0 Live Read-Only Collection | `src/cluster.rs`, `src/prometheus.rs` | Authorized read-only queries, sidecar/Prometheus auto-filtering, multi-standard HTTP adapters, MySQL/PostgreSQL engine diagnostics |
 | Middleware, Runtime & Gateway Profiles | `src/middleware.rs`, `src/signal_profiles.rs` | Environment-agnostic declarative PromQL signal profiles (`--signal-profile`), strict `{{scope}}` & zero-credential validation, built-in Redis, Kafka/RabbitMQ/RocketMQ, Elasticsearch/OpenSearch, MongoDB, Memcached, NGINX Ingress, Envoy, and Go/Node.js/Python/Rust/.NET runtimes |
 | L1–L3 Plan Safety Review | `src/planning.rs` | Zero network/subprocess during review, `LC_*` env-only headers, L2/L3 isolation & topology gates, concurrent `workloads` & stateful `phases` |
-| Native Load Engine, HTTP/2 & gRPC | `src/engine.rs`, `src/grpc.rs` | Built-in `tokio` + `hyper` + `native-tls` constant-arrival-rate engine, HTTP/1.1 Keep-Alive & HTTP/2 ALPN/`h2c` multiplexing, zero-`protoc` gRPC unary framing, W3C `traceparent` injection & slow `trace_id` capture, microsecond phase timing, real-time stop guards, misrouting/late-callback probes, drain, cleanup & residue check |
+| Native Load Engine, HTTP/2, HTTP/3 & gRPC | `src/engine.rs`, `src/tls.rs`, `src/grpc.rs` | Built-in `tokio` + `hyper` + `quinn`/`h3` + unified pure-Rust `rustls` (`ring` + `webpki-roots` + OS roots + `--ca-cert`) constant-arrival-rate engine, HTTP/1.1 Keep-Alive, HTTP/2 ALPN/`h2c`, HTTP/3 QUIC multiplexing, zero-`protoc` gRPC unary framing, W3C `traceparent` injection & slow `trace_id` capture, microsecond phase timing, real-time stop guards, misrouting/late-callback probes, drain, cleanup & residue check |
 | Stepped Ceiling Discovery | `src/discover.rs` | Ascending stepped arrival rates with client guards plus live host CPU / Pod memory backpressure guards (`--telemetry-url` or `--kubeconfig`), Sweet Spot & Saturation Knee detection |
 | Stateless Sharding & Offline HDR Merge | `src/merge.rs` | Exact rate/iteration conservation (`--shard i/N`), disjoint strided `{{iter}}` IDs, pure-Rust sparse log-linear HDR histograms (`< 0.4%` max relative error), complete `1..=N` merge, worst-shard (`max`) generator headroom preservation |
 | Distributed Trace & CPU Profile Correlation | `src/tracing.rs`, `src/profiling.rs` | Read-only Tempo (OTLP JSON), Jaeger, Zipkin v2 span aggregation (`N+1` detection) and Pyroscope / `pprof -top` / folded-stack CPU hotspot summaries |
@@ -61,7 +61,7 @@ LoadCompass separates performance engineering into four explicit verification le
 ## Environment-Agnostic & Multi-Language Principle
 
 - **Works in any runtime environment**: bare-metal Linux, VMs, Docker / Compose, or Kubernetes. Direct URL collection (`--telemetry-url`, `--backend-url`), declarative `--signal-profile` JSON, and stateless sharding (`--shard i/N` + `lc merge`) require zero Kubernetes dependency; Kubernetes Service Proxy integration is strictly optional.
-- **Layers 1–5 are 100% language & framework agnostic**: generator headroom, HTTP/HTTP2/gRPC phase timing (`blocked/connecting/tls/waiting/receiving`), container/host CPU/memory/throttling/network telemetry work identically for Java, Go, Node.js, Python, Rust, or .NET services.
+- **Layers 1–5 are 100% language & framework agnostic**: generator headroom, HTTP/1.1 · HTTP/2 · HTTP/3 · gRPC phase timing (`blocked/connecting/tls/waiting/receiving`), container/host CPU/memory/throttling/network telemetry work identically for Java, Go, Node.js, Python, Rust, or .NET services.
 - **Layer 6 follows standard-first auto-detection + declarative extension**: built-in standard PromQL conventions cover OpenTelemetry / Micrometer / Prometheus HTTP metrics, JVM/HikariCP, Go, Node.js, Python, Rust/Tokio, .NET, SQL databases, Redis, MQ brokers, search/NoSQL stores, and gateways — and any new stack can be added offline via `--signal-profile` JSON without recompiling `lc`.
 
 ## Trust Boundaries
@@ -76,7 +76,7 @@ LoadCompass separates performance engineering into four explicit verification le
 | --- | --- |
 | **Stateless CLI & isolated output directories** | Works identically for local developers, CI pipelines, and AI agents with zero daemon or database overhead; sharded runs and cross-run comparisons consume explicit offline artifacts. |
 | **Staged capability levels (L0–L3) with explicit gates** | Read-only observation never authorizes load or writes; L2/L3 require verifiable 6-domain isolation, pre-flight rejection probes, drain, and residue verification rather than a boolean flag. |
-| **Single native Rust binary with built-in async load engine** | Eliminates Python, `k6`, and OpenSSL runtime dependencies while giving direct microsecond control over TCP/TLS/HTTP2/gRPC timing, smooth-weighted arrival scheduling, real-time stop guards, HDR histograms, and L2/L3 async lifecycle probes. |
+| **Single native Rust binary with built-in async load engine** | Eliminates Python, `k6`, and C OpenSSL runtime/build dependencies (unified `rustls` + `quinn`/`h3` + `hyper`) while giving direct microsecond control over TCP/QUIC/TLS/HTTP2/HTTP3/gRPC timing, smooth-weighted arrival scheduling, real-time stop guards, HDR histograms, and L2/L3 async lifecycle probes. |
 
 ## Explicit Non-Goals (Product Guardrails)
 

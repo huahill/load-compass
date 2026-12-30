@@ -7,16 +7,16 @@
 [![单文件原生二进制](https://img.shields.io/badge/runtime%20deps-0%20(native%20engine)-brightgreen.svg)](#兼容范围)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> **面向裸机、虚拟机、Docker 与 Kubernetes 服务的无状态 Rust 压测与六层瓶颈定位 CLI —— 纯单文件原生二进制，内置 HTTP/1.1 · HTTP/2 · gRPC 异步发压引擎、无状态分片归并与 MCP 集成，零外部运行时依赖。**
+> **面向裸机、虚拟机、Docker 与 Kubernetes 服务的无状态 Rust 压测与六层瓶颈定位 CLI —— 纯单文件原生二进制，内置 HTTP/1.1 · HTTP/2 · HTTP/3 · gRPC 异步发压引擎、无状态分片归并与 MCP 集成，零外部运行时依赖。**
 
 ---
 
 ## 这是什么？
 
-LoadCompass（命令 `lc` / `loadcompass`）是一款以**可复核证据**为核心、**环境无关**的纯 Rust 原生性能基线与分层压测工具（基于 `tokio` + `hyper` + `native-tls`），在 **裸机 Linux、虚拟机、Docker / Compose 与 Kubernetes** 上行为完全一致，**无需 Python、无需外部 `k6`、零外部运行时依赖**，帮助研发和平台团队用实测数据而非拍脑袋回答三个关键问题：
+LoadCompass（命令 `lc` / `loadcompass`）是一款以**可复核证据**为核心、**环境无关**的纯 Rust 原生性能基线与分层压测工具（基于 `tokio` + `hyper` + `quinn`/`h3` + `rustls`），在 **裸机 Linux、虚拟机、Docker / Compose 与 Kubernetes** 上行为完全一致，**无需 Python、无需外部 `k6`、零 OpenSSL、零外部运行时依赖**，帮助研发和平台团队用实测数据而非拍脑袋回答三个关键问题：
 
 1. **高峰时资源花在哪里？**（L0 只读观测：应用运行时、数据库、缓存、消息队列、网关与接口流量占比）
-2. **负载增长后哪个环节先扛不住 —— 该扩容还是改代码/优化下游？**（L1–L3 原生 HTTP/1.1 · HTTP/2 · gRPC 发压、带反压护栏的阶梯摸顶、无状态分片归并与六层排障）
+2. **负载增长后哪个环节先扛不住 —— 该扩容还是改代码/优化下游？**（L1–L3 原生 HTTP/1.1 · HTTP/2 · HTTP/3 · gRPC 发压、带反压护栏的阶梯摸顶、无状态分片归并与六层排障）
 3. **优化之后在相同条件下是否真的变好了？扩容副本是否线性扩展？**（六维可比性回归门禁、`1 → 2 → N` 多副本扩展线性度审计、CI 模板与内置 MCP Server）
 
 LoadCompass 生成的所有 HTML 报告均为**单文件离线文档**（零 JavaScript、零外部字体与 CDN、严格 CSP），输出语言默认自动跟随操作系统/终端区域设置（中文环境输出中文，英文及其它环境输出英文），也可随时通过 `--lang en|zh` 或 `LC_LANG=en|zh` 显式覆盖，可直接发给团队评审或长期归档。
@@ -39,7 +39,7 @@ LoadCompass 生成的所有 HTML 报告均为**单文件离线文档**（零 Jav
 | 阶段 / 模块 | 聚焦问题 | 核心能力 |
 | --- | --- | --- |
 | **L0 · 观测** | 全栈资源基线 | 离线合成演示与导出分析（`demo`、`observe`）；只读 Prometheus 与可选 K8s 采集（`collect`），内置 MySQL/PostgreSQL、Redis、Kafka/RabbitMQ/RocketMQ、Elasticsearch/OpenSearch、MongoDB、Memcached、NGINX Ingress、Envoy 与多语言运行时（JVM / Go / Node.js / Python / Rust / .NET），支持外部声明式 `--signal-profile` JSON 零代码扩展及多标准 HTTP 流量占比（OpenTelemetry / Micrometer / Prometheus）。 |
-| **L1 · 只读压测** | 查询容量、摸顶与诊断 | 30 秒零配置快测（`quick`）、离线安全审查（`plan`）、原生异步引擎（`run`，支持 **HTTP/1.1 Keep-Alive、HTTP/2 多路复用与零 `protoc` gRPC 一元调用**、平滑加权混合与 W3C `traceparent`）、**带宿主机/Pod 实时反压护栏的阶梯摸顶（`discover`）**、**无状态分片发压与离线 HDR 归并（`run --shard i/N` + `merge`）**、Tempo/Jaeger/Zipkin Span 定位（`traces`）、Pyroscope/`pprof`/折叠栈热点（`profile`）、六层诊断（`diagnose`）、零 JS HTML 报告（`report`）及回归/扩展审计（`compare --mode regression\|scaling`）。 |
+| **L1 · 只读压测** | 查询容量、摸顶与诊断 | 30 秒零配置快测（`quick`）、离线安全审查（`plan`）、原生异步引擎（`run`，支持 **HTTP/1.1 Keep-Alive、HTTP/2 多路复用、HTTP/3 (QUIC) 与零 `protoc` gRPC 一元调用**、全链路纯 Rust `rustls` 与可选 `--ca-cert`、平滑加权混合与 W3C `traceparent`）、**带宿主机/Pod 实时反压护栏的阶梯摸顶（`discover`）**、**无状态分片发压与离线 HDR 归并（`run --shard i/N` + `merge`）**、Tempo/Jaeger/Zipkin Span 定位（`traces`）、Pyroscope/`pprof`/折叠栈热点（`profile`）、六层诊断（`diagnose`）、零 JS HTML 报告（`report`）及回归/扩展审计（`compare --mode regression\|scaling`）。 |
 | **L2 · 隔离写入** | 写入、混合与生命周期 | 显式 `level: "L2"` 六域隔离门禁、读写混合并发（`workloads`）、有状态多阶段串联（`phases`：`CREATE -> STOP -> DELETE` 及 `export_pool`/`from_pool`）、防误路由探针、异步终态轮询与队列公平性检测、`--max-terminal-failure-rate` 自动停测、优雅排空、自动清理与残留归零核验。 |
 | **L3 · 全链路** | 多服务协同与影子路由 | 显式 `level: "L3"` 多服务拓扑门禁（≥2 个真实隔离服务）、`X-LoadCompass-Trace` 关联、晚到回调拦截探针、渐进式去 Mock 与影子流量手册、主瓶颈跳定位（`CHAIN_HOP_BOTTLENECK`）及跨服务超时/背压重试风暴归因（`CHAIN_RETRY_STORM`）。 |
 | **CI 与 AI Agent** | 自动化闭环 | 内置严格只读/离线的 **stdio JSON-RPC 2.0 MCP Server（`lc mcp`）**、开箱即用 GitHub Actions / GitLab CI 回归门禁模板（`examples/ci/`）及内置 Agent Skills（`skills/load-compass/`）。 |
@@ -104,7 +104,7 @@ lc diagnose --execution "$out/quick/execution.json" --out "$out/diag"
 lc report --diagnosis "$out/diag/diagnosis.json" --metrics "$out/quick/metrics.json" --out "$out/report"
 ```
 
-> 在 CI 脚本中可传入 `-q` / `--quiet` 关闭终端实时进度刷新。如需 HTTP/2、gRPC、加权混合、分片发压或 L2/L3 写入验证，可平滑过渡到 `lc plan` → `lc run` / `lc discover`。
+> `lc quick` 支持 `--protocol http1|http2|http3` 与可选 `--ca-cert <PEM>`（信任非生产内部 CA，绝不跳过校验），在 CI 脚本中可传入 `-q` / `--quiet` 关闭终端实时进度刷新。如需 gRPC、加权混合、分片发压或 L2/L3 写入验证，可平滑过渡到 `lc plan` → `lc run` / `lc discover`。
 
 ### 3. 离线演示与合成报告体验（零网络请求）
 
@@ -136,7 +136,7 @@ lc report \
 ```sh
 out=$(mktemp -d)
 
-# 离线审查 HTTP/1.1、HTTP/2 或 gRPC 计划
+# 离线审查 HTTP/1.1、HTTP/2、HTTP/3 或 gRPC 计划
 lc plan --spec examples/l1-weighted-mix.example.json --out "$out/plan"
 
 # 带宿主机 CPU 实时反压护栏的阶梯摸顶（直连 --telemetry-url 或 --kubeconfig 均可）

@@ -6953,3 +6953,415 @@ fn m5_2_l3_progressive_democking_shadow_plan_and_retry_storm_attribution() {
         }
     }
 }
+
+#[test]
+fn http3_native_quic_and_unified_rustls_ca_cert_end_to_end() {
+    use bytes::Bytes;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new("http3-rustls");
+
+    // 1. Generate ephemeral localhost/127.0.0.1 self-signed cert in TempDir (zero committed secrets)
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("generate ephemeral localhost cert");
+    let cert_pem = certified.cert.pem();
+    let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+    let key_der =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+    let ca_cert_path = tmp.path().join("ephemeral-ca.pem");
+    fs::write(&ca_cert_path, &cert_pem).unwrap();
+
+    // 2. Spin up loopback QUIC/HTTP3 server on 127.0.0.1:0
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let traceparents: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let (port, shutdown_tx) = rt.block_on({
+        let conn_count = Arc::clone(&conn_count);
+        let req_count = Arc::clone(&req_count);
+        let traceparents = Arc::clone(&traceparents);
+        async move {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap();
+            srv_tls.alpn_protocols = vec![b"h3".to_vec()];
+            let quic_srv = quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls).unwrap();
+            let server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_srv));
+            let endpoint =
+                quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let local_port = endpoint.local_addr().unwrap().port();
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut rx => {
+                            endpoint.close(0u32.into(), b"done");
+                            break;
+                        }
+                        incoming = endpoint.accept() => {
+                            let Some(incoming) = incoming else { break };
+                            let conn_count = Arc::clone(&conn_count);
+                            let req_count = Arc::clone(&req_count);
+                            let traceparents = Arc::clone(&traceparents);
+                            tokio::spawn(async move {
+                                let Ok(connection) = incoming.await else { return };
+                                conn_count.fetch_add(1, Ordering::SeqCst);
+                                let Ok(mut h3_conn) =
+                                    h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                                        .await
+                                else {
+                                    return;
+                                };
+                                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                                    let req_count = Arc::clone(&req_count);
+                                    let traceparents = Arc::clone(&traceparents);
+                                    tokio::spawn(async move {
+                                        let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                                            return;
+                                        };
+                                        req_count.fetch_add(1, Ordering::SeqCst);
+                                        if let Some(tp) = req
+                                            .headers()
+                                            .get("traceparent")
+                                            .and_then(|v| v.to_str().ok())
+                                        {
+                                            traceparents.lock().unwrap().push(tp.to_string());
+                                        }
+                                        // Drain any request body frames
+                                        while let Ok(Some(_)) = stream.recv_data().await {}
+                                        let payload = Bytes::from_static(
+                                            br#"{"items":[1,2,3],"protocol":"http3"}"#,
+                                        );
+                                        let resp = http::Response::builder()
+                                            .status(http::StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(())
+                                            .unwrap();
+                                        if stream.send_response(resp).await.is_ok() {
+                                            let _ = stream.send_data(payload).await;
+                                            let _ = stream.finish().await;
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            (local_port, tx)
+        }
+    });
+
+    // 3. `lc plan` accepts `"protocol": "http3"` cleanly
+    let spec_path = tmp.path().join("h3-spec.json");
+    write_json_file(
+        &spec_path,
+        &json!({
+            "schema": 1,
+            "level": "L1",
+            "target": {"service": "edge-gateway", "environment": "lab", "revision": "v1"},
+            "load": {
+                "iterations_per_second": 6,
+                "duration_seconds": 2,
+                "max_total_requests": 50,
+                "max_concurrency": 4
+            },
+            "scenarios": [{
+                "name": "h3_read",
+                "protocol": "http3",
+                "steps": [{
+                    "name": "list_h3",
+                    "method": "GET",
+                    "path": "/api/h3/items",
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "json_value", "path": "$.protocol", "equals": "http3"}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let plan_dir = tmp.path().join("plan-h3");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let plan_doc = read_json_file(&plan_dir.join("plan.json"));
+    assert_eq!(plan_doc["status"], "ready");
+
+    // 4. `lc run` rejects non-HTTPS base_url when any step uses `protocol: "http3"`
+    let bad_http_out = tmp.path().join("run-bad-http");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "h3_read",
+            "--base-url",
+            &format!("http://127.0.0.1:{port}"),
+            "--out",
+            bad_http_out.to_str().unwrap(),
+        ]),
+        2,
+        "http3 over plain http:// must be rejected pre-flight"
+    );
+
+    // 5. `lc run` with `--ca-cert` executes real QUIC/HTTP3 requests, reuses QUIC conn, sends W3C traceparent
+    let run_h3_out = tmp.path().join("run-h3-ok");
+    let code = run_from_args([
+        "lc",
+        "-q",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "h3_read",
+        "--base-url",
+        &format!("https://127.0.0.1:{port}"),
+        "--ca-cert",
+        ca_cert_path.to_str().unwrap(),
+        "--out",
+        run_h3_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "http3 run with --ca-cert should succeed");
+    let exec_out = read_json_file(&run_h3_out.join("execution.json"));
+    assert_eq!(exec_out["status"], "passed");
+    let total_reqs = exec_out["summary"]["actual_requests"].as_u64().unwrap();
+    assert!(
+        total_reqs >= 8,
+        "expected >=8 h3 requests, got {total_reqs}"
+    );
+    assert_eq!(exec_out["summary"]["http_failed_requests"], 0);
+    assert_eq!(exec_out["summary"]["business_failed_requests"], 0);
+    assert_eq!(exec_out["summary"]["business_ok_requests"], total_reqs);
+    let server_reqs = req_count.load(Ordering::SeqCst);
+    let server_conns = conn_count.load(Ordering::SeqCst);
+    assert_eq!(server_reqs as u64, total_reqs);
+    assert!(
+        server_conns <= 4,
+        "expected multiplexed QUIC connection reuse across {total_reqs} requests, saw {server_conns} connections"
+    );
+    let tps = traceparents.lock().unwrap().clone();
+    assert_eq!(tps.len(), server_reqs);
+    assert!(tps.iter().all(|tp| tp.starts_with("00-")));
+    assert!(exec_out["summary"]["timing_breakdown_ms"]["waiting"]["p95"]
+        .as_f64()
+        .is_some());
+    assert!(
+        exec_out["summary"]["timing_breakdown_ms"]["tls_handshaking"]["max"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    // 6. `lc run` WITHOUT `--ca-cert` against self-signed QUIC server MUST fail TLS verification
+    let run_untrusted_out = tmp.path().join("run-h3-untrusted");
+    let untrusted_code = run_from_args([
+        "lc",
+        "-q",
+        "run",
+        "--plan",
+        plan_dir.join("plan.json").to_str().unwrap(),
+        "--scenario",
+        "h3_read",
+        "--base-url",
+        &format!("https://127.0.0.1:{port}"),
+        "--out",
+        run_untrusted_out.to_str().unwrap(),
+    ]);
+    assert_ne!(
+        untrusted_code, 0,
+        "untrusted self-signed QUIC cert must fail verification when --ca-cert is omitted"
+    );
+    let untrusted_exec = read_json_file(&run_untrusted_out.join("execution.json"));
+    assert!(
+        untrusted_exec["summary"]["http_failed_requests"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    // 7. `lc quick --protocol http3 --ca-cert ...` succeeds end-to-end; plain http:// rejected
+    let quick_bad = tmp.path().join("quick-h3-bad");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "quick",
+            "--url",
+            &format!("http://127.0.0.1:{port}/api/h3/items"),
+            "--protocol",
+            "http3",
+            "--rate",
+            "2",
+            "--duration",
+            "1",
+            "--out",
+            quick_bad.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    let quick_ok = tmp.path().join("quick-h3-ok");
+    let qcode = run_from_args([
+        "lc",
+        "-q",
+        "quick",
+        "--url",
+        &format!("https://127.0.0.1:{port}/api/h3/items"),
+        "--protocol",
+        "http3",
+        "--ca-cert",
+        ca_cert_path.to_str().unwrap(),
+        "--rate",
+        "4",
+        "--duration",
+        "2",
+        "--max-concurrency",
+        "2",
+        "--out",
+        quick_ok.to_str().unwrap(),
+    ]);
+    assert_eq!(qcode, 0, "lc quick --protocol http3 should succeed");
+    let qexec = read_json_file(&quick_ok.join("execution.json"));
+    assert_eq!(qexec["status"], "passed");
+    assert_eq!(qexec["steps"][0]["protocol"], "http3");
+    assert_eq!(qexec["summary"]["http_failed_requests"], 0);
+    assert_eq!(qexec["summary"]["business_failed_requests"], 0);
+    assert!(quick_ok.join("metrics.json").exists());
+
+    // 8. Missing/invalid --ca-cert fails fast with exit code 2
+    let bad_ca_out = tmp.path().join("quick-bad-ca");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "quick",
+            "--url",
+            &format!("https://127.0.0.1:{port}/api/h3/items"),
+            "--protocol",
+            "http3",
+            "--ca-cert",
+            tmp.path().join("does-not-exist.pem").to_str().unwrap(),
+            "--out",
+            bad_ca_out.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    // 9. Unified rustls TLS also serves HTTPS HTTP/1.1 and HTTP/2 (ALPN h2) with --ca-cert
+    let cert_der_h12 = CertificateDer::from(certified.cert.der().to_vec());
+    let key_der_h12 =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+    let (tls_tcp_port, tcp_shutdown) = rt.block_on(async move {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der_h12], key_der_h12)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    Ok((stream, _)) = listener.accept() => {
+                        let acc = acceptor.clone();
+                        tokio::spawn(async move {
+                            let Ok(tls_stream) = acc.accept(stream).await else { return };
+                            let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                            let io = hyper_util::rt::TokioIo::new(tls_stream);
+                            let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
+                                let ver = match req.version() {
+                                    http::Version::HTTP_2 => "http2",
+                                    _ => "http1",
+                                };
+                                let body = format!(r#"{{"protocol":"{ver}"}}"#);
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(http_body_util::Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            });
+                            if is_h2 {
+                                let _ = hyper::server::conn::http2::Builder::new(
+                                    hyper_util::rt::TokioExecutor::new(),
+                                )
+                                .serve_connection(io, svc)
+                                .await;
+                            } else {
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, svc)
+                                    .await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        (p, tx)
+    });
+
+    for proto in ["http1", "http2"] {
+        let q_dir = tmp.path().join(format!("quick-{proto}-tls"));
+        assert_eq!(
+            run_from_args([
+                "lc",
+                "-q",
+                "quick",
+                "--url",
+                &format!("https://127.0.0.1:{tls_tcp_port}/tls-check"),
+                "--protocol",
+                proto,
+                "--ca-cert",
+                ca_cert_path.to_str().unwrap(),
+                "--expect-contains",
+                &format!(r#""protocol":"{proto}""#),
+                "--rate",
+                "2",
+                "--duration",
+                "1",
+                "--out",
+                q_dir.to_str().unwrap(),
+            ]),
+            0,
+            "unified rustls HTTPS must pass for {proto}"
+        );
+    }
+
+    let _ = tcp_shutdown.send(());
+    let _ = shutdown_tx.send(());
+}

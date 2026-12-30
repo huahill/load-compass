@@ -15,4 +15,5 @@ pub mod prometheus;
 pub mod regression;
 pub mod report;
 pub mod signal_profiles;
+pub mod tls;
 pub mod tracing;

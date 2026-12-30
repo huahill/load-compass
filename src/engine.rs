@@ -1,9 +1,10 @@
-//! Native Rust async load engine (tokio + hyper + native-tls) with microsecond HTTP phase timing,
+//! Native Rust async load engine (tokio + hyper + quinn + h3 + rustls) with microsecond HTTP phase timing,
 //! real-time stop guards, L1-L3 execution, misrouting/late-callback probes, drain, cleanup & traces.
 
 use crate::merge::{global_iter_index, partition_share, LogLinearHistogram, ShardSpec};
 use crate::planning::{extract_json_path, review_plan};
-use bytes::Bytes;
+use crate::tls::{parse_server_name, TlsContext};
+use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
@@ -15,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::Write;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,7 +24,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
-use tokio_native_tls::TlsConnector;
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
 
@@ -402,7 +403,32 @@ fn load_execution_plan_with_options(
     if let Some(h) = rev_sc.get("headers_from_env") {
         out["headers_from_env"] = h.clone();
     }
+    if execution_uses_protocol(&out, "http3") && !base.starts_with("https://") {
+        return fail("protocol http3 requires an https:// base URL");
+    }
     Ok(out)
+}
+
+fn execution_uses_protocol(execution: &Value, proto: &str) -> bool {
+    let has_in_steps = |arr: Option<&Vec<Value>>| -> bool {
+        arr.into_iter()
+            .flatten()
+            .any(|st| st.get("protocol").and_then(|v| v.as_str()) == Some(proto))
+    };
+    if has_in_steps(execution.get("steps").and_then(|v| v.as_array())) {
+        return true;
+    }
+    for wl in execution["workloads"].as_array().into_iter().flatten() {
+        if has_in_steps(wl.get("steps").and_then(|v| v.as_array())) {
+            return true;
+        }
+    }
+    for ph in execution["phases"].as_array().into_iter().flatten() {
+        if has_in_steps(ph.get("steps").and_then(|v| v.as_array())) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Partition an execution plan deterministically for a single stateless worker shard `i/N`.
@@ -907,6 +933,7 @@ pub struct RunPolicy {
     pub show_progress: bool,
     pub shard: Option<ShardSpec>,
     pub run_group: Option<String>,
+    pub ca_cert: Option<PathBuf>,
 }
 
 impl Default for RunPolicy {
@@ -926,6 +953,7 @@ impl Default for RunPolicy {
             show_progress: false,
             shard: None,
             run_group: None,
+            ca_cert: None,
         }
     }
 }
@@ -1022,23 +1050,41 @@ struct PooledConn {
     last_used: Instant,
 }
 
-/// Thread-safe HTTP/1.1 Keep-Alive and HTTP/2 multiplexed connection pool keyed by origin.
+type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+
+/// Thread-safe HTTP/1.1 Keep-Alive, HTTP/2 multiplexed, and HTTP/3 (QUIC) connection pool keyed by origin.
 #[derive(Clone)]
 pub struct HttpConnPool {
     inner: Arc<Mutex<HashMap<PoolKey, Vec<PooledConn>>>>,
     h2_inner: Arc<Mutex<HashMap<PoolKey, http2::SendRequest<Full<Bytes>>>>>,
+    h3_inner: Arc<Mutex<HashMap<PoolKey, H3Sender>>>,
+    h3_ep_v4: Arc<Mutex<Option<quinn::Endpoint>>>,
+    h3_ep_v6: Arc<Mutex<Option<quinn::Endpoint>>>,
+    tls: TlsContext,
     max_idle_per_origin: usize,
     idle_ttl: Duration,
 }
 
 impl HttpConnPool {
     pub fn new(max_idle_per_origin: usize, idle_ttl: Duration) -> Self {
+        Self::with_tls(max_idle_per_origin, idle_ttl, TlsContext::default_shared())
+    }
+
+    pub fn with_tls(max_idle_per_origin: usize, idle_ttl: Duration, tls: TlsContext) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             h2_inner: Arc::new(Mutex::new(HashMap::new())),
+            h3_inner: Arc::new(Mutex::new(HashMap::new())),
+            h3_ep_v4: Arc::new(Mutex::new(None)),
+            h3_ep_v6: Arc::new(Mutex::new(None)),
+            tls,
             max_idle_per_origin: max_idle_per_origin.max(1),
             idle_ttl,
         }
+    }
+
+    pub fn tls(&self) -> &TlsContext {
+        &self.tls
     }
 
     fn take(&self, key: &PoolKey) -> Option<http1::SendRequest<Full<Bytes>>> {
@@ -1090,6 +1136,42 @@ impl HttpConnPool {
         let mut map = self.h2_inner.lock().unwrap();
         map.remove(key);
     }
+
+    fn get_h3(&self, key: &PoolKey) -> Option<H3Sender> {
+        let map = self.h3_inner.lock().unwrap();
+        map.get(key).cloned()
+    }
+
+    fn put_h3(&self, key: PoolKey, sender: H3Sender) {
+        let mut map = self.h3_inner.lock().unwrap();
+        map.insert(key, sender);
+    }
+
+    fn drop_h3(&self, key: &PoolKey) {
+        let mut map = self.h3_inner.lock().unwrap();
+        map.remove(key);
+    }
+
+    fn get_or_init_h3_endpoint(&self, is_v6: bool) -> std::result::Result<quinn::Endpoint, String> {
+        let slot = if is_v6 {
+            &self.h3_ep_v6
+        } else {
+            &self.h3_ep_v4
+        };
+        let mut guard = slot.lock().unwrap();
+        if let Some(ep) = guard.as_ref() {
+            return Ok(ep.clone());
+        }
+        let bind_addr = if is_v6 {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+        let mut ep = quinn::Endpoint::client(bind_addr).map_err(|e| format!("quic_bind:{e}"))?;
+        ep.set_default_client_config(self.tls.h3_client_config());
+        *guard = Some(ep.clone());
+        Ok(ep)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1108,32 +1190,7 @@ pub struct HttpResponse {
     pub error: Option<String>,
 }
 
-fn tls_connector() -> TlsConnector {
-    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
-    CONNECTOR
-        .get_or_init(|| {
-            let inner = native_tls::TlsConnector::new().expect("valid native TLS connector");
-            TlsConnector::from(inner)
-        })
-        .clone()
-}
-
-fn tls_h2_connector() -> TlsConnector {
-    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
-    CONNECTOR
-        .get_or_init(|| {
-            let mut builder = native_tls::TlsConnector::builder();
-            builder.request_alpns(&["h2"]);
-            let inner = builder
-                .build()
-                .or_else(|_| native_tls::TlsConnector::new())
-                .expect("valid native TLS h2 connector");
-            TlsConnector::from(inner)
-        })
-        .clone()
-}
-
-/// Dispatch a timed request over `"http1"`, `"http2"`, or `"grpc"` while preserving
+/// Dispatch a timed request over `"http1"`, `"http2"`, `"http3"`, or `"grpc"` while preserving
 /// exact microsecond phase timing, connection pooling/multiplexing, and zero redirects.
 pub async fn send_timed_http_protocol(
     protocol: &str,
@@ -1144,14 +1201,66 @@ pub async fn send_timed_http_protocol(
     timeout: Duration,
     pool: Option<&HttpConnPool>,
 ) -> HttpResponse {
+    let default_tls = if pool.is_none() {
+        Some(TlsContext::default_shared())
+    } else {
+        None
+    };
+    let tls = pool
+        .map(|p| p.tls())
+        .unwrap_or_else(|| default_tls.as_ref().unwrap());
+    send_timed_http_protocol_with_tls(
+        protocol, method_str, full_url, headers, body_bytes, timeout, pool, tls,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_timed_http_protocol_with_tls(
+    protocol: &str,
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    pool: Option<&HttpConnPool>,
+    tls: &TlsContext,
+) -> HttpResponse {
     match protocol {
+        "http3" => {
+            let t_start = Instant::now();
+            let res = tokio::time::timeout(
+                timeout,
+                send_timed_http3_inner(
+                    method_str, full_url, headers, body_bytes, t_start, pool, tls,
+                ),
+            )
+            .await;
+            match res {
+                Ok(resp) => resp,
+                Err(_) => HttpResponse {
+                    status: None,
+                    grpc_status: None,
+                    grpc_message: None,
+                    body: Vec::new(),
+                    blocked_ms: 0.0,
+                    connecting_ms: 0.0,
+                    tls_ms: 0.0,
+                    sending_ms: 0.0,
+                    waiting_ms: 0.0,
+                    receiving_ms: 0.0,
+                    duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    error: Some("timeout".into()),
+                },
+            }
+        }
         "http2" | "grpc" => {
             let is_grpc = protocol == "grpc";
             let t_start = Instant::now();
             let res = tokio::time::timeout(
                 timeout,
                 send_timed_http2_inner(
-                    method_str, full_url, headers, body_bytes, is_grpc, t_start, pool,
+                    method_str, full_url, headers, body_bytes, is_grpc, t_start, pool, tls,
                 ),
             )
             .await;
@@ -1174,8 +1283,10 @@ pub async fn send_timed_http_protocol(
             }
         }
         _ => {
-            send_timed_http_with_pool(method_str, full_url, headers, body_bytes, timeout, pool)
-                .await
+            send_timed_http_with_pool_and_tls(
+                method_str, full_url, headers, body_bytes, timeout, pool, tls,
+            )
+            .await
         }
     }
 }
@@ -1201,10 +1312,35 @@ pub async fn send_timed_http_with_pool(
     timeout: Duration,
     pool: Option<&HttpConnPool>,
 ) -> HttpResponse {
+    let default_tls = if pool.is_none() {
+        Some(TlsContext::default_shared())
+    } else {
+        None
+    };
+    let tls = pool
+        .map(|p| p.tls())
+        .unwrap_or_else(|| default_tls.as_ref().unwrap());
+    send_timed_http_with_pool_and_tls(
+        method_str, full_url, headers, body_bytes, timeout, pool, tls,
+    )
+    .await
+}
+
+async fn send_timed_http_with_pool_and_tls(
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    pool: Option<&HttpConnPool>,
+    tls: &TlsContext,
+) -> HttpResponse {
     let t_start = Instant::now();
     let res = tokio::time::timeout(
         timeout,
-        send_timed_http_inner(method_str, full_url, headers, body_bytes, t_start, pool),
+        send_timed_http_inner(
+            method_str, full_url, headers, body_bytes, t_start, pool, tls,
+        ),
     )
     .await;
     match res {
@@ -1286,6 +1422,7 @@ async fn send_timed_http_inner(
     body_bytes: Option<Vec<u8>>,
     t_start: Instant,
     pool: Option<&HttpConnPool>,
+    tls: &TlsContext,
 ) -> HttpResponse {
     let err_resp = |msg: String, conn: f64, tls: f64| HttpResponse {
         status: None,
@@ -1375,10 +1512,14 @@ async fn send_timed_http_inner(
     let _ = tcp.set_nodelay(true);
     let connecting_ms = t_conn0.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Optional TLS handshake + HTTP/1.1 handshake
+    // 2. Optional TLS handshake (rustls) + HTTP/1.1 handshake
     let (mut sender, tls_ms) = if is_https {
         let t_tls0 = Instant::now();
-        let tls_stream = match tls_connector().connect(&host_clean, tcp).await {
+        let server_name = match parse_server_name(&host_clean) {
+            Ok(sn) => sn,
+            Err(e) => return err_resp(e, connecting_ms, 0.0),
+        };
+        let tls_stream = match tls.h1_connector().connect(server_name, tcp).await {
             Ok(s) => s,
             Err(e) => {
                 return err_resp(
@@ -1563,6 +1704,7 @@ async fn send_timed_http2_inner(
     is_grpc: bool,
     t_start: Instant,
     pool: Option<&HttpConnPool>,
+    tls: &TlsContext,
 ) -> HttpResponse {
     let err_resp = |msg: String, conn: f64, tls: f64| HttpResponse {
         status: None,
@@ -1643,10 +1785,14 @@ async fn send_timed_http2_inner(
     let _ = tcp.set_nodelay(true);
     let connecting_ms = t_conn0.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. TLS (ALPN h2) or h2c prior-knowledge HTTP/2 handshake
+    // 2. TLS (rustls ALPN h2) or h2c prior-knowledge HTTP/2 handshake
     let (mut sender, tls_ms) = if is_https {
         let t_tls0 = Instant::now();
-        let tls_stream = match tls_h2_connector().connect(&host_clean, tcp).await {
+        let server_name = match parse_server_name(&host_clean) {
+            Ok(sn) => sn,
+            Err(e) => return err_resp(e, connecting_ms, 0.0),
+        };
+        let tls_stream = match tls.h2_connector().connect(server_name, tcp).await {
             Ok(s) => s,
             Err(e) => {
                 return err_resp(
@@ -1802,6 +1948,349 @@ async fn execute_http2(
         },
         false,
     )
+}
+
+fn build_http3_request(
+    method: &Method,
+    full_uri: &Uri,
+    headers: &[(String, String)],
+) -> Option<Request<()>> {
+    let mut req_builder = Request::builder()
+        .version(http::Version::HTTP_3)
+        .method(method.clone())
+        .uri(full_uri.clone())
+        .header(
+            http::header::USER_AGENT,
+            concat!("LoadCompass/", env!("CARGO_PKG_VERSION")),
+        );
+    for (k, v) in headers {
+        // RFC 9114 forbids connection-specific headers on HTTP/3 requests.
+        if k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("keep-alive")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("upgrade")
+            || k.eq_ignore_ascii_case("host")
+        {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            req_builder = req_builder.header(hn, hv);
+        }
+    }
+    req_builder.body(()).ok()
+}
+
+async fn execute_http3(
+    sender: &mut H3Sender,
+    request: Request<()>,
+    payload: Bytes,
+    t_start: Instant,
+    connecting_ms: f64,
+    tls_ms: f64,
+) -> (HttpResponse, bool) {
+    let t_wait0 = Instant::now();
+    let mut stream = match sender.send_request(request).await {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                HttpResponse {
+                    status: None,
+                    grpc_status: None,
+                    grpc_message: None,
+                    body: Vec::new(),
+                    blocked_ms: 0.0,
+                    connecting_ms,
+                    tls_ms,
+                    sending_ms: 0.0,
+                    waiting_ms: t_wait0.elapsed().as_secs_f64() * 1000.0,
+                    receiving_ms: 0.0,
+                    duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(format!("http3:{e}")),
+                },
+                true,
+            );
+        }
+    };
+    if !payload.is_empty() {
+        if let Err(e) = stream.send_data(payload).await {
+            return (
+                HttpResponse {
+                    status: None,
+                    grpc_status: None,
+                    grpc_message: None,
+                    body: Vec::new(),
+                    blocked_ms: 0.0,
+                    connecting_ms,
+                    tls_ms,
+                    sending_ms: 0.0,
+                    waiting_ms: t_wait0.elapsed().as_secs_f64() * 1000.0,
+                    receiving_ms: 0.0,
+                    duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(format!("http3_send:{e}")),
+                },
+                true,
+            );
+        }
+    }
+    if let Err(e) = stream.finish().await {
+        return (
+            HttpResponse {
+                status: None,
+                grpc_status: None,
+                grpc_message: None,
+                body: Vec::new(),
+                blocked_ms: 0.0,
+                connecting_ms,
+                tls_ms,
+                sending_ms: 0.0,
+                waiting_ms: t_wait0.elapsed().as_secs_f64() * 1000.0,
+                receiving_ms: 0.0,
+                duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                error: Some(format!("http3_finish:{e}")),
+            },
+            true,
+        );
+    }
+    let resp = match stream.recv_response().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                HttpResponse {
+                    status: None,
+                    grpc_status: None,
+                    grpc_message: None,
+                    body: Vec::new(),
+                    blocked_ms: 0.0,
+                    connecting_ms,
+                    tls_ms,
+                    sending_ms: 0.0,
+                    waiting_ms: t_wait0.elapsed().as_secs_f64() * 1000.0,
+                    receiving_ms: 0.0,
+                    duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(format!("http3_resp:{e}")),
+                },
+                true,
+            );
+        }
+    };
+    let waiting_ms = t_wait0.elapsed().as_secs_f64() * 1000.0;
+    let status = resp.status().as_u16();
+    let t_recv0 = Instant::now();
+    let mut body = Vec::new();
+    loop {
+        match stream.recv_data().await {
+            Ok(Some(mut chunk)) => {
+                while chunk.has_remaining() {
+                    let bytes = chunk.chunk();
+                    body.extend_from_slice(bytes);
+                    let len = bytes.len();
+                    chunk.advance(len);
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return (
+                    HttpResponse {
+                        status: Some(status),
+                        grpc_status: None,
+                        grpc_message: None,
+                        body: Vec::new(),
+                        blocked_ms: 0.0,
+                        connecting_ms,
+                        tls_ms,
+                        sending_ms: 0.0,
+                        waiting_ms,
+                        receiving_ms: t_recv0.elapsed().as_secs_f64() * 1000.0,
+                        duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                        error: Some(format!("http3_body:{e}")),
+                    },
+                    false,
+                );
+            }
+        }
+    }
+    let receiving_ms = t_recv0.elapsed().as_secs_f64() * 1000.0;
+    (
+        HttpResponse {
+            status: Some(status),
+            grpc_status: None,
+            grpc_message: None,
+            body,
+            blocked_ms: 0.0,
+            connecting_ms,
+            tls_ms,
+            sending_ms: 0.0,
+            waiting_ms,
+            receiving_ms,
+            duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            error: None,
+        },
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_timed_http3_inner(
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    t_start: Instant,
+    pool: Option<&HttpConnPool>,
+    tls: &TlsContext,
+) -> HttpResponse {
+    let err_resp = |msg: String, conn: f64, tls_ms: f64| HttpResponse {
+        status: None,
+        grpc_status: None,
+        grpc_message: None,
+        body: Vec::new(),
+        blocked_ms: 0.0,
+        connecting_ms: conn,
+        tls_ms,
+        sending_ms: 0.0,
+        waiting_ms: 0.0,
+        receiving_ms: 0.0,
+        duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+        error: Some(msg),
+    };
+
+    let Ok(parsed) = Url::parse(full_url) else {
+        return err_resp("invalid_url".into(), 0.0, 0.0);
+    };
+    if parsed.scheme() != "https" {
+        return err_resp("http3_requires_https".into(), 0.0, 0.0);
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return err_resp("missing_host".into(), 0.0, 0.0);
+    };
+    let host_clean = host_raw.trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let Ok(full_uri) = full_url.parse::<Uri>() else {
+        return err_resp("invalid_uri".into(), 0.0, 0.0);
+    };
+    let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
+        return err_resp("invalid_method".into(), 0.0, 0.0);
+    };
+
+    let payload = body_bytes.map(Bytes::from).unwrap_or_default();
+    let pool_key = PoolKey {
+        is_https: true,
+        host: host_clean.clone(),
+        port,
+    };
+
+    // 0. Reuse an active multiplexed QUIC / HTTP/3 connection if pooled
+    if let Some(p) = pool {
+        if let Some(mut sender) = p.get_h3(&pool_key) {
+            let Some(request) = build_http3_request(&method, &full_uri, headers) else {
+                return err_resp("request_build_failed".into(), 0.0, 0.0);
+            };
+            let (resp, stale_closed) =
+                execute_http3(&mut sender, request, payload.clone(), t_start, 0.0, 0.0).await;
+            if !stale_closed {
+                return resp;
+            }
+            p.drop_h3(&pool_key);
+            if !is_idempotent_read(&method) {
+                return resp;
+            }
+        }
+    }
+
+    // 1. Resolve target socket address
+    let t_conn0 = Instant::now();
+    let target_addr = match tokio::net::lookup_host((host_clean.as_str(), port)).await {
+        Ok(mut addrs) => match addrs.next() {
+            Some(a) => a,
+            None => {
+                return err_resp(
+                    "dns:no_addresses".into(),
+                    t_conn0.elapsed().as_secs_f64() * 1000.0,
+                    0.0,
+                )
+            }
+        },
+        Err(e) => {
+            return err_resp(
+                format!("dns:{e}"),
+                t_conn0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+            )
+        }
+    };
+    let connecting_ms = t_conn0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Dial QUIC + TLS 1.3 handshake (ALPN h3)
+    let t_tls0 = Instant::now();
+    let endpoint = if let Some(p) = pool {
+        match p.get_or_init_h3_endpoint(target_addr.is_ipv6()) {
+            Ok(ep) => ep,
+            Err(e) => return err_resp(e, connecting_ms, 0.0),
+        }
+    } else {
+        let bind_addr = if target_addr.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+        let mut ep = match quinn::Endpoint::client(bind_addr) {
+            Ok(ep) => ep,
+            Err(e) => return err_resp(format!("quic_bind:{e}"), connecting_ms, 0.0),
+        };
+        ep.set_default_client_config(tls.h3_client_config());
+        ep
+    };
+
+    let connecting = match endpoint.connect(target_addr, &host_clean) {
+        Ok(c) => c,
+        Err(e) => {
+            return err_resp(
+                format!("quic_connect:{e}"),
+                connecting_ms,
+                t_tls0.elapsed().as_secs_f64() * 1000.0,
+            )
+        }
+    };
+    let quic_conn = match connecting.await {
+        Ok(c) => c,
+        Err(e) => {
+            return err_resp(
+                format!("quic_tls:{e}"),
+                connecting_ms,
+                t_tls0.elapsed().as_secs_f64() * 1000.0,
+            )
+        }
+    };
+    let tls_ms = t_tls0.elapsed().as_secs_f64() * 1000.0;
+
+    let (mut driver, mut sender) = match h3::client::new(h3_quinn::Connection::new(quic_conn)).await
+    {
+        Ok(pair) => pair,
+        Err(e) => return err_resp(format!("http3_handshake:{e}"), connecting_ms, tls_ms),
+    };
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    if let Some(p) = pool {
+        p.put_h3(pool_key, sender.clone());
+    }
+    let Some(request) = build_http3_request(&method, &full_uri, headers) else {
+        return err_resp("request_build_failed".into(), connecting_ms, tls_ms);
+    };
+    let (resp, _) = execute_http3(
+        &mut sender,
+        request,
+        payload,
+        t_start,
+        connecting_ms,
+        tls_ms,
+    )
+    .await;
+    resp
 }
 
 fn fill_template(
@@ -3565,6 +4054,7 @@ async fn execute_step(
     marker_header: Option<&str>,
     corr_header: Option<&str>,
     pool: Option<&HttpConnPool>,
+    tls: &TlsContext,
     trace_w3c: bool,
     workload_name: Option<&str>,
     phase_name: Option<&str>,
@@ -3653,7 +4143,7 @@ async fn execute_step(
     };
 
     let t_submit = Instant::now();
-    let resp = send_timed_http_protocol(
+    let resp = send_timed_http_protocol_with_tls(
         protocol,
         method_str,
         &url,
@@ -3661,6 +4151,7 @@ async fn execute_step(
         body_bytes,
         Duration::from_secs(30),
         pool,
+        tls,
     )
     .await;
     let assertions = step["assertions"]
@@ -3752,13 +4243,14 @@ async fn execute_step(
 
                 let mut settled = false;
                 while t_submit.elapsed().as_millis() < timeout_ms as u128 {
-                    let presp = send_timed_http_with_pool(
+                    let presp = send_timed_http_with_pool_and_tls(
                         "GET",
                         &p_url,
                         &p_headers,
                         None,
                         Duration::from_secs(10),
                         pool,
+                        tls,
                     )
                     .await;
                     if let Ok(pdoc) = serde_json::from_slice::<Value>(&presp.body) {
@@ -3808,12 +4300,14 @@ async fn execute_step(
                             ))
                             .unwrap_or_default()
                         });
-                        let _ = send_timed_http(
+                        let _ = send_timed_http_with_pool_and_tls(
                             cancel["method"].as_str().unwrap_or("POST"),
                             &c_url,
                             &c_hdrs,
                             c_body,
                             Duration::from_secs(5),
+                            None,
+                            tls,
                         )
                         .await;
                     }
@@ -3905,6 +4399,20 @@ pub async fn run_execution(
             };
         }
     }
+
+    let tls_ctx = match TlsContext::from_ca_cert(policy.ca_cert.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            descriptor["status"] = json!("failed");
+            descriptor["reason"] = json!("tls_config_error");
+            descriptor["error"] = json!(e);
+            return RunOutcome {
+                descriptor,
+                metrics_doc: None,
+                exit_code: 2,
+            };
+        }
+    };
 
     // L2 / L3 pre-flight probes (zero load if any probe fails!)
     let mut l2_lifecycle = Value::Null;
@@ -4135,9 +4643,10 @@ pub async fn run_execution(
     let marker_arc = Arc::new(marker_header);
     let corr_arc = Arc::new(corr_header);
     let pool_opt = if policy.keep_alive {
-        Some(HttpConnPool::new(
+        Some(HttpConnPool::with_tls(
             max_conc.clamp(8, 512),
             Duration::from_secs(60),
+            tls_ctx.clone(),
         ))
     } else {
         None
@@ -4211,6 +4720,7 @@ pub async fn run_execution(
             let ag = Arc::clone(&agg);
             let av = Arc::clone(&active_vus);
             let p_opt = pool_opt.clone();
+            let wl_tls = tls_ctx.clone();
             let trace_w3c = policy.trace_w3c;
             let mut local_stop_rx = stop_rx.clone();
             let w_steps_arc = Arc::new(w_steps);
@@ -4257,6 +4767,7 @@ pub async fn run_execution(
                                     let ag_c = Arc::clone(&ag);
                                     let av_c = Arc::clone(&av);
                                     let task_pool = p_opt.clone();
+                                    let task_tls = wl_tls.clone();
                                     let wn = Arc::clone(&wname_arc);
                                     local_join.spawn(async move {
                                         let trace_id = format!("{}-{}-{iter}", rid_c.as_str(), wn.as_str());
@@ -4266,7 +4777,7 @@ pub async fn run_execution(
                                             execute_step(
                                                 &ex, &stps[idx], &rid_c, iter, vu_now, &trace_id,
                                                 &mut extracted, &ag_c, is_l2, mh_c.as_deref(), ch_c.as_deref(),
-                                                task_pool.as_ref(), trace_w3c, Some(wn.as_str()), None,
+                                                task_pool.as_ref(), &task_tls, trace_w3c, Some(wn.as_str()), None,
                                             ).await
                                         } else {
                                             let mut all_ok = true;
@@ -4274,7 +4785,7 @@ pub async fn run_execution(
                                                 let ok = execute_step(
                                                     &ex, step, &rid_c, iter, vu_now, &trace_id,
                                                     &mut extracted, &ag_c, is_l2, mh_c.as_deref(), ch_c.as_deref(),
-                                                    task_pool.as_ref(), trace_w3c, Some(wn.as_str()), None,
+                                                    task_pool.as_ref(), &task_tls, trace_w3c, Some(wn.as_str()), None,
                                                 ).await;
                                                 if !ok {
                                                     all_ok = false;
@@ -4473,6 +4984,7 @@ pub async fn run_execution(
                                 let ag = Arc::clone(&agg);
                                 let av = Arc::clone(&active_vus);
                                 let task_pool = pool_opt.clone();
+                                let task_tls = tls_ctx.clone();
                                 let trace_w3c = policy.trace_w3c;
                                 let pn = Arc::clone(&pname_arc);
                                 let exp_key = export_spec.as_ref().map(|(_, k)| k.clone());
@@ -4489,7 +5001,7 @@ pub async fn run_execution(
                                         execute_step(
                                             &ex, &stps[idx], &rid, iter, vu_now, &trace_id,
                                             &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
-                                            task_pool.as_ref(), trace_w3c, None, Some(pn.as_str()),
+                                            task_pool.as_ref(), &task_tls, trace_w3c, None, Some(pn.as_str()),
                                         ).await
                                     } else {
                                         let mut all_ok = true;
@@ -4497,7 +5009,7 @@ pub async fn run_execution(
                                             let ok = execute_step(
                                                 &ex, step, &rid, iter, vu_now, &trace_id,
                                                 &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
-                                                task_pool.as_ref(), trace_w3c, None, Some(pn.as_str()),
+                                                task_pool.as_ref(), &task_tls, trace_w3c, None, Some(pn.as_str()),
                                             ).await;
                                             if !ok {
                                                 all_ok = false;
@@ -4611,6 +5123,7 @@ pub async fn run_execution(
                             let ag = Arc::clone(&agg);
                             let av = Arc::clone(&active_vus);
                             let task_pool = pool_opt.clone();
+                            let task_tls = tls_ctx.clone();
                             let trace_w3c = policy.trace_w3c;
                             join_set.spawn(async move {
                                 let trace_id = format!("{}-{iter}", rid.as_str());
@@ -4620,7 +5133,7 @@ pub async fn run_execution(
                                     execute_step(
                                         &ex, &stps[idx], &rid, iter, vu_now, &trace_id,
                                         &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
-                                        task_pool.as_ref(), trace_w3c, None, None,
+                                        task_pool.as_ref(), &task_tls, trace_w3c, None, None,
                                     ).await
                                 } else {
                                     let mut all_ok = true;
@@ -4628,7 +5141,7 @@ pub async fn run_execution(
                                         let ok = execute_step(
                                             &ex, step, &rid, iter, vu_now, &trace_id,
                                             &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
-                                            task_pool.as_ref(), trace_w3c, None, None,
+                                            task_pool.as_ref(), &task_tls, trace_w3c, None, None,
                                         ).await;
                                         if !ok {
                                             all_ok = false;
