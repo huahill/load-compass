@@ -6,6 +6,25 @@ This file records notable changes to LoadCompass. It follows
 
 ## [Unreleased]
 
+### Changed
+
+- Upgraded the release pipeline (`.github/workflows/release.yml`) to build all
+  five standalone targets (`linux-x86_64`, `linux-arm64` via `ubuntu-24.04-arm`,
+  `macos-x86_64`, `macos-arm64` via `macos-15-intel` Universal SDK
+  cross-compilation to avoid `macos-latest` arm64 runner queue timeouts, and
+  `windows-x86_64`) with SHA256 checksums and Build Provenance attestations.
+
+### Added
+
+- Added official multi-arch container image builds (`Dockerfile` and
+  `Dockerfile.release`, publishing `ghcr.io/huahill/load-compass` for
+  `linux/amd64` and `linux/arm64` with Build Provenance attestations on tagged
+  releases).
+- Added `cargo-binstall` metadata in `Cargo.toml`, package manager manifest
+  templates (`packaging/homebrew/load-compass.rb.tmpl`,
+  `packaging/krew/lc.yaml.tmpl`, `packaging/scoop/load-compass.json.tmpl`), and
+  pure-Rust `cargo xtask dist check` / `cargo xtask dist render` automation.
+
 ## [0.1.0] - 2026-12-30
 
 ### Changed

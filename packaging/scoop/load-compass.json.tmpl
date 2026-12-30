@@ -1,0 +1,24 @@
+{
+  "version": "{{VERSION}}",
+  "description": "Stateless Kubernetes performance baselines, native async load engine, and staged L0-L3 diagnosis",
+  "homepage": "https://github.com/huahill/load-compass",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-windows-x86_64.exe#/lc.exe",
+      "hash": "{{SHA256_WINDOWS_X86_64}}"
+    }
+  },
+  "bin": [
+    "lc.exe",
+    ["lc.exe", "loadcompass"]
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/huahill/load-compass/releases/download/v$version/lc-windows-x86_64.exe#/lc.exe"
+      }
+    }
+  }
+}

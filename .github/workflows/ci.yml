@@ -30,8 +30,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run test suite
         run: cargo test --workspace --locked
-      - name: Check changelog
-        run: cargo xtask changelog check
+      - name: Check changelog and distribution metadata
+        run: |
+          cargo xtask changelog check
+          cargo xtask dist check
       - name: Build release binaries & smoke-test
         shell: bash
         run: |
@@ -53,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

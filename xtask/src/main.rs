@@ -1,11 +1,12 @@
-//! Repository maintenance tasks (Keep a Changelog validation, release archival, and note rendering).
+//! Repository maintenance tasks (Keep a Changelog validation, release archival,
+//! note rendering, and multi-arch distribution metadata checks/rendering).
 
 use chrono::{NaiveDate, Utc};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 
 const VERSION_PATTERN: &str = r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}";
@@ -229,47 +230,283 @@ fn notes(text: &str, tag: &str) -> Result<String, String> {
     ))
 }
 
+const DIST_ASSETS: [(&str, &str); 5] = [
+    ("lc-linux-x86_64", "SHA256_LINUX_X86_64"),
+    ("lc-linux-arm64", "SHA256_LINUX_ARM64"),
+    ("lc-macos-arm64", "SHA256_MACOS_ARM64"),
+    ("lc-macos-x86_64", "SHA256_MACOS_X86_64"),
+    ("lc-windows-x86_64.exe", "SHA256_WINDOWS_X86_64"),
+];
+
+const DIST_TARGETS: [&str; 5] = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+];
+
+fn dist_check(root: &Path) -> Result<(), String> {
+    let cargo = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|e| format!("dist check: failed to read Cargo.toml: {e}"))?;
+    for required in [
+        "license = \"Apache-2.0\"",
+        "repository = \"https://github.com/huahill/load-compass\"",
+        "[package.metadata.binstall]",
+        "pkg-fmt = \"bin\"",
+    ] {
+        if !cargo.contains(required) {
+            return Err(format!("dist check: Cargo.toml missing '{required}'"));
+        }
+    }
+    for target in DIST_TARGETS {
+        let needle = format!("[package.metadata.binstall.overrides.{target}]");
+        if !cargo.contains(&needle) {
+            return Err(format!(
+                "dist check: Cargo.toml missing binstall override for {target}"
+            ));
+        }
+    }
+    for (asset, _) in DIST_ASSETS {
+        if !cargo.contains(asset) {
+            return Err(format!(
+                "dist check: Cargo.toml binstall metadata missing asset '{asset}'"
+            ));
+        }
+    }
+
+    let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .map_err(|e| format!("dist check: failed to read release.yml: {e}"))?;
+    for target in DIST_TARGETS {
+        if !release_yml.contains(target) {
+            return Err(format!(
+                "dist check: release.yml missing build target '{target}'"
+            ));
+        }
+    }
+    for (asset, _) in DIST_ASSETS {
+        if !release_yml.contains(asset) {
+            return Err(format!(
+                "dist check: release.yml missing release asset '{asset}'"
+            ));
+        }
+    }
+    for needle in [
+        "actions/attest-build-provenance@v2",
+        "ghcr.io/huahill/load-compass",
+        "linux/amd64,linux/arm64",
+        "Dockerfile.release",
+    ] {
+        if !release_yml.contains(needle) {
+            return Err(format!("dist check: release.yml missing '{needle}'"));
+        }
+    }
+
+    for df in ["Dockerfile", "Dockerfile.release"] {
+        let content = fs::read_to_string(root.join(df))
+            .map_err(|e| format!("dist check: failed to read {df}: {e}"))?;
+        if !content.contains("USER 10001:10001")
+            || !content.contains("ENTRYPOINT [\"/usr/local/bin/lc\"]")
+        {
+            return Err(format!(
+                "dist check: {df} must configure non-root user and lc ENTRYPOINT"
+            ));
+        }
+    }
+
+    for (rel, required_keys) in [
+        (
+            "packaging/homebrew/load-compass.rb.tmpl",
+            &[
+                "{{VERSION}}",
+                "{{SHA256_MACOS_ARM64}}",
+                "{{SHA256_MACOS_X86_64}}",
+                "{{SHA256_LINUX_ARM64}}",
+                "{{SHA256_LINUX_X86_64}}",
+            ][..],
+        ),
+        (
+            "packaging/krew/lc.yaml.tmpl",
+            &[
+                "{{VERSION}}",
+                "{{SHA256_LINUX_X86_64}}",
+                "{{SHA256_LINUX_ARM64}}",
+                "{{SHA256_MACOS_ARM64}}",
+                "{{SHA256_MACOS_X86_64}}",
+                "{{SHA256_WINDOWS_X86_64}}",
+            ][..],
+        ),
+        (
+            "packaging/scoop/load-compass.json.tmpl",
+            &["{{VERSION}}", "{{SHA256_WINDOWS_X86_64}}"][..],
+        ),
+    ] {
+        let tmpl = fs::read_to_string(root.join(rel))
+            .map_err(|e| format!("dist check: failed to read {rel}: {e}"))?;
+        for k in required_keys {
+            if !tmpl.contains(k) {
+                return Err(format!("dist check: {rel} missing placeholder {k}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_checksums(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let hex_re = Regex::new(r"^[0-9a-fA-F]{64}$").unwrap();
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(raw_file) = parts.next() else {
+            return Err(format!("dist render: invalid checksum line '{trimmed}'"));
+        };
+        if !hex_re.is_match(hash) {
+            return Err(format!("dist render: invalid SHA256 digest '{hash}'"));
+        }
+        let fname = raw_file.trim_start_matches('*').trim_start_matches("./");
+        map.insert(fname.to_string(), hash.to_ascii_lowercase());
+    }
+    Ok(map)
+}
+
+fn dist_render(
+    root: &Path,
+    tag: &str,
+    checksums_path: &Path,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let tag_re = Regex::new(&format!(r"^v({VERSION_PATTERN}(?:-[\w.-]+)?)$")).unwrap();
+    let Some(caps) = tag_re.captures(tag) else {
+        return Err(format!("dist render: expected tag vX.Y.Z, got '{tag}'"));
+    };
+    let version = &caps[1];
+    let raw_sums = fs::read_to_string(checksums_path)
+        .map_err(|e| format!("dist render: failed to read checksums: {e}"))?;
+    let sums = parse_checksums(&raw_sums)?;
+    let mut replacements: Vec<(String, String)> = vec![("{{VERSION}}".into(), version.to_string())];
+    for (asset, key) in DIST_ASSETS {
+        let Some(digest) = sums.get(asset) else {
+            return Err(format!(
+                "dist render: missing SHA256 checksum for '{asset}'"
+            ));
+        };
+        replacements.push((format!("{{{{{key}}}}}"), digest.clone()));
+    }
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("dist render: failed to create output dir: {e}"))?;
+
+    for (tmpl_rel, out_name) in [
+        (
+            "packaging/homebrew/load-compass.rb.tmpl",
+            "homebrew-load-compass.rb",
+        ),
+        ("packaging/krew/lc.yaml.tmpl", "krew-lc.yaml"),
+        (
+            "packaging/scoop/load-compass.json.tmpl",
+            "scoop-load-compass.json",
+        ),
+    ] {
+        let mut rendered = fs::read_to_string(root.join(tmpl_rel))
+            .map_err(|e| format!("dist render: failed to read {tmpl_rel}: {e}"))?;
+        for (k, v) in &replacements {
+            rendered = rendered.replace(k, v);
+        }
+        if rendered.contains("{{") || rendered.contains("}}") {
+            return Err(format!(
+                "dist render: unresolved template placeholder left in {out_name}"
+            ));
+        }
+        fs::write(out_dir.join(out_name), rendered)
+            .map_err(|e| format!("dist render: failed to write {out_name}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("changelog") {
-        return fail("usage: cargo xtask changelog <check | prepare X.Y.Z [--date YYYY-MM-DD] | notes vX.Y.Z>");
-    }
-    let Some(cmd) = args.get(1).map(String::as_str) else {
-        return fail("missing changelog subcommand (check, prepare, notes)");
-    };
-    let path = Path::new("CHANGELOG.md");
-    let text = fs::read_to_string(path).map_err(|e| format!("failed to read CHANGELOG.md: {e}"))?;
+    match args.first().map(String::as_str) {
+        Some("changelog") => {
+            let Some(cmd) = args.get(1).map(String::as_str) else {
+                return fail("missing changelog subcommand (check, prepare, notes)");
+            };
+            let path = Path::new("CHANGELOG.md");
+            let text = fs::read_to_string(path)
+                .map_err(|e| format!("failed to read CHANGELOG.md: {e}"))?;
 
-    match cmd {
-        "check" => {
-            parse(&text)?;
-            Ok(())
+            match cmd {
+                "check" => {
+                    parse(&text)?;
+                    Ok(())
+                }
+                "prepare" => {
+                    let Some(version) = args.get(2) else {
+                        return fail("prepare requires an X.Y.Z version");
+                    };
+                    let day = if args.get(3).map(String::as_str) == Some("--date") {
+                        let Some(raw) = args.get(4) else {
+                            return fail("--date requires YYYY-MM-DD");
+                        };
+                        NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                            .map_err(|_| format!("invalid --date value: {raw}"))?
+                    } else {
+                        Utc::now().date_naive()
+                    };
+                    let updated = archive(&text, version, day)?;
+                    fs::write(path, updated)
+                        .map_err(|e| format!("failed to write CHANGELOG.md: {e}"))?;
+                    Ok(())
+                }
+                "notes" => {
+                    let Some(tag) = args.get(2) else {
+                        return fail("notes requires a tag like v0.1.0");
+                    };
+                    println!("{}", notes(&text, tag)?);
+                    Ok(())
+                }
+                other => fail(format!("unknown changelog subcommand: {other}")),
+            }
         }
-        "prepare" => {
-            let Some(version) = args.get(2) else {
-                return fail("prepare requires an X.Y.Z version");
-            };
-            let day = if args.get(3).map(String::as_str) == Some("--date") {
-                let Some(raw) = args.get(4) else {
-                    return fail("--date requires YYYY-MM-DD");
-                };
-                NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-                    .map_err(|_| format!("invalid --date value: {raw}"))?
-            } else {
-                Utc::now().date_naive()
-            };
-            let updated = archive(&text, version, day)?;
-            fs::write(path, updated).map_err(|e| format!("failed to write CHANGELOG.md: {e}"))?;
-            Ok(())
+        Some("dist") => {
+            let root = Path::new(".");
+            match args.get(1).map(String::as_str) {
+                Some("check") => dist_check(root),
+                Some("render") => {
+                    let Some(tag) = args.get(2) else {
+                        return Err(
+                            "usage: cargo xtask dist render vX.Y.Z --checksums <file> --out <dir>"
+                                .into(),
+                        );
+                    };
+                    let mut checksums: Option<PathBuf> = None;
+                    let mut out_dir: Option<PathBuf> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--checksums" => {
+                                checksums = args.get(i + 1).map(PathBuf::from);
+                                i += 2;
+                            }
+                            "--out" => {
+                                out_dir = args.get(i + 1).map(PathBuf::from);
+                                i += 2;
+                            }
+                            other => return Err(format!("dist render: unknown argument '{other}'")),
+                        }
+                    }
+                    let (Some(cs), Some(od)) = (checksums, out_dir) else {
+                        return Err("dist render requires --checksums <file> and --out <dir>".into());
+                    };
+                    dist_render(root, tag, &cs, &od)
+                }
+                _ => Err("usage: cargo xtask dist <check | render vX.Y.Z --checksums <file> --out <dir>>".into()),
+            }
         }
-        "notes" => {
-            let Some(tag) = args.get(2) else {
-                return fail("notes requires a tag like v0.1.0");
-            };
-            println!("{}", notes(&text, tag)?);
-            Ok(())
-        }
-        other => fail(format!("unknown changelog subcommand: {other}")),
+        _ => Err("usage: cargo xtask <changelog | dist> ...".into()),
     }
 }
 
@@ -367,5 +604,40 @@ mod tests {
         for bad in cases {
             assert!(parse(&bad).is_err(), "expected parse failure for:\n{bad}");
         }
+    }
+
+    #[test]
+    fn repository_distribution_metadata_and_manifests_are_valid() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        dist_check(&root).unwrap();
+
+        let tmp = env::temp_dir().join(format!("lc-xtask-dist-{}", process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let sums = tmp.join("SHA256SUMS.txt");
+        let h = |ch: char| std::iter::repeat_n(ch, 64).collect::<String>();
+        fs::write(
+            &sums,
+            format!(
+                "{}  lc-linux-x86_64\n{}  lc-linux-arm64\n{}  lc-macos-arm64\n{}  lc-macos-x86_64\n{}  lc-windows-x86_64.exe\n",
+                h('a'), h('b'), h('c'), h('d'), h('e')
+            ),
+        )
+        .unwrap();
+        let out = tmp.join("pkg");
+        dist_render(&root, "v0.2.0", &sums, &out).unwrap();
+        let rb = fs::read_to_string(out.join("homebrew-load-compass.rb")).unwrap();
+        assert!(rb.contains("version \"0.2.0\""));
+        assert!(rb.contains(&h('c')));
+        let krew = fs::read_to_string(out.join("krew-lc.yaml")).unwrap();
+        assert!(krew.contains("version: \"v0.2.0\""));
+        assert!(krew.contains(&h('b')));
+        let scoop = fs::read_to_string(out.join("scoop-load-compass.json")).unwrap();
+        assert!(scoop.contains("\"version\": \"0.2.0\""));
+        assert!(scoop.contains(&h('e')));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

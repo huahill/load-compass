@@ -1,0 +1,64 @@
+apiVersion: krew.googlecontainertools.github.com/v1alpha2
+kind: Plugin
+metadata:
+  name: lc
+spec:
+  version: "v{{VERSION}}"
+  homepage: https://github.com/huahill/load-compass
+  shortDescription: Kubernetes baseline observation, native async load engine, and L0-L3 diagnosis
+  description: |
+    LoadCompass (lc) is a stateless single-binary Rust CLI for Kubernetes
+    performance baselines (L0), guarded read-only/write/full-chain load tests
+    (L1-L3), stepped ceiling discovery with live host/Pod backpressure guards,
+    6-layer bottleneck isolation, and zero-JS offline HTML reports.
+  platforms:
+    - selector:
+        matchLabels:
+          os: linux
+          arch: amd64
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-x86_64
+      sha256: "{{SHA256_LINUX_X86_64}}"
+      bin: lc-linux-x86_64
+      files:
+        - from: "*"
+          to: "."
+    - selector:
+        matchLabels:
+          os: linux
+          arch: arm64
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-arm64
+      sha256: "{{SHA256_LINUX_ARM64}}"
+      bin: lc-linux-arm64
+      files:
+        - from: "*"
+          to: "."
+    - selector:
+        matchLabels:
+          os: darwin
+          arch: arm64
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-arm64
+      sha256: "{{SHA256_MACOS_ARM64}}"
+      bin: lc-macos-arm64
+      files:
+        - from: "*"
+          to: "."
+    - selector:
+        matchLabels:
+          os: darwin
+          arch: amd64
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-x86_64
+      sha256: "{{SHA256_MACOS_X86_64}}"
+      bin: lc-macos-x86_64
+      files:
+        - from: "*"
+          to: "."
+    - selector:
+        matchLabels:
+          os: windows
+          arch: amd64
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-windows-x86_64.exe
+      sha256: "{{SHA256_WINDOWS_X86_64}}"
+      bin: lc-windows-x86_64.exe
+      files:
+        - from: "*"
+          to: "."

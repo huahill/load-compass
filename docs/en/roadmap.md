@@ -42,7 +42,7 @@ Each item below is scoped as an independently verifiable increment. When startin
 | `M4.3` | `v0.3.0` | Turnkey GitHub Actions / GitLab CI regression gate templates | `examples/`, `docs/` | Synthetic compare workflow exits non-zero on regression and renders PR summary | `[ ]` |
 | `M5.1` | `v0.4.0` | Stateless sharded load (`lc run --shard i/N`) & `lc merge` | `src/cli.rs`, `src/engine.rs`, `src/compare.rs` | Multi-shard offline merge matches single-run 4-layer accounting and percentile accuracy | `[ ]` |
 | `M5.2` | `v0.4.0` | Progressive de-mocking & shadow-traffic L3 playbooks | `examples/`, `docs/`, `skills/load-compass/` | End-to-end synthetic L3 shadow-routing & retry-storm fixtures pass `lc plan`/`diagnose` | `[ ]` |
-| `M6.1` | `v1.0.0` | `linux-arm64` / `macos-x86_64`, container image, `crates.io` / `krew` / `brew` | `.github/workflows/release.yml`, `Cargo.toml` | Multi-arch release workflow & package metadata pass CI checks | `[ ]` |
+| `M6.1` | `v1.0.0` | `linux-arm64` / `macos-x86_64`, container image, `crates.io` / `krew` / `brew` | `.github/workflows/release.yml`, `Cargo.toml`, `Dockerfile`, `packaging/`, `xtask/` | Multi-arch release workflow & package metadata pass CI checks | `[x]` |
 
 ### `v0.1.0` (`M2.x`) — Safe Ceiling Discovery, Mixed Workloads & Capacity Sizing (Completed)
 

@@ -1,0 +1,36 @@
+class LoadCompass < Formula
+  desc "Stateless Kubernetes performance baselines, native async load engine, and L0-L3 diagnosis"
+  homepage "https://github.com/huahill/load-compass"
+  version "{{VERSION}}"
+  license "Apache-2.0"
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-arm64"
+      sha256 "{{SHA256_MACOS_ARM64}}"
+    else
+      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-x86_64"
+      sha256 "{{SHA256_MACOS_X86_64}}"
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.arm?
+      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-arm64"
+      sha256 "{{SHA256_LINUX_ARM64}}"
+    else
+      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-x86_64"
+      sha256 "{{SHA256_LINUX_X86_64}}"
+    end
+  end
+
+  def install
+    binary = Dir["lc-*"].first
+    bin.install binary => "lc"
+    bin.install_symlink "lc" => "loadcompass"
+  end
+
+  test do
+    assert_match "LoadCompass", shell_output("#{bin}/lc --help")
+  end
+end

@@ -1,0 +1,31 @@
+# Multi-arch release Dockerfile consuming prebuilt binaries staged in dist/ by release.yml.
+FROM debian:bookworm-slim
+
+ARG TARGETARCH
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --home-dir /home/loadcompass loadcompass
+
+COPY dist/lc-linux-x86_64 /tmp/lc-amd64
+COPY dist/lc-linux-arm64 /tmp/lc-arm64
+RUN case "${TARGETARCH}" in \
+      amd64) mv /tmp/lc-amd64 /usr/local/bin/lc ;; \
+      arm64) mv /tmp/lc-arm64 /usr/local/bin/lc ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && rm -f /tmp/lc-amd64 /tmp/lc-arm64 \
+    && chmod 0755 /usr/local/bin/lc \
+    && ln -s /usr/local/bin/lc /usr/local/bin/loadcompass
+
+USER 10001:10001
+WORKDIR /work
+
+LABEL org.opencontainers.image.title="LoadCompass" \
+      org.opencontainers.image.description="Stateless Kubernetes performance baselines, native async load engine, and staged L0-L3 diagnosis" \
+      org.opencontainers.image.source="https://github.com/huahill/load-compass" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENTRYPOINT ["/usr/local/bin/lc"]
+CMD ["--help"]

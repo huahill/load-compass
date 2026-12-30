@@ -42,7 +42,7 @@ LoadCompass 将性能观测与容量验证划分为四个显式等级，避免�
 | `M4.3` | `v0.3.0` | 开箱即用 GitHub Actions / GitLab CI 回归门禁模板 | `examples/`, `docs/` | 合成回归流程在性能退化时非零退出并生成 PR/MR 摘要 | `[ ]` |
 | `M5.1` | `v0.4.0` | 无状态分片分布式发压（`lc run --shard i/N`）与 `lc merge` | `src/cli.rs`, `src/engine.rs`, `src/compare.rs` | 多分片离线合并与单机四层口径及延迟分位精度一致 | `[ ]` |
 | `M5.2` | `v0.4.0` | 渐进式去 Mock 与影子流量 L3 全链路手册与示例 | `examples/`, `docs/`, `skills/load-compass/` | 合成 L3 影子路由与重试风暴夹具通过 `lc plan`/`diagnose` | `[ ]` |
-| `M6.1` | `v1.0.0` | `linux-arm64` / `macos-x86_64`、官方镜像与 `crates.io`/`krew`/`brew` | `.github/workflows/release.yml`, `Cargo.toml` | 全平台发布流与包管理器元数据通过 CI 校验 | `[ ]` |
+| `M6.1` | `v1.0.0` | `linux-arm64` / `macos-x86_64`、官方镜像与 `crates.io`/`krew`/`brew` | `.github/workflows/release.yml`, `Cargo.toml`, `Dockerfile`, `packaging/`, `xtask/` | 全平台发布流与包管理器元数据通过 CI 校验 | `[x]` |
 
 ### `v0.1.0`（`M2.x`）— 安全阶梯摸高、混合场景与自动资源核定（已完成）
 

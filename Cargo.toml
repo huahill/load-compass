@@ -14,6 +14,33 @@ homepage = "https://github.com/huahill/load-compass"
 repository = "https://github.com/huahill/load-compass"
 keywords = ["kubernetes", "load-testing", "benchmark", "prometheus", "observability"]
 categories = ["command-line-utilities", "development-tools::profiling", "network-programming"]
+include = [
+    "/src/**",
+    "/templates/**",
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/CHANGELOG.md",
+]
+
+[package.metadata.binstall]
+pkg-fmt = "bin"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/lc-linux-x86_64"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/lc-linux-arm64"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/lc-macos-arm64"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/lc-macos-x86_64"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/lc-windows-x86_64.exe"
 
 [lib]
 name = "loadcompass"
