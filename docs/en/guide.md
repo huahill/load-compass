@@ -187,12 +187,12 @@ Declare `"level": "L2"` and an `"isolation"` contract:
 
 ## 5. L3 · Multi-Service Full-Chain Verification
 
-See [examples/l3-chain-plan.example.json](../../examples/l3-chain-plan.example.json).
+See [examples/l3-chain-plan.example.json](../../examples/l3-chain-plan.example.json) and the progressive de-mocking & shadow-traffic playbook [examples/l3-progressive-democking/README.md](../../examples/l3-progressive-democking/README.md) (including synthetic retry-storm/backpressure fixtures).
 
 Declare `"level": "L3"` with both `"isolation"` and `"chain"`:
 1. **Multi-Service Topology**: `chain.services` requires `>= 2` services with `mode: "real_isolated"` and rejects `"shared"` / `"unknown"`. Remaining `"mock"` services and `environment_diffs` are explicitly disclosed in diagnosis and HTML reports.
 2. **Correlation & Late-Callback Guard**: propagates per-iteration `X-LoadCompass-Trace` (`<run_id>-<iter>`) across all hops, and validates `chain.late_callback_probe` (`4xx` rejection) before sending load.
-3. **Hop Attribution**: after drain and before cleanup, queries `chain.trace_query` to aggregate per-service P50/P95/Max latency, end-to-end latency shares, retries, duplicate deliveries, consumer restarts, and bottleneck hop (`CHAIN_HOP_BOTTLENECK`).
+3. **Hop, Timeout & Retry-Storm Attribution**: after drain and before cleanup, queries `chain.trace_query` to aggregate per-service P50/P95/Max latency, end-to-end latency shares, hop timeouts/backpressure rejections, retries, duplicate deliveries, consumer restarts, dominant bottleneck hop (`CHAIN_HOP_BOTTLENECK`), and cross-service retry storms (`CHAIN_RETRY_AMPLIFICATION` / `CHAIN_RETRY_STORM`).
 
 ---
 

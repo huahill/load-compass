@@ -1,0 +1,144 @@
+{
+  "schema": 1,
+  "level": "L3",
+  "target": {
+    "service": "checkout-gateway",
+    "environment": "shadow-chain-lab",
+    "revision": "v2.4-shadow"
+  },
+  "load": {
+    "iterations_per_second": 10,
+    "duration_seconds": 30,
+    "max_total_requests": 1000,
+    "max_concurrency": 20,
+    "drain_timeout_seconds": 20,
+    "retries": 0,
+    "redirects": 0
+  },
+  "isolation": {
+    "marker_header": "X-LoadCompass-Run",
+    "dependencies": {
+      "credentials": "isolated",
+      "database": "isolated",
+      "cache": "isolated",
+      "queue": "isolated",
+      "scheduler": "blocked",
+      "external_calls": "mock"
+    },
+    "misrouting_probe": {
+      "method": "POST",
+      "path": "/api/v1/checkouts",
+      "headers": {
+        "Idempotency-Key": "lc-{{run_id}}-probe"
+      },
+      "body": {
+        "kind": "misrouting-probe"
+      },
+      "expect_status": [400, 403]
+    },
+    "cleanup": {
+      "method": "DELETE",
+      "path": "/internal/loadtest/runs/{{run_id}}",
+      "expect_status": [200, 204]
+    },
+    "residue_check": {
+      "method": "GET",
+      "path": "/internal/loadtest/runs/{{run_id}}/count",
+      "expect_status": 200,
+      "expect_zero_path": "$.remaining"
+    }
+  },
+  "chain": {
+    "correlation_header": "X-LoadCompass-Trace",
+    "services": [
+      {
+        "name": "checkout-gateway",
+        "role": "entry",
+        "mode": "real_isolated",
+        "revision": "v2.4-shadow"
+      },
+      {
+        "name": "inventory-service",
+        "role": "service",
+        "mode": "real_isolated",
+        "revision": "v1.9-shadow"
+      },
+      {
+        "name": "fulfillment-worker",
+        "role": "consumer",
+        "mode": "real_isolated",
+        "revision": "v1.5-shadow"
+      },
+      {
+        "name": "payment-psp",
+        "role": "callback",
+        "mode": "mock",
+        "revision": "wiremock-v1"
+      }
+    ],
+    "trace_query": {
+      "method": "GET",
+      "path": "/internal/loadtest/traces/runs/{{run_id}}",
+      "expect_status": 200,
+      "items_path": "$.traces"
+    },
+    "late_callback_probe": {
+      "method": "POST",
+      "path": "/api/v1/callbacks/payment",
+      "body": {
+        "order_id": "unknown-trace",
+        "status": "settled"
+      },
+      "expect_status": [400, 403, 404, 409]
+    },
+    "environment_diffs": [
+      "Header-routed shadow database and shadow queue topic isolate writes via X-LoadCompass-Shadow=true",
+      "inventory-service runs 1 replica in shadow lab (production runs 3 replicas)",
+      "payment-psp remains mocked behind WireMock with 80ms synthetic latency; external PSP limits cannot be extrapolated"
+    ]
+  },
+  "scenarios": [
+    {
+      "name": "checkout-shadow-progressive-l3",
+      "steps": [
+        {
+          "name": "submit-checkout",
+          "method": "POST",
+          "path": "/api/v1/checkouts",
+          "effect": "async",
+          "headers": {
+            "X-LoadCompass-Shadow": "true",
+            "Idempotency-Key": "lc-{{run_id}}-{{iter}}"
+          },
+          "body": {
+            "run": "{{run_id}}",
+            "trace": "{{trace_id}}",
+            "sku": "synthetic-sku-01",
+            "quantity": 1,
+            "seq": "{{iter}}"
+          },
+          "extract": {
+            "checkout_id": "$.id"
+          },
+          "assertions": [
+            { "kind": "status", "equals": 202 },
+            { "kind": "json_type", "path": "$.id", "equals": "string" }
+          ],
+          "poll": {
+            "method": "GET",
+            "path": "/api/v1/checkouts/{{extracted.checkout_id}}",
+            "interval_ms": 100,
+            "timeout_ms": 5000,
+            "status_path": "$.status",
+            "done_values": ["completed"],
+            "failed_values": ["failed", "cancelled", "timed_out"],
+            "cancel": {
+              "method": "POST",
+              "path": "/api/v1/checkouts/{{extracted.checkout_id}}/cancel"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

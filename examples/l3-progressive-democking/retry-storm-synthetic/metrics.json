@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "run": "cccccccccccccccccccccccccccccccc",
+  "bucket_seconds": 1,
+  "started_unix": 1735689600,
+  "ended_unix": 1735689610,
+  "units": {
+    "latency_ms": "ms",
+    "cpu_ratio": "ratio_0_1",
+    "memory_ratio": "ratio_0_1"
+  },
+  "buckets": [
+    { "ts": 1735689600, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 4, "business_failed_iterations": 1, "peak_vus": 6, "latency_ms": { "observed": 5, "p50": 20.0, "p95": 32.0, "p99": 34.0, "max": 34.0 } },
+    { "ts": 1735689601, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 4, "business_failed_iterations": 1, "peak_vus": 7, "latency_ms": { "observed": 5, "p50": 21.0, "p95": 34.0, "p99": 36.0, "max": 36.0 } },
+    { "ts": 1735689602, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 3, "business_failed_iterations": 2, "peak_vus": 8, "latency_ms": { "observed": 5, "p50": 22.0, "p95": 38.0, "p99": 42.0, "max": 42.0 } },
+    { "ts": 1735689603, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 3, "business_failed_iterations": 2, "peak_vus": 8, "latency_ms": { "observed": 5, "p50": 23.0, "p95": 40.0, "p99": 45.0, "max": 45.0 } },
+    { "ts": 1735689604, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 3, "business_failed_iterations": 2, "peak_vus": 8, "latency_ms": { "observed": 5, "p50": 22.0, "p95": 41.0, "p99": 48.0, "max": 48.0 } },
+    { "ts": 1735689605, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 4, "business_failed_iterations": 1, "peak_vus": 7, "latency_ms": { "observed": 5, "p50": 21.0, "p95": 36.0, "p99": 41.0, "max": 41.0 } },
+    { "ts": 1735689606, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 3, "business_failed_iterations": 2, "peak_vus": 8, "latency_ms": { "observed": 5, "p50": 21.0, "p95": 37.0, "p99": 43.0, "max": 43.0 } },
+    { "ts": 1735689607, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 4, "business_failed_iterations": 1, "peak_vus": 7, "latency_ms": { "observed": 5, "p50": 20.0, "p95": 34.0, "p99": 39.0, "max": 39.0 } },
+    { "ts": 1735689608, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 3, "business_failed_iterations": 2, "peak_vus": 8, "latency_ms": { "observed": 5, "p50": 21.0, "p95": 36.0, "p99": 40.0, "max": 40.0 } },
+    { "ts": 1735689609, "iterations": 5, "dropped_iterations": 0, "requests": 5, "http_failed": 0, "business_ok_requests": 5, "business_failed_requests": 0, "business_ok_iterations": 4, "business_failed_iterations": 1, "peak_vus": 7, "latency_ms": { "observed": 5, "p50": 20.0, "p95": 33.0, "p99": 37.0, "max": 37.0 } }
+  ],
+  "generator_headroom": {
+    "source": "procfs",
+    "samples": [
+      { "ts": 1735689600, "cpu_ratio": 0.14, "memory_ratio": 0.28 },
+      { "ts": 1735689605, "cpu_ratio": 0.18, "memory_ratio": 0.29 },
+      { "ts": 1735689609, "cpu_ratio": 0.15, "memory_ratio": 0.28 }
+    ]
+  }
+}

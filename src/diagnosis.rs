@@ -2524,8 +2524,12 @@ pub fn diagnose_run_with_options(
 
         let mut hop_durations: HashMap<(String, String), Vec<f64>> = HashMap::new();
         let mut hop_errors: HashMap<(String, String), i64> = HashMap::new();
+        let mut hop_timeouts: HashMap<(String, String), i64> = HashMap::new();
+        let mut hop_backpressure: HashMap<(String, String), i64> = HashMap::new();
         let mut hop_counts: HashMap<(String, String), i64> = HashMap::new();
         let mut total_retries: i64 = 0;
+        let mut total_hop_timeouts: i64 = 0;
+        let mut total_hop_backpressure: i64 = 0;
         let mut dup_deliveries: i64 = 0;
         let mut late_cb_rejected: i64 = 0;
         let mut marker_missing_rejected: i64 = 0;
@@ -2593,7 +2597,26 @@ pub fn diagnose_run_with_options(
                         .unwrap_or("ok")
                         .to_lowercase();
                     if !matches!(h_st.as_str(), "ok" | "completed" | "done" | "success") {
-                        *hop_errors.entry(key).or_insert(0) += 1;
+                        *hop_errors.entry(key.clone()).or_insert(0) += 1;
+                    }
+                    if matches!(
+                        h_st.as_str(),
+                        "timeout" | "timed_out" | "deadline_exceeded" | "504"
+                    ) {
+                        *hop_timeouts.entry(key.clone()).or_insert(0) += 1;
+                        total_hop_timeouts += 1;
+                    }
+                    if matches!(
+                        h_st.as_str(),
+                        "backpressure"
+                            | "throttled"
+                            | "rate_limited"
+                            | "overloaded"
+                            | "429"
+                            | "503"
+                    ) {
+                        *hop_backpressure.entry(key).or_insert(0) += 1;
+                        total_hop_backpressure += 1;
                     }
                 }
             }
@@ -2623,6 +2646,8 @@ pub fn diagnose_run_with_options(
                 "revision": meta.and_then(|m| m.get("revision")).and_then(|v| v.as_str()).unwrap_or("unknown"),
                 "observed_hops": count,
                 "error_count": hop_errors.get(&(svc_name.clone(), kind.clone())).copied().unwrap_or(0),
+                "timeout_count": hop_timeouts.get(&(svc_name.clone(), kind.clone())).copied().unwrap_or(0),
+                "backpressure_count": hop_backpressure.get(&(svc_name.clone(), kind.clone())).copied().unwrap_or(0),
                 "p50_ms": pct_ms(durs, 0.50),
                 "p95_ms": p95,
                 "max_ms": round_f64(max_d, 3),
@@ -2665,6 +2690,8 @@ pub fn diagnose_run_with_options(
             },
             "resilience": {
                 "total_retries": total_retries,
+                "total_hop_timeouts": total_hop_timeouts,
+                "total_hop_backpressure": total_hop_backpressure,
                 "duplicate_deliveries": dup_deliveries,
                 "late_callbacks_rejected": late_cb_rejected,
                 "marker_missing_rejected": marker_missing_rejected,
@@ -3393,6 +3420,60 @@ pub fn diagnose_run_with_options(
                     "missing_evidence": missing,
                 }));
             }
+        }
+        let total_tr = ca["total_traces"].as_u64().unwrap_or(0);
+        let retries_cnt = ca["resilience"]["total_retries"].as_i64().unwrap_or(0);
+        let hop_to = ca["resilience"]["total_hop_timeouts"].as_i64().unwrap_or(0);
+        let hop_bp = ca["resilience"]["total_hop_backpressure"]
+            .as_i64()
+            .unwrap_or(0);
+        let retry_ratio = if total_tr > 0 {
+            retries_cnt as f64 / total_tr as f64
+        } else {
+            0.0
+        };
+        if total_tr > 0
+            && (retry_ratio > 0.50 || (retry_ratio > 0.20 && (hop_to > 0 || hop_bp > 0)))
+        {
+            let affected_svcs: Vec<String> = ca["hops"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|r| {
+                            r["timeout_count"].as_i64().unwrap_or(0) > 0
+                                || r["backpressure_count"].as_i64().unwrap_or(0) > 0
+                                || r["error_count"].as_i64().unwrap_or(0) > 0
+                        })
+                        .filter_map(|r| r["service"].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let affected_label = if affected_svcs.is_empty() {
+                ca["bottleneck_hop"]["service"]
+                    .as_str()
+                    .unwrap_or("downstream")
+                    .to_string()
+            } else {
+                affected_svcs.join(", ")
+            };
+            hypotheses.push(json!({
+                "code": "CHAIN_RETRY_STORM",
+                "confidence": "high",
+                "summary": i18n::hyp_chain_retry_storm_summary(
+                    &affected_label,
+                    retries_cnt,
+                    total_tr,
+                    hop_to,
+                    hop_bp,
+                    lang,
+                ),
+                "supporting_evidence": [
+                    format!("total_retries={retries_cnt}, total_traces={total_tr}, retries_per_trace={:.2}", retry_ratio),
+                    format!("hop_timeouts={hop_to}, hop_backpressure={hop_bp}"),
+                    format!("affected_services={affected_label}"),
+                ],
+                "missing_evidence": [],
+            }));
         }
     }
     let mut async_worker_sizing: Option<Value> = None;

@@ -6847,3 +6847,109 @@ fn m5_1_sharded_run_and_offline_merge_accuracy_and_guards() {
     // Silence unused seen_paths warning while asserting exact total hit count.
     assert_eq!(seen_paths.lock().unwrap().len(), 50);
 }
+
+#[test]
+fn m5_2_l3_progressive_democking_shadow_plan_and_retry_storm_attribution() {
+    use std::collections::HashSet;
+
+    let root = repo_root();
+    let l3_dir = root.join("examples/l3-progressive-democking");
+    let shadow_spec = l3_dir.join("l3-shadow-routing.example.json");
+    let storm_dir = l3_dir.join("retry-storm-synthetic");
+    let tmp = TempDir::new("m5-2-l3-democking");
+
+    // 1. Shadow-routing L3 plan passes offline safety review cleanly (`status == "ready"`).
+    let plan_out = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "plan",
+            "--spec",
+            shadow_spec.to_str().unwrap(),
+            "--out",
+            plan_out.to_str().unwrap(),
+        ]),
+        0
+    );
+    let plan_doc = read_json_file(&plan_out.join("plan.json"));
+    assert_eq!(plan_doc["status"], "ready");
+    assert_eq!(plan_doc["level"], "L3");
+
+    // 2. Retry-storm & backpressure synthetic L3 fixture triggers CHAIN_HOP_BOTTLENECK,
+    //    CHAIN_RETRY_STORM, CHAIN_RETRY_AMPLIFICATION, and CHAIN_MOCK_BOUNDARY in both EN and ZH.
+    for lang in ["en", "zh"] {
+        let diag_out = tmp.path().join(format!("diag-{lang}"));
+        let code = run_from_args([
+            "lc",
+            "--lang",
+            lang,
+            "diagnose",
+            "--execution",
+            storm_dir.join("execution.json").to_str().unwrap(),
+            "--service",
+            storm_dir.join("service-summary.json").to_str().unwrap(),
+            "--out",
+            diag_out.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            code, 3,
+            "failed L3 retry-storm run must not verify lower bound"
+        );
+        let diag = read_json_file(&diag_out.join("diagnosis.json"));
+        let ca = &diag["facts"]["chain_analysis"];
+        assert_eq!(ca["bottleneck_hop"]["service"], "inventory-service");
+        assert_eq!(ca["resilience"]["total_retries"], 14);
+        assert!(ca["resilience"]["total_hop_timeouts"].as_i64().unwrap() >= 3);
+        assert!(ca["resilience"]["total_hop_backpressure"].as_i64().unwrap() >= 4);
+
+        let hyp_codes: HashSet<&str> = diag["hypotheses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["code"].as_str())
+            .collect();
+        assert!(
+            hyp_codes.contains("CHAIN_HOP_BOTTLENECK"),
+            "missing CHAIN_HOP_BOTTLENECK in {lang}: {hyp_codes:?}"
+        );
+        assert!(
+            hyp_codes.contains("CHAIN_RETRY_STORM"),
+            "missing CHAIN_RETRY_STORM in {lang}: {hyp_codes:?}"
+        );
+
+        let ce_codes: HashSet<&str> = diag["counterexamples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["code"].as_str())
+            .collect();
+        assert!(ce_codes.contains("CHAIN_RETRY_AMPLIFICATION"));
+        assert!(ce_codes.contains("CHAIN_MOCK_BOUNDARY"));
+
+        let rep_out = tmp.path().join(format!("report-{lang}"));
+        assert_eq!(
+            run_from_args([
+                "lc",
+                "--lang",
+                lang,
+                "report",
+                "--diagnosis",
+                diag_out.join("diagnosis.json").to_str().unwrap(),
+                "--metrics",
+                storm_dir.join("metrics.json").to_str().unwrap(),
+                "--out",
+                rep_out.to_str().unwrap(),
+            ]),
+            0
+        );
+        let html = fs::read_to_string(rep_out.join("report.html")).unwrap();
+        assert_safe_html(&html);
+        if lang == "en" {
+            assert!(html.contains("Cross-Service Retry Storm"));
+        } else {
+            assert!(html.contains("跨服务重试风暴"));
+        }
+    }
+}

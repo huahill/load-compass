@@ -471,6 +471,10 @@ pub fn hyp_label(c: &str, lang: Lang) -> &str {
         "CHAIN_HOP_BOTTLENECK" => {
             lang.t("Multi-Service Chain Hop Bottleneck", "多服务全链路瓶颈定位")
         }
+        "CHAIN_RETRY_STORM" => lang.t(
+            "Cross-Service Retry Storm & Timeout/Backpressure Cascade",
+            "跨服务重试风暴与超时/背压级联放大",
+        ),
         "TRACE_SPAN_BOTTLENECK" => lang.t(
             "Internal Trace Span Bottleneck (SQL / Downstream RPC)",
             "链路内部 Span 热点瓶颈（慢 SQL / 下游 RPC）",
@@ -584,6 +588,10 @@ pub fn hyp_next_step(c: &str, lang: Lang) -> Option<&'static str> {
         "CHAIN_HOP_BOTTLENECK" => Some(lang.t(
             "Profile the dominant service/stage in the chain (resources, queue consumption, retries), optimize it, and retest under the same topology.",
             "优先剖析全链路占比最高的服务/阶段，结合该服务的容器资源、队列消费速率与重试日志做针对性优化，再以相同拓扑复测对比。",
+        )),
+        "CHAIN_RETRY_STORM" => Some(lang.t(
+            "Add bounded retry budgets with exponential backoff + jitter, align upstream/downstream deadlines (upstream timeout > downstream timeout), and enforce circuit breaking / shed load before retrying saturated hops.",
+            "为上游调用增加重试预算上限与指数退避抖动（backoff + jitter），对齐上下游超时（上游截止时间 > 下游超时），并在下游出现超时或背压时先熔断/限流而非持续重试放大负载。",
         )),
         "TRACE_SPAN_BOTTLENECK" => Some(lang.t(
             "Optimize the dominant SQL statement or downstream RPC span shown in the Distributed Trace Breakdown below (eliminate N+1 loops, add indexes/batching, or parallelize/cache slow external calls), then retest under identical conditions.",
@@ -1166,6 +1174,24 @@ pub fn hyp_chain_hop_summary(
         ),
         Lang::Zh => format!(
             "多服务全链路瓶颈聚焦在 {svc}（{kind} 阶段，P95 {p95_txt} ms，占端到端耗时 {share_pct}，错误 {errors} 次，全链路重试 {retries} 次）。"
+        ),
+    }
+}
+
+pub fn hyp_chain_retry_storm_summary(
+    services: &str,
+    retries: i64,
+    traces: u64,
+    timeouts: i64,
+    backpressure: i64,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!(
+            "Cross-service retry storm detected around {services}: {retries} retries across {traces} traces with {timeouts} hop timeouts and {backpressure} backpressure rejections amplifying load."
+        ),
+        Lang::Zh => format!(
+            "在 {services} 附近检测到跨服务重试风暴：{traces} 条链路累计重试 {retries} 次，伴随 {timeouts} 次下游超时与 {backpressure} 次背压拒绝，进一步放大了系统负载。"
         ),
     }
 }

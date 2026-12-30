@@ -81,3 +81,16 @@ lc diagnose --execution "$OUT/run/execution.json" --service "$OUT/l0/summary.jso
 lc report --diagnosis "$OUT/diag/diagnosis.json" --metrics "$OUT/run/metrics.json" \
   --out "$OUT/report"
 ```
+
+---
+
+## 五、渐进式去 Mock、影子流量 L3 与无状态分片扩展（M5）
+
+当单服务 L2 已稳定达标，需要向多服务全链路或集群级高并发演进时，按以下两步平滑升级（裸机/虚拟机、Docker Compose、Kubernetes 均适用）：
+
+1. **渐进式去 Mock 与影子路由 L3**：
+   - 完整合成模板与重试风暴夹具见 [examples/l3-progressive-democking/README.zh-CN.md](../../../examples/l3-progressive-democking/README.zh-CN.md) 与 [l3-shadow-routing.example.json](../../../examples/l3-progressive-democking/l3-shadow-routing.example.json)。
+   - 全链路透传 `X-LoadCompass-Run`（防误路由拒绝）、`X-LoadCompass-Shadow: true`（影子库/影子队列路由，禁止静默回落主库）与 `X-LoadCompass-Trace`（跨服务关联与晚到回调拦截）。
+   - `lc diagnose` 自动区分单跳慢瓶颈（`CHAIN_HOP_BOTTLENECK`）与跨服务超时/背压级联引发的重试风暴（`CHAIN_RETRY_AMPLIFICATION` + `CHAIN_RETRY_STORM`），并强制披露剩余 Mock 与环境差异（`CHAIN_MOCK_BOUNDARY`）。
+2. **集群级无状态分片发压（`lc run --shard i/N` + `lc merge`）**：
+   - 多节点并行执行 `lc run --plan plan.json --scenario <name> --shard i/N --run-group <group> ...`，随后离线执行 `lc merge --input shard-1 ... --input shard-N --out merged` 合并四层账本、稀疏对数线性 HDR 直方图分位数及按秒取最大值的发压机余量，直接输入 `lc diagnose` 与 `lc report`。

@@ -187,12 +187,12 @@ lc discover \
 
 ## 5. L3 · 多服务全链路协同验证
 
-完整示例见 [examples/l3-chain-plan.example.json](../../examples/l3-chain-plan.example.json)。
+完整示例见 [examples/l3-chain-plan.example.json](../../examples/l3-chain-plan.example.json)，渐进式去 Mock 与影子流量全链路实践套件（含重试风暴与背压离线夹具）见 [examples/l3-progressive-democking/README.zh-CN.md](../../examples/l3-progressive-democking/README.zh-CN.md)。
 
 顶层声明 `"level": "L3"`，同时包含 `"isolation"` 与 `"chain"`：
 1. **多服务拓扑门禁**：`chain.services` 至少包含 2 个 `real_isolated` 真实隔离服务，禁止 `shared` / `unknown`；仍在模拟的服务与 `environment_diffs` 强制在诊断与 HTML 报告中披露。
 2. **全链路关联与晚到回调拦截**：每次迭代自动传播 `X-LoadCompass-Trace`（`<run_id>-<iter>`），发压前先以 `chain.late_callback_probe` 核验无标记/晚到回调会被 `4xx` 拒绝。
-3. **逐跳瓶颈定位**：排空后、清理前经 `chain.trace_query` 采集脱敏逐跳记录，聚合各服务 P50/P95/Max 延迟、端到端耗时占比、重试、重复投递、消费者重启并定位主瓶颈跳（`CHAIN_HOP_BOTTLENECK`）。
+3. **逐跳瓶颈、超时与重试风暴归因**：排空后、清理前经 `chain.trace_query` 采集脱敏逐跳记录，聚合各服务 P50/P95/Max 延迟、端到端耗时占比、逐跳超时/背压拒绝、重试、重复投递与消费者重启，分别定位主瓶颈跳（`CHAIN_HOP_BOTTLENECK`）与跨服务重试风暴（`CHAIN_RETRY_AMPLIFICATION` / `CHAIN_RETRY_STORM`）。
 
 ---
 

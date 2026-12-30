@@ -1,0 +1,282 @@
+{
+  "schema": 1,
+  "level": "L3",
+  "run": "cccccccccccccccccccccccccccccccc",
+  "engine": "loadcompass-native-rust",
+  "scenario": "checkout-shadow-progressive-l3",
+  "target": {
+    "service": "checkout-gateway",
+    "environment": "shadow-chain-lab",
+    "revision": "v2.4-shadow"
+  },
+  "target_scope": "loopback",
+  "base_url": "http://127.0.0.1:8080",
+  "status": "failed",
+  "reason": "process_exit",
+  "exit_code": 99,
+  "load": {
+    "iterations_per_second": 5,
+    "duration_seconds": 10,
+    "iterations": 50,
+    "max_total_requests": 200,
+    "max_concurrency": 15,
+    "request_count": 50,
+    "requests_per_iteration": 1,
+    "drain_timeout_seconds": 20,
+    "retries": 0,
+    "redirects": 0
+  },
+  "window": {
+    "started_at": "2025-01-01T00:00:00Z",
+    "ended_at": "2025-01-01T00:00:10Z",
+    "started_unix": 1735689600,
+    "ended_unix": 1735689610,
+    "actual_duration_seconds": 10.0
+  },
+  "metrics_file": "metrics.json",
+  "l2_lifecycle": {
+    "misrouting_probe": {
+      "attempted": true,
+      "passed": true,
+      "status": 403,
+      "expected_statuses": [400, 403]
+    },
+    "isolation_dependencies": {
+      "credentials": "isolated",
+      "database": "isolated",
+      "cache": "isolated",
+      "queue": "isolated",
+      "scheduler": "blocked",
+      "external_calls": "mock"
+    },
+    "drain": {
+      "drain_timeout_seconds": 20,
+      "drained_cleanly": true
+    },
+    "cleanup": {
+      "attempted": true,
+      "passed": true,
+      "status": 204,
+      "error": null
+    },
+    "residue_check": {
+      "attempted": true,
+      "passed": true,
+      "status": 200,
+      "remaining": 0,
+      "error": null
+    }
+  },
+  "l3_chain": {
+    "services": [
+      { "name": "checkout-gateway", "role": "entry", "mode": "real_isolated", "revision": "v2.4-shadow" },
+      { "name": "inventory-service", "role": "service", "mode": "real_isolated", "revision": "v1.9-shadow" },
+      { "name": "fulfillment-worker", "role": "consumer", "mode": "real_isolated", "revision": "v1.5-shadow" },
+      { "name": "payment-psp", "role": "callback", "mode": "mock", "revision": "wiremock-v1" }
+    ],
+    "environment_diffs": [
+      "Header-routed shadow database and shadow queue topic isolate writes via X-LoadCompass-Shadow=true",
+      "inventory-service runs 1 replica in shadow lab (production runs 3 replicas)",
+      "payment-psp remains mocked behind WireMock with 80ms synthetic latency"
+    ],
+    "late_callback_probe": {
+      "attempted": true,
+      "passed": true,
+      "status": 404,
+      "expected_statuses": [400, 403, 404, 409]
+    },
+    "trace_collection": {
+      "attempted": true,
+      "passed": true,
+      "status": 200,
+      "expected_status": 200,
+      "trace_count": 10,
+      "error": null
+    },
+    "traces": [
+      {
+        "status": "completed",
+        "total_ms": 640.0,
+        "retries": 1,
+        "duplicate_deliveries": 0,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 18.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 480.0, "status": "ok" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 62.0, "status": "ok" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      },
+      {
+        "status": "completed",
+        "total_ms": 920.0,
+        "retries": 2,
+        "duplicate_deliveries": 1,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 22.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 740.0, "status": "timeout" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 78.0, "status": "ok" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      },
+      {
+        "status": "failed",
+        "total_ms": 1850.0,
+        "retries": 3,
+        "duplicate_deliveries": 1,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 25.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 1520.0, "status": "timeout" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 225.0, "status": "backpressure" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      },
+      {
+        "status": "failed",
+        "total_ms": 1910.0,
+        "retries": 3,
+        "duplicate_deliveries": 0,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 24.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 1590.0, "status": "503" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 216.0, "status": "429" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      },
+      {
+        "status": "completed",
+        "total_ms": 790.0,
+        "retries": 1,
+        "duplicate_deliveries": 0,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 19.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 620.0, "status": "ok" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 71.0, "status": "ok" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      },
+      {
+        "status": "completed",
+        "total_ms": 690.0,
+        "retries": 1,
+        "duplicate_deliveries": 0,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 17.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 530.0, "status": "ok" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 63.0, "status": "ok" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      },
+      {
+        "status": "failed",
+        "total_ms": 2040.0,
+        "retries": 3,
+        "duplicate_deliveries": 1,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 26.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 1680.0, "status": "timeout" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 254.0, "status": "backpressure" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      },
+      {
+        "status": "completed",
+        "total_ms": 590.0,
+        "retries": 0,
+        "duplicate_deliveries": 0,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 16.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 430.0, "status": "ok" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 64.0, "status": "ok" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      },
+      {
+        "status": "completed",
+        "total_ms": 610.0,
+        "retries": 0,
+        "duplicate_deliveries": 0,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 17.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 448.0, "status": "ok" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 65.0, "status": "ok" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      },
+      {
+        "status": "completed",
+        "total_ms": 625.0,
+        "retries": 0,
+        "duplicate_deliveries": 0,
+        "late_callbacks_rejected": 0,
+        "marker_missing_rejected": 0,
+        "consumer_restarts": 0,
+        "hops": [
+          { "service": "checkout-gateway", "kind": "http", "duration_ms": 18.0, "status": "ok" },
+          { "service": "inventory-service", "kind": "http", "duration_ms": 462.0, "status": "ok" },
+          { "service": "fulfillment-worker", "kind": "queue", "duration_ms": 65.0, "status": "ok" },
+          { "service": "payment-psp", "kind": "callback", "duration_ms": 80.0, "status": "ok" }
+        ]
+      }
+    ]
+  },
+  "summary": {
+    "planned_iterations": 50,
+    "planned_requests": 50,
+    "completed_iterations": 50,
+    "dropped_iterations": 0,
+    "actual_requests": 50,
+    "http_failed_requests": 0,
+    "business_ok_requests": 50,
+    "business_failed_requests": 0,
+    "business_ok_iterations": 35,
+    "business_failed_iterations": 15,
+    "peak_vus": 8,
+    "latency_ms": { "observed": 50, "p50": 21.0, "p95": 36.0, "p99": 44.0, "max": 48.0 },
+    "timing_breakdown_ms": {
+      "blocked": { "observed": 50, "p50": 0.1, "p95": 0.2, "p99": 0.3, "max": 0.4 },
+      "connecting": { "observed": 50, "p50": 0.2, "p95": 0.6, "p99": 0.9, "max": 1.1 },
+      "tls_handshaking": { "observed": 50, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0 },
+      "sending": { "observed": 50, "p50": 0.1, "p95": 0.2, "p99": 0.2, "max": 0.3 },
+      "waiting": { "observed": 50, "p50": 19.5, "p95": 33.8, "p99": 41.2, "max": 45.0 },
+      "receiving": { "observed": 50, "p50": 1.0, "p95": 1.4, "p99": 1.6, "max": 1.8 }
+    },
+    "l2_metrics": {
+      "submit_ok": 50,
+      "submit_failed": 0,
+      "submit_success_rate": 1.0,
+      "terminal_ok": 35,
+      "terminal_failed": 15,
+      "terminal_timed_out": 10,
+      "terminal_success_rate": 0.7,
+      "submit_latency_ms": { "observed": 50, "p50": 21.0, "p95": 36.0, "p99": 44.0, "max": 48.0 },
+      "completion_latency_ms": { "observed": 50, "p50": 690.0, "p95": 1910.0, "p99": 2040.0, "max": 2040.0 }
+    }
+  }
+}

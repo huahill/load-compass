@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "level": "L0",
+  "run": "cccccccccccccccccccccccccccccccc",
+  "target": {
+    "service": "checkout-gateway",
+    "environment": "shadow-chain-lab",
+    "revision": "v2.4-shadow"
+  },
+  "source": "synthetic",
+  "range": {
+    "start": 1735689598,
+    "end": 1735689614,
+    "step_seconds": 2
+  },
+  "units": {
+    "cpu": "cores",
+    "memory": "MiB",
+    "qps": "requests/s",
+    "backlog": "jobs"
+  },
+  "limits_per_replica": {
+    "cpu": 1.0,
+    "memory": 512.0
+  },
+  "replicas": [
+    { "id": "P01" }
+  ],
+  "service": {
+    "cpu": {
+      "values": [0.12, 0.28, 0.34, 0.36, 0.38, 0.35, 0.33, 0.16, 0.12]
+    },
+    "memory": {
+      "values": [240.0, 265.0, 272.0, 278.0, 280.0, 276.0, 270.0, 250.0, 242.0]
+    },
+    "qps": {
+      "values": [0.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 0.0, 0.0]
+    },
+    "backlog": {
+      "values": [0, 2, 5, 9, 12, 10, 6, 1, 0]
+    }
+  },
+  "gaps": []
+}
