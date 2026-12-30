@@ -989,6 +989,45 @@ pub fn merge_shards(inputs: &[PathBuf], allow_non_overlapping: bool) -> Result<M
             "avg_events_per_stream": (sse_events as f64 / sse_total as f64 * 100.0).round() / 100.0,
         });
     }
+
+    // Merge WebSocket exchange counts if any shard emitted websocket_metrics.
+    let mut ws_total = 0_u64;
+    let mut ws_comp = 0_u64;
+    let mut ws_sent = 0_u64;
+    let mut ws_recv = 0_u64;
+    for s in &shards {
+        if let Some(wm) = s.execution["summary"]["websocket_metrics"].as_object() {
+            ws_total = ws_total.saturating_add(
+                wm.get("connections_total")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+            ws_comp = ws_comp.saturating_add(
+                wm.get("connections_completed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+            ws_sent = ws_sent.saturating_add(
+                wm.get("messages_sent")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+            ws_recv = ws_recv.saturating_add(
+                wm.get("messages_received")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            );
+        }
+    }
+    if ws_total > 0 {
+        summary["websocket_metrics"] = json!({
+            "connections_total": ws_total,
+            "connections_completed": ws_comp,
+            "connection_completion_rate": (ws_comp as f64 / ws_total as f64 * 10000.0).round() / 10000.0,
+            "messages_sent": ws_sent,
+            "messages_received": ws_recv,
+        });
+    }
     if let Some(h) = l2_sub_h {
         merged_hists.insert("l2_submit".into(), h.to_json());
     }

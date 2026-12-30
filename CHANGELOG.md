@@ -8,7 +8,8 @@ This file records notable changes to LoadCompass. It follows
 
 ### Changed
 
-- Unified the TLS stack onto pure-Rust `rustls` (`ring` + `webpki-roots` + OS `rustls-native-certs`) across HTTP/1.1, HTTP/2, gRPC, and HTTP/3, removing `native-tls` and vendored Linux C OpenSSL (`openssl-sys` / `openssl-src`) completely while preserving strict certificate verification.
+- Unified the TLS stack onto pure-Rust `rustls` (`ring` + `webpki-roots` + OS `rustls-native-certs`) across HTTP/1.1, HTTP/2, gRPC, HTTP/3, SSE, and WebSocket, removing `native-tls` and vendored Linux C OpenSSL (`openssl-sys` / `openssl-src`) completely while preserving strict certificate verification.
+- Updated `Dockerfile` builder stage from `rust:1.85-bookworm` to `rust:1-bookworm` to keep container builds aligned with current `Cargo.lock` crate MSRVs.
 
 ### Added
 
@@ -16,6 +17,8 @@ This file records notable changes to LoadCompass. It follows
 - Optional `--ca-cert <PEM>` flag on `lc quick`, `lc run`, and `lc discover` to trust custom/internal non-production CA certificates via `rustls` without ever disabling TLS certificate verification.
 - Sanitized transport/TLS/HTTP error breakdown (`summary.error_breakdown` in `execution.json`, preserved across `lc merge`, printed on `stderr` unless `-q/--quiet`, and rendered in EN/ZH `diagnosis.md` and offline `report.html`) so handshake alerts, certificate errors, timeouts, and HTTP `4xx`/`5xx` failures surface immediately with actionable hints.
 - Automatic steady-state convergence warmup (`load.warmup: true`, `lc quick --warmup`, `lc run --warmup`): runs bounded pre-measurement warmup (`min 2s`, adaptive cap `6–20s`) until consecutive 2s P95 windows stabilize within `15%`, cleanly excluding warmup traffic from steady-state metrics while recording `warmup` audit metadata; when disabled, `lc diagnose` and `lc report` automatically detect opening cold-start spikes and suggest enabling `--warmup`.
+- Native pure-Rust SSE streaming (`"protocol": "sse"`, `lc quick --protocol sse`): supports `GET` and L1 read-only `POST` streaming endpoints (such as LLM `/v1/chat/completions`), measuring TTFT (Time-To-First-Event), event counts, stream completion rate (`summary.sse_metrics`), `sse_max_events`, `sse_done_marker` (default `"[DONE]"`), and `sse_events_min` assertions.
+- Native pure-Rust WebSocket load generation (`"protocol": "websocket"`, `lc quick --protocol websocket`): supports `ws://` and `wss://` over the unified `rustls` stack (with `--ca-cert`), configurable multi-round exchanges (`ws_messages`), message RTT, connection completion rate (`summary.websocket_metrics`), and `status: 101` / JSON / substring assertions.
 
 ## [0.2.0] - 2026-12-30
 

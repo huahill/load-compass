@@ -7814,3 +7814,180 @@ fn sse_native_streaming_ttft_events_done_marker_and_quick_probe_e2e() {
 
     let _ = shutdown_tx.send(());
 }
+
+#[test]
+fn websocket_native_rustls_wss_rtt_assertions_and_quick_probe_e2e() {
+    use futures_util::{SinkExt, StreamExt};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::sync::Arc;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let tmp = TempDir::new("ws-native");
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    let ca_cert_path = tmp.path().join("ws-ca.pem");
+    fs::write(&ca_cert_path, certified.cert.pem()).unwrap();
+    let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+    let key_der =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Loopback WSS (TLS via rustls) echo server replying with JSON envelope
+    let (port, shutdown_tx) = rt.block_on(async move {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    Ok((stream, _)) = listener.accept() => {
+                        let acc = acceptor.clone();
+                        tokio::spawn(async move {
+                            let Ok(tls_stream) = acc.accept(stream).await else { return };
+                            let Ok(mut ws) = tokio_tungstenite::accept_async(tls_stream).await else {
+                                return;
+                            };
+                            while let Some(Ok(msg)) = ws.next().await {
+                                match msg {
+                                    Message::Text(txt) => {
+                                        let reply = format!(
+                                            r#"{{"echo":{},"proto":"ws"}}"#,
+                                            serde_json::to_string(txt.as_str()).unwrap()
+                                        );
+                                        if ws.send(Message::Text(reply.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Message::Close(_) => break,
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        (port, tx)
+    });
+
+    // 1. Plan & run multi-round WSS scenario (`ws_messages: 3`) with `--ca-cert`
+    let ws_spec = tmp.path().join("ws-spec.json");
+    write_json_file(
+        &ws_spec,
+        &json!({
+            "schema": 1,
+            "level": "L1",
+            "target": {"service": "realtime-gw", "environment": "lab", "revision": "v1"},
+            "load": {"iterations_per_second": 4, "duration_seconds": 2, "max_total_requests": 30, "max_concurrency": 4},
+            "scenarios": [{
+                "name": "ws_echo",
+                "protocol": "websocket",
+                "steps": [{
+                    "name": "ping_pong",
+                    "method": "GET",
+                    "path": "/ws/echo",
+                    "effect": "read",
+                    "body": {"op": "ping"},
+                    "ws_messages": 3,
+                    "assertions": [
+                        {"kind": "status", "equals": 101},
+                        {"kind": "json_value", "path": "$.proto", "equals": "ws"}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let plan_dir = tmp.path().join("ws-plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            ws_spec.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let run_dir = tmp.path().join("ws-run");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "ws_echo",
+            "--base-url",
+            &format!("wss://127.0.0.1:{port}"),
+            "--ca-cert",
+            ca_cert_path.to_str().unwrap(),
+            "--out",
+            run_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let exec_doc = read_json_file(&run_dir.join("execution.json"));
+    assert_eq!(exec_doc["status"], "passed");
+    let conns = exec_doc["summary"]["actual_requests"].as_u64().unwrap();
+    assert!(conns >= 6, "expected >=6 WS connections, got {conns}");
+    assert_eq!(exec_doc["summary"]["business_failed_requests"], 0);
+    let wm = &exec_doc["summary"]["websocket_metrics"];
+    assert_eq!(wm["connections_total"].as_u64().unwrap(), conns);
+    assert_eq!(wm["connections_completed"].as_u64().unwrap(), conns);
+    assert_eq!(wm["messages_sent"].as_u64().unwrap(), conns * 3);
+    assert_eq!(wm["messages_received"].as_u64().unwrap(), conns * 3);
+    assert!(wm["rtt_ms"]["p50"].as_f64().unwrap() >= 0.0);
+
+    // 2. `lc quick --url wss://... --protocol websocket --ca-cert ...`
+    let quick_dir = tmp.path().join("ws-quick");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "quick",
+            "--url",
+            &format!("wss://127.0.0.1:{port}/ws/echo"),
+            "--protocol",
+            "websocket",
+            "--ca-cert",
+            ca_cert_path.to_str().unwrap(),
+            "--expect-contains",
+            "\"proto\":\"ws\"",
+            "--rate",
+            "3",
+            "--duration",
+            "2",
+            "--out",
+            quick_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let qexec = read_json_file(&quick_dir.join("execution.json"));
+    assert_eq!(qexec["status"], "passed");
+    assert_eq!(qexec["summary"]["business_failed_requests"], 0);
+    assert!(
+        qexec["summary"]["websocket_metrics"]["messages_received"]
+            .as_u64()
+            .unwrap()
+            >= 4
+    );
+
+    let _ = shutdown_tx.send(());
+}

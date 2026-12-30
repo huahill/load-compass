@@ -72,7 +72,7 @@ fn validated_base_url(value: &str, allow_remote_host: Option<&str>) -> Result<(S
     let parsed = Url::parse(value).map_err(|_| {
         ExecutionInputError("base URL must be a plain origin without credentials or path".into())
     })?;
-    if !matches!(parsed.scheme(), "http" | "https")
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
@@ -1180,6 +1180,14 @@ impl HttpConnPool {
 pub struct SseStreamStats {
     pub events: u64,
     pub ttft_ms: Option<f64>,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WsExchangeStats {
+    pub messages_sent: u64,
+    pub messages_received: u64,
+    pub rtt_ms: Option<f64>,
     pub completed: bool,
 }
 
@@ -2586,6 +2594,291 @@ async fn send_timed_sse_inner(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_timed_ws_with_tls(
+    full_url: &str,
+    headers: &[(String, String)],
+    payload_text: String,
+    rounds: u64,
+    timeout: Duration,
+    tls: &TlsContext,
+) -> (HttpResponse, WsExchangeStats) {
+    let t_start = Instant::now();
+    let res = tokio::time::timeout(
+        timeout,
+        send_timed_ws_inner(full_url, headers, payload_text, rounds, t_start, tls),
+    )
+    .await;
+    match res {
+        Ok(pair) => pair,
+        Err(_) => (
+            HttpResponse {
+                status: None,
+                grpc_status: None,
+                grpc_message: None,
+                body: Vec::new(),
+                blocked_ms: 0.0,
+                connecting_ms: 0.0,
+                tls_ms: 0.0,
+                sending_ms: 0.0,
+                waiting_ms: 0.0,
+                receiving_ms: 0.0,
+                duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                error: Some("timeout".into()),
+            },
+            WsExchangeStats::default(),
+        ),
+    }
+}
+
+async fn run_ws_exchange_loop<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    payload_text: &str,
+    rounds: u64,
+) -> (Vec<u8>, WsExchangeStats, Option<String>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut stats = WsExchangeStats::default();
+    let mut last_reply: Vec<u8> = Vec::new();
+    let mut rtt_sum = 0.0_f64;
+    let mut rtt_count = 0_u64;
+
+    for _ in 0..rounds.max(1) {
+        let t_msg0 = Instant::now();
+        if let Err(e) = ws
+            .send(Message::Text(payload_text.to_string().into()))
+            .await
+        {
+            return (last_reply, stats, Some(format!("ws_send:{e}")));
+        }
+        stats.messages_sent += 1;
+
+        let mut got_reply = false;
+        while let Some(msg_res) = ws.next().await {
+            match msg_res {
+                Ok(Message::Text(txt)) => {
+                    rtt_sum += t_msg0.elapsed().as_secs_f64() * 1000.0;
+                    rtt_count += 1;
+                    stats.messages_received += 1;
+                    last_reply = txt.as_bytes().to_vec();
+                    got_reply = true;
+                    break;
+                }
+                Ok(Message::Binary(bin)) => {
+                    rtt_sum += t_msg0.elapsed().as_secs_f64() * 1000.0;
+                    rtt_count += 1;
+                    stats.messages_received += 1;
+                    last_reply = bin.to_vec();
+                    got_reply = true;
+                    break;
+                }
+                Ok(Message::Ping(p)) => {
+                    let _ = ws.send(Message::Pong(p)).await;
+                }
+                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
+                Ok(Message::Close(_)) => {
+                    return (last_reply, stats, Some("ws_closed_before_reply".into()));
+                }
+                Err(e) => {
+                    return (last_reply, stats, Some(format!("ws_recv:{e}")));
+                }
+            }
+        }
+        if !got_reply {
+            return (last_reply, stats, Some("ws_eof_before_reply".into()));
+        }
+    }
+
+    let _ = ws.close(None).await;
+    if rtt_count > 0 {
+        stats.rtt_ms = Some(rtt_sum / rtt_count as f64);
+    }
+    stats.completed = true;
+    (last_reply, stats, None)
+}
+
+async fn send_timed_ws_inner(
+    full_url: &str,
+    headers: &[(String, String)],
+    payload_text: String,
+    rounds: u64,
+    t_start: Instant,
+    tls: &TlsContext,
+) -> (HttpResponse, WsExchangeStats) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Error as WsError;
+
+    let err_pair = |msg: String, status: Option<u16>, conn: f64, tls_ms: f64| {
+        (
+            HttpResponse {
+                status,
+                grpc_status: None,
+                grpc_message: None,
+                body: Vec::new(),
+                blocked_ms: 0.0,
+                connecting_ms: conn,
+                tls_ms,
+                sending_ms: 0.0,
+                waiting_ms: 0.0,
+                receiving_ms: 0.0,
+                duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                error: Some(msg),
+            },
+            WsExchangeStats::default(),
+        )
+    };
+
+    let Ok(mut parsed) = Url::parse(full_url) else {
+        return err_pair("invalid_url".into(), None, 0.0, 0.0);
+    };
+    let is_tls = match parsed.scheme() {
+        "ws" => false,
+        "wss" => true,
+        "http" => {
+            let _ = parsed.set_scheme("ws");
+            false
+        }
+        "https" => {
+            let _ = parsed.set_scheme("wss");
+            true
+        }
+        _ => return err_pair("unsupported_scheme".into(), None, 0.0, 0.0),
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return err_pair("missing_host".into(), None, 0.0, 0.0);
+    };
+    let host_clean = host_raw.trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if is_tls { 443 } else { 80 });
+
+    let Ok(mut request) = parsed.as_str().into_client_request() else {
+        return err_pair("ws_request_build_failed".into(), None, 0.0, 0.0);
+    };
+    for (k, v) in headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            request.headers_mut().insert(name, val);
+        }
+    }
+
+    let t_conn0 = Instant::now();
+    let tcp = match TcpStream::connect((host_clean.as_str(), port)).await {
+        Ok(s) => s,
+        Err(e) => {
+            return err_pair(
+                format!("connect:{e}"),
+                None,
+                t_conn0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+            )
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    let connecting_ms = t_conn0.elapsed().as_secs_f64() * 1000.0;
+
+    if is_tls {
+        let t_tls0 = Instant::now();
+        let server_name = match parse_server_name(&host_clean) {
+            Ok(sn) => sn,
+            Err(e) => return err_pair(format!("tls:{e}"), None, connecting_ms, 0.0),
+        };
+        let tls_stream = match tls.h1_connector().connect(server_name, tcp).await {
+            Ok(s) => s,
+            Err(e) => {
+                return err_pair(
+                    format!("tls:{e}"),
+                    None,
+                    connecting_ms,
+                    t_tls0.elapsed().as_secs_f64() * 1000.0,
+                )
+            }
+        };
+        let tls_ms = t_tls0.elapsed().as_secs_f64() * 1000.0;
+        let (mut ws, hs_resp) = match tokio_tungstenite::client_async(request, tls_stream).await {
+            Ok(pair) => pair,
+            Err(WsError::Http(r)) => {
+                let code = r.status().as_u16();
+                return err_pair(
+                    format!("ws_handshake_http_{code}"),
+                    Some(code),
+                    connecting_ms,
+                    tls_ms,
+                );
+            }
+            Err(e) => {
+                return err_pair(format!("ws_handshake:{e}"), None, connecting_ms, tls_ms);
+            }
+        };
+        let status = hs_resp.status().as_u16();
+        let (body, stats, err) = run_ws_exchange_loop(&mut ws, &payload_text, rounds).await;
+        let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        let waiting_ms = stats.rtt_ms.unwrap_or(0.0);
+        let receiving_ms = (total_ms - connecting_ms - tls_ms - waiting_ms).max(0.0);
+        (
+            HttpResponse {
+                status: Some(status),
+                grpc_status: None,
+                grpc_message: None,
+                body,
+                blocked_ms: 0.0,
+                connecting_ms,
+                tls_ms,
+                sending_ms: 0.0,
+                waiting_ms,
+                receiving_ms,
+                duration_ms: total_ms,
+                error: err,
+            },
+            stats,
+        )
+    } else {
+        let (mut ws, hs_resp) = match tokio_tungstenite::client_async(request, tcp).await {
+            Ok(pair) => pair,
+            Err(WsError::Http(r)) => {
+                let code = r.status().as_u16();
+                return err_pair(
+                    format!("ws_handshake_http_{code}"),
+                    Some(code),
+                    connecting_ms,
+                    0.0,
+                );
+            }
+            Err(e) => {
+                return err_pair(format!("ws_handshake:{e}"), None, connecting_ms, 0.0);
+            }
+        };
+        let status = hs_resp.status().as_u16();
+        let (body, stats, err) = run_ws_exchange_loop(&mut ws, &payload_text, rounds).await;
+        let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        let waiting_ms = stats.rtt_ms.unwrap_or(0.0);
+        let receiving_ms = (total_ms - connecting_ms - waiting_ms).max(0.0);
+        (
+            HttpResponse {
+                status: Some(status),
+                grpc_status: None,
+                grpc_message: None,
+                body,
+                blocked_ms: 0.0,
+                connecting_ms,
+                tls_ms: 0.0,
+                sending_ms: 0.0,
+                waiting_ms,
+                receiving_ms,
+                duration_ms: total_ms,
+                error: err,
+            },
+            stats,
+        )
+    }
+}
+
 fn fill_template(
     val: &Value,
     run_id: &str,
@@ -3490,6 +3783,11 @@ struct AggState {
     sse_streams_completed: u64,
     sse_events_total: u64,
     sse_ttfts: Vec<f64>,
+    ws_conns_total: u64,
+    ws_conns_completed: u64,
+    ws_messages_sent: u64,
+    ws_messages_received: u64,
+    ws_rtts: Vec<f64>,
     biz_ok_reqs: u64,
     biz_fail_reqs: u64,
     biz_ok_iters: u64,
@@ -3538,6 +3836,11 @@ impl AggState {
             sse_streams_completed: 0,
             sse_events_total: 0,
             sse_ttfts: Vec::new(),
+            ws_conns_total: 0,
+            ws_conns_completed: 0,
+            ws_messages_sent: 0,
+            ws_messages_received: 0,
+            ws_rtts: Vec::new(),
             biz_ok_reqs: 0,
             biz_fail_reqs: 0,
             biz_ok_iters: 0,
@@ -3631,6 +3934,18 @@ impl AggState {
         self.sse_events_total += sse.events;
         if let Some(ttft) = sse.ttft_ms {
             self.sse_ttfts.push(ttft);
+        }
+    }
+
+    fn record_ws_exchange(&mut self, ws: &WsExchangeStats) {
+        self.ws_conns_total += 1;
+        if ws.completed {
+            self.ws_conns_completed += 1;
+        }
+        self.ws_messages_sent += ws.messages_sent;
+        self.ws_messages_received += ws.messages_received;
+        if let Some(rtt) = ws.rtt_ms {
+            self.ws_rtts.push(rtt);
         }
     }
 
@@ -4028,6 +4343,19 @@ impl AggState {
                 "events_total": self.sse_events_total,
                 "avg_events_per_stream": avg_events,
                 "ttft_ms": latency_summary(&self.sse_ttfts),
+            });
+        }
+        if self.ws_conns_total > 0 {
+            let comp_rate = (self.ws_conns_completed as f64 / self.ws_conns_total as f64 * 10000.0)
+                .round()
+                / 10000.0;
+            summary["websocket_metrics"] = json!({
+                "connections_total": self.ws_conns_total,
+                "connections_completed": self.ws_conns_completed,
+                "connection_completion_rate": comp_rate,
+                "messages_sent": self.ws_messages_sent,
+                "messages_received": self.ws_messages_received,
+                "rtt_ms": latency_summary(&self.ws_rtts),
             });
         }
         if !self.error_counts.is_empty() {
@@ -4496,9 +4824,9 @@ async fn execute_step(
             headers.push(("content-type".into(), default_ct.into()));
         }
         Some(crate::grpc::encode_grpc_frame(&raw_payload).unwrap_or_default())
-    } else if is_write_lvl || protocol == "sse" {
+    } else if is_write_lvl || protocol == "sse" || protocol == "websocket" {
         step.get("body").filter(|v| !v.is_null()).map(|b| {
-            if !has_ct {
+            if !has_ct && protocol != "websocket" {
                 headers.push(("Content-Type".into(), "application/json".into()));
             }
             let filled = if is_write_lvl {
@@ -4513,7 +4841,7 @@ async fn execute_step(
     };
 
     let t_submit = Instant::now();
-    let (resp, sse_stats) = if protocol == "sse" {
+    let (resp, sse_stats, ws_stats) = if protocol == "sse" {
         let max_ev = step.get("sse_max_events").and_then(|v| v.as_u64());
         let done_marker = step
             .get("sse_done_marker")
@@ -4530,7 +4858,25 @@ async fn execute_step(
             tls,
         )
         .await;
-        (r, Some(st))
+        (r, Some(st), None)
+    } else if protocol == "websocket" {
+        let rounds = step
+            .get("ws_messages")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        let payload_text = body_bytes
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_else(|| r#"{"ping":"loadcompass"}"#.to_string());
+        let (r, wst) = send_timed_ws_with_tls(
+            &url,
+            &headers,
+            payload_text,
+            rounds,
+            Duration::from_secs(30),
+            tls,
+        )
+        .await;
+        (r, None, Some(wst))
     } else {
         (
             send_timed_http_protocol_with_tls(
@@ -4545,6 +4891,7 @@ async fn execute_step(
             )
             .await,
             None,
+            None,
         )
     };
     let assertions = step["assertions"]
@@ -4557,6 +4904,9 @@ async fn execute_step(
         let mut st = agg.lock().unwrap();
         if let Some(ref sse) = sse_stats {
             st.record_sse_stream(sse);
+        }
+        if let Some(ref ws) = ws_stats {
+            st.record_ws_exchange(ws);
         }
         st.record_http_request(
             ts,

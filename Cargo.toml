@@ -60,6 +60,7 @@ askama = "0.12"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 http = "1"
@@ -76,6 +77,7 @@ serde_json = "1"
 sys-locale = "0.3"
 tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"

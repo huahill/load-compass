@@ -1170,13 +1170,20 @@ fn validate_chain(val: &Value, label: &str) -> Result<Value> {
 fn validate_protocol(val: Option<&Value>, label: &str, default_proto: &str) -> Result<String> {
     let raw = match val.filter(|v| !v.is_null()) {
         Some(v) => v.as_str().ok_or_else(|| {
-            PlanInputError(format!("{label} must be http1, http2, http3, grpc, or sse"))
+            PlanInputError(format!(
+                "{label} must be http1, http2, http3, grpc, sse, or websocket"
+            ))
         })?,
         None => default_proto,
     };
     let lower = raw.trim().to_ascii_lowercase();
-    if !matches!(lower.as_str(), "http1" | "http2" | "http3" | "grpc" | "sse") {
-        return fail(format!("{label} must be http1, http2, http3, grpc, or sse"));
+    if !matches!(
+        lower.as_str(),
+        "http1" | "http2" | "http3" | "grpc" | "sse" | "websocket"
+    ) {
+        return fail(format!(
+            "{label} must be http1, http2, http3, grpc, sse, or websocket"
+        ));
     }
     Ok(lower)
 }
@@ -1207,6 +1214,7 @@ fn validate_step(
             "body_base64",
             "sse_max_events",
             "sse_done_marker",
+            "ws_messages",
             "extract",
             "poll",
         ],
@@ -1219,6 +1227,7 @@ fn validate_step(
     )?;
     let is_grpc = protocol == "grpc";
     let is_sse = protocol == "sse";
+    let is_ws = protocol == "websocket";
     let is_write_lvl = matches!(level, "L2" | "L3");
     if !is_grpc && map.get("body_base64").filter(|v| !v.is_null()).is_some() {
         return fail(format!(
@@ -1236,6 +1245,11 @@ fn validate_step(
             "{label}.sse_max_events/sse_done_marker are only supported when protocol is sse"
         ));
     }
+    if !is_ws && map.get("ws_messages").filter(|v| !v.is_null()).is_some() {
+        return fail(format!(
+            "{label}.ws_messages is only supported when protocol is websocket"
+        ));
+    }
     if is_grpc
         && map.get("body").filter(|v| !v.is_null()).is_some()
         && map.get("body_base64").filter(|v| !v.is_null()).is_some()
@@ -1248,7 +1262,7 @@ fn validate_step(
                 return fail(format!("{label}.{f} is only supported in L2/L3 plans"));
             }
         }
-        if !is_grpc && !is_sse && map.get("body").filter(|v| !v.is_null()).is_some() {
+        if !is_grpc && !is_sse && !is_ws && map.get("body").filter(|v| !v.is_null()).is_some() {
             return fail(format!("{label}.body is only supported in L2/L3 plans"));
         }
     }
@@ -1342,9 +1356,15 @@ fn validate_step(
     if !headers.is_empty() {
         out["headers_from_env"] = json!(headers);
     }
-    if is_write_lvl || is_grpc || is_sse {
+    if is_write_lvl || is_grpc || is_sse || is_ws {
         if let Some(b) = map.get("body").filter(|v| !v.is_null()) {
             out["body"] = validate_body_value(b, &format!("{label}.body"), 0)?;
+        }
+    }
+    if is_ws {
+        if let Some(wm) = map.get("ws_messages").filter(|v| !v.is_null()) {
+            let n = positive_int(Some(wm), &format!("{label}.ws_messages"), Some(1_000))?;
+            out["ws_messages"] = json!(n);
         }
     }
     if is_sse {
@@ -2152,6 +2172,8 @@ pub fn review_plan(spec: &Value) -> Result<Value> {
                 method == "POST"
             } else if proto == "sse" {
                 matches!(method, "GET" | "POST")
+            } else if proto == "websocket" {
+                method == "GET"
             } else if is_write_lvl {
                 matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
             } else {

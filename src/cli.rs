@@ -128,7 +128,7 @@ struct QuickCmdArgs {
     /// Read-only HTTP method (GET or HEAD, default: GET)
     #[arg(long, default_value = "GET")]
     method: String,
-    /// Transport protocol (http1, http2, http3, or sse; http3 requires https://)
+    /// Transport protocol (http1, http2, http3, sse, or websocket; http3 requires https://)
     #[arg(long, default_value = "http1")]
     protocol: String,
     /// Optional custom PEM root CA certificate file for non-prod/self-signed HTTPS or HTTP/3 endpoints
@@ -613,15 +613,16 @@ fn parse_header_env_pair(raw: &str) -> Result<(String, String), String> {
 
 fn split_quick_url(raw: &str) -> Result<(String, String, Map<String, Value>, String), String> {
     let parsed = Url::parse(raw.trim()).map_err(|_| {
-        "invalid --url; expected http:// or https:// URL without credentials".to_string()
+        "invalid --url; expected http://, https://, ws://, or wss:// URL without credentials"
+            .to_string()
     })?;
-    if !matches!(parsed.scheme(), "http" | "https")
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.fragment().is_some()
     {
         return Err(
-            "--url must be an http:// or https:// URL without embedded credentials or fragments"
+            "--url must be an http://, https://, ws://, or wss:// URL without embedded credentials or fragments"
                 .into(),
         );
     }
@@ -917,11 +918,14 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         );
     }
     let proto_lower = args.protocol.trim().to_ascii_lowercase();
-    if !matches!(proto_lower.as_str(), "http1" | "http2" | "http3" | "sse") {
-        return cli_err("lc quick --protocol must be http1, http2, http3, or sse");
+    if !matches!(
+        proto_lower.as_str(),
+        "http1" | "http2" | "http3" | "sse" | "websocket"
+    ) {
+        return cli_err("lc quick --protocol must be http1, http2, http3, sse, or websocket");
     }
-    if proto_lower == "sse" && method_upper == "HEAD" {
-        return cli_err("lc quick --protocol sse requires GET");
+    if matches!(proto_lower.as_str(), "sse" | "websocket") && method_upper == "HEAD" {
+        return cli_err("lc quick --protocol sse/websocket requires GET");
     }
     if let Err(e) = crate::tls::TlsContext::from_ca_cert(args.ca_cert.as_deref()) {
         return cli_err(&e);
@@ -936,7 +940,12 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
     if args.expect_json_path.is_some() != args.expect_json_type.is_some() {
         return cli_err("--expect-json-path and --expect-json-type must be provided together");
     }
-    let mut assertions = vec![json!({"kind": "status", "equals": args.expect_status})];
+    let expect_status = if proto_lower == "websocket" && args.expect_status == 200 {
+        101
+    } else {
+        args.expect_status
+    };
+    let mut assertions = vec![json!({"kind": "status", "equals": expect_status})];
     if let (Some(jp), Some(jt)) = (args.expect_json_path, args.expect_json_type) {
         assertions.push(json!({"kind": "json_type", "path": jp, "equals": jt}));
     } else if let Some(needle) = args.expect_contains {

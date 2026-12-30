@@ -7,7 +7,7 @@
 [![Single Native Binary](https://img.shields.io/badge/runtime%20deps-0%20(native%20engine)-brightgreen.svg)](#compatibility)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-> **Evidence-driven performance baselines, HTTP/1.1 · HTTP/2 · HTTP/3 · gRPC load testing, stateless sharding, and 6-layer bottleneck isolation — in a single standalone Rust binary for bare-metal, VMs, Docker, and Kubernetes.**
+> **Evidence-driven performance baselines, HTTP/1.1 · HTTP/2 · HTTP/3 · gRPC · SSE · WebSocket load testing, stateless sharding, and 6-layer bottleneck isolation — in a single standalone Rust binary for bare-metal, VMs, Docker, and Kubernetes.**
 
 ---
 
@@ -16,7 +16,7 @@
 LoadCompass (`lc` / `loadcompass`) is a lightweight, stateless, **environment-agnostic** native Rust CLI (`tokio` + `hyper` + `quinn`/`h3` + `rustls`) that works identically on **bare-metal Linux, VMs, Docker / Compose, and Kubernetes** — with **zero Python, zero external `k6`, zero OpenSSL, and zero external runtime dependencies**. It helps teams answer three high-stakes performance questions with verifiable evidence instead of guesswork:
 
 1. **Where are resources actually spent today?** (L0 read-only observability across app runtimes, databases, caches, queues, and gateways)
-2. **Which layer breaks first under load — should we scale replicas or fix a bottleneck?** (L1–L3 native HTTP/1.1, HTTP/2, HTTP/3 & gRPC load testing, stepped ceiling discovery, stateless sharding, and 6-layer root-cause diagnosis)
+2. **Which layer breaks first under load — should we scale replicas or fix a bottleneck?** (L1–L3 native HTTP/1.1, HTTP/2, HTTP/3, gRPC, SSE & WebSocket load testing, auto-converging warmup, stepped ceiling discovery, stateless sharding, and 6-layer root-cause diagnosis)
 3. **Did our change really improve performance — and does adding replicas scale linearly?** (6-dimension comparability-gated regression & `1 -> 2 -> N` scaling audits, turnkey CI gates, and built-in MCP server)
 
 Every HTML report LoadCompass generates is a **single self-contained offline file** with **zero JavaScript, zero external assets, and strict CSP**. Output language automatically follows your OS/shell locale (Chinese or English, falling back to English), and can be overridden anytime via `--lang en|zh` or `LC_LANG=en|zh`.
@@ -39,7 +39,7 @@ Every HTML report LoadCompass generates is a **single self-contained offline fil
 | Level / Mode | Focus | Key Capabilities |
 | --- | --- | --- |
 | **L0 · Observe** | Multi-stack resource baselines | Offline demo & export analysis (`demo`, `observe`); read-only Prometheus & optional Kubernetes collection (`collect`) covering container/host resources, MySQL/PostgreSQL, Redis, Kafka/RabbitMQ/RocketMQ, Elasticsearch/OpenSearch, MongoDB, Memcached, NGINX Ingress, Envoy, multi-language runtimes (JVM / Go / Node.js / Python / Rust / .NET), custom declarative `--signal-profile` JSON, and multi-standard HTTP traffic shares (OpenTelemetry / Micrometer / Prometheus). |
-| **L1 · Read-Only Load** | Query capacity, ceiling & diagnosis | Zero-spec 30s probe (`quick`), offline plan review (`plan`), native Rust async engine (`run`) supporting **HTTP/1.1 Keep-Alive, HTTP/2 multiplexing, HTTP/3 (QUIC), and zero-`protoc` gRPC unary calls** over unified pure-Rust `rustls` (plus optional `--ca-cert`), smooth-weighted mixes, W3C `traceparent` capture, **stepped ceiling discovery with live host/Pod backpressure guards (`discover`)**, **stateless horizontal sharding & offline HDR merge (`run --shard i/N` + `merge`)**, Tempo/Jaeger/Zipkin span attribution (`traces`), Pyroscope/`pprof`/folded-stack CPU profiling (`profile`), 6-layer diagnosis (`diagnose`), zero-JS HTML reports (`report`), and regression + scaling audits (`compare --mode regression\|scaling`). |
+| **L1 · Read-Only Load** | Query capacity, ceiling & diagnosis | Zero-spec 30s probe (`quick`), offline plan review (`plan`), native Rust async engine (`run`) supporting **HTTP/1.1 Keep-Alive, HTTP/2 multiplexing, HTTP/3 (QUIC), zero-`protoc` gRPC unary, SSE streaming (with TTFT), and WebSocket (`ws://`/`wss://`)** over unified pure-Rust `rustls` (plus `--ca-cert` and auto-converging `--warmup`), smooth-weighted mixes, W3C `traceparent` capture, **stepped ceiling discovery with live host/Pod backpressure guards (`discover`)**, **stateless horizontal sharding & offline HDR merge (`run --shard i/N` + `merge`)**, Tempo/Jaeger/Zipkin span attribution (`traces`), Pyroscope/`pprof`/folded-stack CPU profiling (`profile`), 6-layer diagnosis (`diagnose`), zero-JS HTML reports (`report`), and regression + scaling audits (`compare --mode regression\|scaling`). |
 | **L2 · Isolated Writes** | Writes, mixed loads & lifecycles | Explicit `level: "L2"` 6-domain isolation gate, concurrent mixed `workloads` (L1 reads + L2 writes), stateful sequential `phases` (`CREATE -> STOP -> DELETE` with `export_pool`/`from_pool`), pre-flight misrouting probe, async polling & queue fairness detection, `--max-terminal-failure-rate` stop guard, graceful drain, cleanup, and zero-residue verification. |
 | **L3 · Full-Chain** | Multi-service flows & shadow routing | Explicit `level: "L3"` topology gate (`>= 2` real isolated services), `X-LoadCompass-Trace` correlation, late-callback rejection probe, progressive de-mocking & header-routed shadow traffic playbooks, hop bottleneck (`CHAIN_HOP_BOTTLENECK`), and cross-service timeout/backpressure retry-storm attribution (`CHAIN_RETRY_STORM`). |
 | **CI & AI Agents** | Closed-loop automation | Built-in read-only/offline **stdio JSON-RPC 2.0 MCP server (`lc mcp`)**, turnkey GitHub Actions & GitLab CI regression gate templates (`examples/ci/`), and bundled Agent Skills (`skills/load-compass/`). |
@@ -104,7 +104,7 @@ lc diagnose --execution "$out/quick/execution.json" --out "$out/diag"
 lc report --diagnosis "$out/diag/diagnosis.json" --metrics "$out/quick/metrics.json" --out "$out/report"
 ```
 
-> Pass `--protocol http1|http2|http3` (and optional `--ca-cert <PEM>` for internal non-prod CAs) on `lc quick`, or `-q` / `--quiet` to suppress live `stderr` progress output in CI scripts. Graduate to `lc plan` → `lc run` / `lc discover` when you need gRPC, weighted mixes, sharding, or L2/L3 write verification.
+> Pass `--protocol http1|http2|http3|sse|websocket`, `--warmup` (auto-converging steady-state warmup), and optional `--ca-cert <PEM>` on `lc quick`, or `-q` / `--quiet` to suppress live `stderr` progress output in CI scripts. Graduate to `lc plan` → `lc run` / `lc discover` when you need gRPC, `POST` SSE streaming, weighted mixes, sharding, or L2/L3 write verification.
 
 ### 3. Try Offline Demo & Synthetic Reports (Zero Network Access)
 

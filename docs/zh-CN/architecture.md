@@ -30,7 +30,7 @@ flowchart LR
 | L0 在线只读采集 | `src/cluster.rs`、`src/prometheus.rs` | 仅限授权只读查询、自动过滤 sidecar/非 Prom 服务、多标准 HTTP 指标适配、MySQL/PostgreSQL 引擎诊断 |
 | 中间件、运行时与网关画像 | `src/middleware.rs`、`src/signal_profiles.rs` | 环境无关声明式 PromQL 信号画像（`--signal-profile`）、强制 `{{scope}}` 与零凭据校验，内置 Redis、Kafka/RabbitMQ/RocketMQ、Elasticsearch/OpenSearch、MongoDB、Memcached、NGINX Ingress、Envoy 及 Go/Node.js/Python/Rust/.NET 运行时 |
 | L1–L3 计划审查 | `src/planning.rs` | 零网络零子进程、仅允许 `LC_*` 运行时认证头、L2/L3 隔离与拓扑门禁、混合 `workloads` 与状态化 `phases` |
-| 原生发压引擎、HTTP/2、HTTP/3 与 gRPC | `src/engine.rs`、`src/tls.rs`、`src/grpc.rs` | 内置 `tokio` + `hyper` + `quinn`/`h3` + 统一纯 Rust `rustls`（`ring` + `webpki-roots` + 系统根证书 + `--ca-cert`）恒定到达率引擎、HTTP/1.1 Keep-Alive、HTTP/2 ALPN/`h2c`、HTTP/3 QUIC 多路复用、零 `protoc` gRPC 一元帧、W3C `traceparent` 注入与慢请求 `trace_id` 采集、微秒级阶段计时、实时停测守卫、防误路由与晚到回调探针、排空与残留归零核验 |
+| 原生发压引擎、HTTP/2、HTTP/3、gRPC、SSE 与 WebSocket | `src/engine.rs`、`src/tls.rs`、`src/grpc.rs` | 内置 `tokio` + `hyper` + `quinn`/`h3` + `tokio-tungstenite` + 统一纯 Rust `rustls`（`ring` + `webpki-roots` + 系统根证书 + `--ca-cert`）恒定到达率引擎、HTTP/1.1 Keep-Alive、HTTP/2 ALPN/`h2c`、HTTP/3 QUIC 多路复用、零 `protoc` gRPC 一元帧、SSE 流式（TTFT 与事件统计）、WebSocket（`ws://`/`wss://` 消息 RTT）、自动稳态预热（`--warmup`）、脱敏 `error_breakdown`、W3C `traceparent` 注入与慢请求 `trace_id` 采集、微秒级阶段计时、实时停测守卫、防误路由与晚到回调探针、排空与残留归零核验 |
 | 原生阶梯摸高 | `src/discover.rs` | 递增阶梯速率自动探测甜点上限与饱和拐点，串联客户端护栏与宿主机 CPU / Pod 内存实时反压熔断（`--telemetry-url` 或 `--kubeconfig`） |
 | 无状态分片与离线 HDR 归并 | `src/merge.rs` | 速率/总迭代精确守恒（`--shard i/N`）、步长全局互斥 `{{iter}}`、纯 Rust 稀疏对数线性 HDR 直方图（最大相对误差 `< 0.4%`）、完整 `1..=N` 校验与按秒取 `max` 发压机余量防掩盖 |
 | 分布式链路与 CPU Profiling 联动 | `src/tracing.rs`、`src/profiling.rs` | 只读拉取 Tempo（OTLP JSON）/ Jaeger / Zipkin v2 链路 Span（含 `N+1` 检出）及 Pyroscope / `pprof -top` / 折叠栈热点函数摘要 |
@@ -61,7 +61,7 @@ LoadCompass 将性能观测与容量验证划分为四个显式等级，避免�
 ## 环境无关与多语言观测适配原则
 
 - **任意环境一致运行**：同时支持裸机 Linux、虚拟机、Docker / Compose 与 Kubernetes。直连观测（`--telemetry-url`、`--backend-url`）、声明式 `--signal-profile` JSON 与无状态分片发压（`--shard i/N` + `lc merge`）均零 K8s 强绑定，Kubernetes Service Proxy 为纯可选集成。
-- **第 1～5 层完全与语言和框架无关**：发压机余量、HTTP/1.1 · HTTP/2 · HTTP/3 · gRPC 阶段耗时拆解、容器/宿主机 CPU/内存/限流/网络指标直接适用于 Java、Go、Node.js、Python、Rust、.NET 等任意服务。
+- **第 1～5 层完全与语言和框架无关**：发压机余量、HTTP/1.1 · HTTP/2 · HTTP/3 · gRPC · SSE · WebSocket 阶段耗时拆解、容器/宿主机 CPU/内存/限流/网络指标直接适用于 Java、Go、Node.js、Python、Rust、.NET 等任意服务。
 - **第 6 层标准优先自动探测 + 声明式扩展**：内置 OpenTelemetry / Micrometer / Prometheus HTTP 指标、JVM/HikariCP、Go、Node.js、Python、Rust/Tokio、.NET、关系型数据库、Redis、消息队列、搜索/NoSQL 与网关信号；任意新技术栈均可通过 `--signal-profile` 外部 JSON 零代码编译扩展。
 
 ## 数据与信任边界
