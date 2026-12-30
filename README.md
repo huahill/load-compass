@@ -241,8 +241,7 @@ Once installed, ask your AI agent directly:
 ## Documentation
 
 - [User Guide](docs/en/guide.md)
-- [Architecture & Key Decisions](docs/en/architecture.md)
-- [Roadmap & Stage Boundaries](docs/en/roadmap.md)
+- [Architecture, Stage Boundaries & Non-Goals](docs/en/architecture.md)
 - [CHANGELOG.md](CHANGELOG.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## License

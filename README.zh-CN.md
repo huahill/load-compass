@@ -241,8 +241,7 @@ ln -s "$PWD/LoadCompass/skills/lc" ~/.agents/skills/lc
 ## 文档导航
 
 - [完整使用指南](docs/zh-CN/guide.md)
-- [总体架构与设计取舍](docs/zh-CN/architecture.md)
-- [分级路线图与结论边界](docs/zh-CN/roadmap.md)
+- [总体架构、分级边界与产品红线](docs/zh-CN/architecture.md)
 - [变更记录](CHANGELOG.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
 
 ## 开源许可证

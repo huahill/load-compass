@@ -28,7 +28,7 @@ git diff --check
 ## Documentation Structure
 
 - `README.md` (English) & `README.zh-CN.md` (Chinese): entry-level overview and quickstart.
-- `docs/en/` & `docs/zh-CN/`: complete user guide, architecture & key design decisions, and L0–L3 roadmap.
+- `docs/en/` & `docs/zh-CN/`: complete user guide, architecture, L0–L3 stage boundaries, and explicit non-goals.
 - `examples/`: runnable synthetic JSON specifications and datasets only.
 - Keep temporary plans, scratch notes, and live run outputs outside the repository.
 
