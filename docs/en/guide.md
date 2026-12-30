@@ -14,10 +14,11 @@ This guide covers all LoadCompass (`lc` / `loadcompass`) commands, plan schemas 
 | `lc observe --config <cfg> --data <dir> --out <dir>` | Analyze local sanitized K8s/Prometheus exports | `0` ok, `2` input error |
 | `lc collect --kubeconfig <file> ... --out <dir>` | Read-only live K8s snapshots or Prometheus range history | `0` ok, `2` auth/input error |
 | `lc plan --spec <json> --out <dir>` | Offline safety review for L1 / L2 / L3 specs (zero requests) | `0` ready/review, `3` blocked, `2` invalid |
-| `lc run --plan <plan.json> --scenario <name> --base-url <origin> --out <dir>` | Execute `ready` plan via built-in native Rust engine with real-time stop guards and automatic W3C `traceparent` injection | `0` passed, `5` stopped by guard, `4` failed/timeout, `2` invalid |
+| `lc run --plan <plan.json> --scenario <name> --base-url <origin> --out <dir>` | Execute `ready` plan via built-in native Rust engine (supports single-stream `steps`, concurrent `workloads`, and stateful `phases`) | `0` passed, `5` stopped by guard, `4` failed/timeout, `2` invalid |
+| `lc discover --plan <plan.json> --scenario <name> --base-url <origin> --rates <r1,r2,...> --out <dir>` | Execute stepped ceiling discovery with client + live host/Pod backpressure guards and Sweet Spot / Saturation Knee detection | `0` ok, `2` invalid |
 | `lc traces --execution <exec.json> (--kubeconfig <file> --trace-namespace <ns> --trace-service <svc> \| --backend-url <url>) --out <dir>` | Read-only distributed trace collection & Span aggregation from Grafana Tempo, Jaeger, or Zipkin | `0` ok, `2` auth/input error |
 | `lc diagnose --execution <exec.json> [--service <sum.json>] [--dependencies <deps.json>] [--criteria <crit.json>] [--traces <traces.json>] --out <dir>` | Pure-offline alignment, 6-layer elimination, internal Span attribution & capacity lower bound | `0` verified_lower_bound, `3` breached/invalid/inconclusive, `2` invalid |
-| `lc report --diagnosis <diag.json> [--metrics <metrics.json>] --out <dir>` | Render self-contained zero-JS HTML report | `0` ok, `2` invalid |
+| `lc report (--diagnosis <diag.json> [--metrics <metrics.json>] \| --discovery <discovery.json>) --out <dir>` | Render self-contained zero-JS offline HTML diagnosis or capacity-curve sizing report | `0` ok, `2` invalid |
 | `lc compare --baseline <base> --candidate <cand> [options] --out <dir>` | 6-dimension comparability gate & regression check | `0` no_regression, `3` regressed/not_comparable, `2` invalid |
 
 > **Output language (`--lang`)**: Report and diagnosis language automatically follows your OS/shell locale (Simplified Chinese in Chinese locales, English otherwise). Override anytime with `--lang en|zh` (highest priority) or `LC_LANG=en|zh` (`--lang` > `LC_LANG` > `LC_ALL` / `LC_MESSAGES` / `LANGUAGE` / `LANG` > OS locale > `en`).
@@ -50,7 +51,7 @@ Verify four prerequisites in `$out/l0-30m/summary.json`:
 3. **Observability coverage**: cAdvisor and kube-state-metrics are present; confirm JVM/HikariCP or app HTTP metrics if diagnosing runtime bottlenecks.
 4. **Endpoint weights**: use `endpoint_shares` (when available) to seed your L1 weighted mix instead of guessing.
 
-Short-window collection (`--minutes 5..120`, `--step-seconds 10..300`) automatically enables backend diagnostics:
+Short-window collection (`--minutes 2..120`, `--step-seconds 5..300`) automatically filters well-known non-application sidecars and non-Prometheus-server/headless Services, and enables backend diagnostics:
 - Historical container CPU/memory limits (`kube_pod_container_resource_limits`)
 - Container CFS CPU throttling (`container_cpu_cfs_throttled_periods_total`)
 - Pod network packet drops & container restarts
@@ -122,9 +123,35 @@ Use this repeatable stepped workflow for any HTTP service on Kubernetes:
    - Run `lc diagnose --execution ... --service ... --criteria ... [--traces ...] --out "$out/t1/diag"` and `lc report ... --out "$out/t1/report"`
 3. **Stop rule**: only advance to the next tier when `lc run` exits `0` and `lc diagnose` exits `0` (`verified_lower_bound`). Stop immediately on exit code `5` (guard stop) or `threshold_breached` / `invalid_measurement`; the highest passed tier defines your verified capacity lower bound, and per-endpoint Span cards in `report.html` isolate the exact bottleneck to optimize before retesting with `lc compare`.
 
+### Native Stepped Ceiling Discovery (`lc discover`) & Capacity Sizing Reports
+
+To automate stepped discovery with live server/node backpressure guards instead of running tiers manually:
+
+```sh
+lc discover \
+  --plan "$out/plan/plan.json" \
+  --scenario browse \
+  --base-url "https://$HOST" \
+  --allow-remote-host "$HOST" \
+  --rates 50,100,160,220 \
+  --step-duration 45 \
+  --cooldown-seconds 5 \
+  --max-error-rate 0.01 \
+  --max-stale-seconds 10 \
+  --max-host-cpu-ratio 0.85 \
+  --max-pod-memory-ratio 0.80 \
+  --kubeconfig /path/to/nonprod.kubeconfig \
+  --namespace app-ns \
+  --prom-namespace monitoring \
+  --out "$out/discover"
+```
+
+- Stepping above static remote non-production caps requires at least one live backpressure guard (`--max-host-cpu-ratio` or `--max-pod-memory-ratio`) backed by `--kubeconfig` or `--telemetry-url`.
+- `lc discover` writes per-tier artifacts (`tier-01/`, `tier-02/`, ...), `discovery.json`, `discovery.md`, and a zero-JS `report.html` (also re-renderable anytime via `lc report --discovery discovery.json --out <dir>`) containing inline SVG throughput/P95 and host/Pod resource curves, Sweet Spot & Saturation Knee markers, HTTP QPS vs. business TPS mapping, and Daily HA / HPA sizing recommendations.
+
 ---
 
-## 4. L2 · Isolated Write & Async Task Verification
+## 4. L2 · Isolated Write, Mixed Workloads & Stateful Lifecycles
 
 See [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.json) and the drop-in Kubernetes sandbox kit [examples/k8s-l2-sandbox/README.md](../../examples/k8s-l2-sandbox/README.md) (shared WireMock, zero-code Nginx misrouting guard, config-driven cleanup sidecar, and target Deployment/ServiceMonitor template).
 
@@ -132,7 +159,10 @@ Declare `"level": "L2"` and an `"isolation"` contract:
 1. **6 Isolation Domains**: `credentials`, `database`, `cache`, `queue`, `scheduler`, `external_calls` — each must be `"isolated"`, `"mock"`, or `"blocked"` (`"shared"` or `"unknown"` is blocked).
 2. **Pre-flight Misrouting Probe** (`isolation.misrouting_probe`): sent *without* `marker_header` before load starts (supports safe non-credential `headers` such as `Idempotency-Key`); must return an expected `4xx` status or execution aborts with zero load.
 3. **Declarative Write, Safe Dynamic Headers & Async Polling**: steps support safe JSON `body` templates and non-credential `headers` templates (e.g. `"Idempotency-Key": "lc-{{run_id}}-{{iter}}"` — credential headers/values remain strictly forbidden and must use `headers_from_env` with `LC_*`), `extract` JSON paths, and `poll` (with `done_values`, `failed_values`, `timeout_ms`, and optional `cancel`).
-4. **Dual Accounting & Auto-Cleanup**: tracks `lc_submit_ok` / `lc_submit_duration_ms` separately from `lc_terminal_ok` / `lc_completion_duration_ms` (`--max-terminal-failure-rate` stop guard), drains in-flight tasks via `gracefulStop`, runs `isolation.cleanup` in `finally`, and verifies zero leftover records via `isolation.residue_check`.
+4. **Concurrent Mixed Workloads (`workloads`) & Stateful Multi-Phase Lifecycles (`phases`)**:
+   - Declare `"workloads": [...]` on a scenario to run multiple streams concurrently (such as a weighted L1 read mix alongside an L2 async write stream) with unified 4-layer metrics and per-workload breakdowns (`summary.by_workload`).
+   - Declare `"phases": [...]` on an L2/L3 scenario to chain lifecycle stages (`CREATE -> STOP -> DELETE`): an earlier phase exports extracted IDs via `"export_pool": {"pool": "env_ids", "from_extract": "env_id"}` and later phases consume them via `"from_pool": "env_ids"` and `{{pool.env_ids}}` placeholders, reporting `summary.by_phase` with unified drain, cleanup, and zero-residue verification.
+5. **Dual Accounting & Auto-Cleanup**: tracks `lc_submit_ok` / `lc_submit_duration_ms` separately from `lc_terminal_ok` / `lc_completion_duration_ms` (`--max-terminal-failure-rate` stop guard), drains in-flight tasks via `gracefulStop`, runs `isolation.cleanup` in `finally`, and verifies zero leftover records via `isolation.residue_check`.
 
 ---
 

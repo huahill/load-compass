@@ -14,10 +14,11 @@
 | `lc observe --config <配置> --data <目录> --out <目录>` | 离线分析脱敏 K8s/Prometheus 导出 | `0` 成功，`2` 输入错误 |
 | `lc collect --kubeconfig <文件> ... --out <目录>` | 在线只读采集 K8s 快照或 Prometheus 历史 | `0` 成功，`2` 权限/参数错误 |
 | `lc plan --spec <JSON> --out <目录>` | 离线安全审查 L1 / L2 / L3 计划（零请求） | `0` ready/review，`3` blocked，`2` 无效输入 |
-| `lc run --plan <plan.json> --scenario <名称> --base-url <origin> --out <目录>` | 经内置 Rust 原生异步引擎执行 `ready` 计划，带实时停测守卫与 W3C `traceparent` 自动注入 | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
+| `lc run --plan <plan.json> --scenario <名称> --base-url <origin> --out <目录>` | 经内置 Rust 原生异步引擎执行 `ready` 计划（支持单流 `steps`、并发混合 `workloads` 与多阶段状态传递 `phases`） | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
+| `lc discover --plan <plan.json> --scenario <名称> --base-url <origin> --rates <r1,r2,...> --out <目录>` | 带客户端守卫与宿主机/Pod 实时反压护栏的阶梯摸顶压测，自动标记甜蜜点与饱和拐点 | `0` 成功，`2` 输入无效 |
 | `lc traces --execution <exec.json> (--kubeconfig <文件> --trace-namespace <ns> --trace-service <svc> \| --backend-url <url>) --out <目录>` | 只读拉取 Grafana Tempo / Jaeger / Zipkin 慢请求链路并聚合内部 Span | `0` 成功，`2` 权限/参数错误 |
 | `lc diagnose --execution <exec.json> [--service <sum.json>] [--dependencies <deps.json>] [--criteria <crit.json>] [--traces <traces.json>] --out <目录>` | 纯离线对齐时间窗、六层排障、内部 Span 瓶颈归因与容量下界 | `0` verified_lower_bound，`3` 未达标/失真/证据不足，`2` 无效输入 |
-| `lc report --diagnosis <diag.json> [--metrics <metrics.json>] --out <目录>` | 渲染零 JS 单文件离线 HTML 报告 | `0` 成功，`2` 无效输入 |
+| `lc report (--diagnosis <diag.json> [--metrics <metrics.json>] \| --discovery <discovery.json>) --out <目录>` | 渲染零 JS 单文件离线 HTML 诊断报告或阶梯容量曲线与资源核定报告 | `0` 成功，`2` 无效输入 |
 | `lc compare --baseline <基线> --candidate <候选> [选项] --out <目录>` | 六维可比性前置门禁与跨运行回归判定 | `0` no_regression，`3` 退化或不可比，`2` 无效输入 |
 
 > **输出语言（`--lang`）**：报告与诊断语言默认自动跟随操作系统与终端区域设置（中文环境默认输出简体中文，其余环境输出英文）。可随时通过 `--lang en|zh`（最高优先级）或环境变量 `LC_LANG=en|zh` 显式覆盖（完整优先级：`--lang` > `LC_LANG` > `LC_ALL` / `LC_MESSAGES` / `LANGUAGE` / `LANG` > 系统语言 > `en`）。
@@ -50,7 +51,7 @@ lc collect \
 3. **监控能力齐全**：确认 cAdvisor 与 kube-state-metrics 已采集；如需诊断应用内部瓶颈，确认 JVM / HikariCP 或应用 HTTP 指标已接入。
 4. **接口流量权重**：若输出了 `endpoint_shares`，优先直接用真实读接口比例配置 L1 混合权重。
 
-使用短窗口历史采集（`--minutes 5..120`，`--step-seconds 10..300`）时，自动启用后端诊断增强：
+使用短窗口历史采集（`--minutes 2..120`，`--step-seconds 5..300`）时，自动过滤常见非业务 sidecar 容器及非 Prometheus Server / headless Service，并启用后端诊断增强：
 - 历史容器 CPU / 内存限额（`kube_pod_container_resource_limits`）
 - 容器 CFS CPU 限流比例（`container_cpu_cfs_throttled_periods_total`）
 - Pod 网络丢包与容器重启计数
@@ -122,9 +123,35 @@ lc collect \
    - 执行 `lc diagnose --execution ... --service ... --criteria ... [--traces ...] --out "$out/t1/diag"` 与 `lc report ... --out "$out/t1/report"`
 3. **晋级与停测规则**：仅当 `lc run` 返回 `0` 且 `lc diagnose` 返回 `0`（`verified_lower_bound`）时才进入下一档；一旦触发熔断（退出码 `5`）或越线/失真，立即停止继续加压，以最后一个通过档确立可验证容量下界，结合报告中的分接口 Span 拆解定位优化点，优化后用 `lc compare` 同条件复测验证。
 
+### 原生阶梯摸顶（`lc discover`）与容量核定报告
+
+无需手写外层阶梯脚本，可直接用 `lc discover` 自动按阶梯加压并联动宿主机/Pod 实时反压护栏：
+
+```sh
+lc discover \
+  --plan "$out/plan/plan.json" \
+  --scenario browse \
+  --base-url "https://$HOST" \
+  --allow-remote-host "$HOST" \
+  --rates 50,100,160,220 \
+  --step-duration 45 \
+  --cooldown-seconds 5 \
+  --max-error-rate 0.01 \
+  --max-stale-seconds 10 \
+  --max-host-cpu-ratio 0.85 \
+  --max-pod-memory-ratio 0.80 \
+  --kubeconfig /path/to/nonprod.kubeconfig \
+  --namespace app-ns \
+  --prom-namespace monitoring \
+  --out "$out/discover"
+```
+
+- 远程非生产目标如需突破静态速率上限，必须开启至少一项实时服务端反压护栏（`--max-host-cpu-ratio` 或 `--max-pod-memory-ratio`），并配置 `--kubeconfig` 或 `--telemetry-url` 数据源。
+- `lc discover` 会输出每阶产物（`tier-01/`、`tier-02/`...）、`discovery.json`、`discovery.md` 以及纯离线零 JS 的 `report.html`（也可随时用 `lc report --discovery discovery.json --out <目录>` 重新渲染），内含阶梯吞吐/延迟与资源反压 SVG 曲线、甜蜜点与饱和拐点标记、QPS/TPS 换算以及日常 HA / 高峰期 HPA 资源核定表。
+
 ---
 
-## 4. L2 · 隔离写入与异步任务验证
+## 4. L2 · 隔离写入、读写混合并发与多阶段生命周期
 
 完整示例见 [examples/l2-write-plan.example.json](../../examples/l2-write-plan.example.json)，跨项目通用接入与三端点隔离契约见 [L2/L3 隔离写入与全链路标准化手册](../../skills/load-compass/references/l2-l3-playbook.md)，开箱即用的 K8s 沙箱套件（共享 WireMock + 零代码防误路由 Nginx + 配置化清理 Sidecar + 目标 Deployment 模板）见 [examples/k8s-l2-sandbox/README.zh-CN.md](../../examples/k8s-l2-sandbox/README.zh-CN.md)。
 
@@ -132,7 +159,10 @@ lc collect \
 1. **六域隔离声明**：`credentials`、`database`、`cache`、`queue`、`scheduler`、`external_calls` 全部必须为 `isolated`、`mock` 或 `blocked`（出现 `shared` 或 `unknown` 立即阻断）。
 2. **发压前防误路由探针**（`isolation.misrouting_probe`）：发压前发送不带 `marker_header` 的探测写入（支持配置非凭据 `headers` 如 `Idempotency-Key`），未返回预期 `4xx` 拒绝则零发压中止。
 3. **声明式写入、动态幂等头与异步轮询**：步骤支持安全 JSON 请求体与非凭据 `headers` 模板（例如 `"Idempotency-Key": "lc-{{run_id}}-{{iter}}"`，严禁凭据头名或敏感值，鉴权仍统一走 `headers_from_env` + `LC_*`）、`extract` 响应提取与 `poll` 状态轮询（含 `done_values`、`failed_values`、`timeout_ms` 与可选 `cancel`）。
-4. **双口径统计与自动清理**：独立统计 `lc_submit_ok` / `lc_submit_duration_ms` 与 `lc_terminal_ok` / `lc_completion_duration_ms`（支持 `--max-terminal-failure-rate` 自动停测），通过 `gracefulStop` 排空在途任务，在 `finally` 中自动调用 `isolation.cleanup` 并以 `isolation.residue_check` 核验残留归零。
+4. **读写混合并发（`workloads`）与多阶段状态串联（`phases`）**：
+   - 在场景中声明 `"workloads": [...]` 可在同一压测计划内并发运行多条独立速率流（如 L1 加权读混合 + L2 异步写入流），统一输出四层指标及分流统计（`summary.by_workload`）。
+   - 在 L2/L3 场景中声明 `"phases": [...]` 可串联完整生命周期（如 `CREATE -> STOP -> DELETE`）：前序阶段通过 `"export_pool": {"pool": "env_ids", "from_extract": "env_id"}` 导出资源 ID 池，后续阶段通过 `"from_pool": "env_ids"` 与 `{{pool.env_ids}}` 占位符逐一消费，并汇总分阶段耗时统计（`summary.by_phase`）与统一排空、清理和零残留核验。
+5. **双口径统计与自动清理**：独立统计 `lc_submit_ok` / `lc_submit_duration_ms` 与 `lc_terminal_ok` / `lc_completion_duration_ms`（支持 `--max-terminal-failure-rate` 自动停测），通过 `gracefulStop` 排空在途任务，在 `finally` 中自动调用 `isolation.cleanup` 并以 `isolation.residue_check` 核验残留归零。
 
 ---
 

@@ -6,6 +6,39 @@ This file records notable changes to LoadCompass. It follows
 
 ## [Unreleased]
 
+### Changed
+
+- `lc collect` now accepts shorter history windows (`--minutes 2..120`,
+  `--step-seconds 5..300`), automatically skips well-known non-application
+  sidecar containers (proxies, exporters, guards, log shippers) and
+  non-Prometheus-server or headless Services during discovery, and uses finer
+  rate windows (`1m`/`2m`) on short ranges.
+- `lc diagnose` no longer emits false `SERVICE_COARSE_SAMPLING` (`inconclusive`)
+  verdicts on healthy 45–60 s windows with complete resource coverage at
+  `step <= 15s`, while preserving the guard for genuinely coarse or gapped
+  samples.
+
+### Added
+
+- **Native Stepped Ceiling Discovery (`lc discover`)**: step automatically
+  through ascending arrival rates (`--rates 50,100,160,220`) with client guards
+  plus live server/node backpressure guards (`--max-host-cpu-ratio`,
+  `--max-pod-memory-ratio`) queried via `--telemetry-url` or Kubernetes Service
+  Proxy (`--kubeconfig`), automatically stopping at saturation knees and writing
+  `discovery.json`, `discovery.md`, per-tier artifacts, and `report.html`.
+- **Concurrent Mixed Workloads & Stateful Multi-Phase Lifecycles**: scenarios in
+  `lc plan` and `lc run` now support concurrent `workloads` (for example L1
+  weighted read mixes running alongside L2 async write streams) and sequential
+  stateful `phases` with `export_pool` / `from_pool` (`{{pool.<name>}}` ID
+  handoff across `CREATE -> STOP -> DELETE` lifecycles), with per-workload and
+  per-phase metrics surfaced in `execution.json` and `diagnosis.json`.
+- **Capacity Curve & Kubernetes Sizing HTML Reports (`lc report --discovery`)**:
+  added zero-JS offline EN/ZH discovery reports (`templates/discovery.html`)
+  rendering inline SVG throughput/P95 and host/Pod resource curves, Sweet Spot
+  and Saturation Knee markers, HTTP QPS vs. business TPS mapping, evidence-backed
+  Daily HA and HPA sizing recommendations, and mock-dependency boundary
+  disclosures.
+
 ## [0.1.0] - 2026-12-30
 
 ### Changed
