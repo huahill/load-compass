@@ -20,7 +20,8 @@ use crate::observations::{
 };
 use crate::planning::{load_spec, review_markdown_lang, review_plan};
 use crate::regression::{
-    compare_diagnoses_with_lang, comparison_markdown_lang, load_diagnosis, load_metrics_optional,
+    compare_diagnoses_with_mode, comparison_markdown_lang, load_diagnosis, load_metrics_optional,
+    CompareMode,
 };
 use crate::report::{
     render_comparison_lang, render_diagnosis_lang, render_discovery_lang, render_l0_lang, BRAND,
@@ -455,6 +456,9 @@ struct CompareCmdArgs {
     /// Downgrade missing data_scale on both sides from blocking to caveat
     #[arg(long = "allow-unverified-scale")]
     allow_unverified_scale: bool,
+    /// Comparison mode: `regression` (same replicas/load) or `scaling` (1 -> 2 -> N multi-replica linearity audit)
+    #[arg(long, value_enum, default_value_t = CompareMode::Regression)]
+    mode: CompareMode,
     /// New output directory (refuses existing paths)
     #[arg(long)]
     out: PathBuf,
@@ -1545,13 +1549,14 @@ fn cmd_compare(args: CompareCmdArgs, lang: Lang) -> u8 {
     if let Err(m) = ensure_new_out_dir(&out) {
         return cli_err(m);
     }
-    let comparison = match compare_diagnoses_with_lang(
+    let comparison = match compare_diagnoses_with_mode(
         &args.baseline,
         &args.candidate,
         args.baseline_meta.as_deref(),
         args.candidate_meta.as_deref(),
         args.criteria.as_deref(),
         args.allow_unverified_scale,
+        args.mode,
         lang,
     ) {
         Ok(v) => v,
@@ -1572,7 +1577,7 @@ fn cmd_compare(args: CompareCmdArgs, lang: Lang) -> u8 {
         "{BRAND} {stage} · {verdict} · {}",
         out.join("report.html").display()
     );
-    if verdict == "no_regression" {
+    if matches!(verdict, "no_regression" | "scaling_linear") {
         0
     } else {
         3

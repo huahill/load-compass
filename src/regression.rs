@@ -1,6 +1,7 @@
 //! Pure offline L1.5 six-dimension comparability gate and cross-run regression engine.
 
 use crate::i18n::{self, Lang};
+use clap::ValueEnum;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -399,6 +400,15 @@ fn dep_signature(doc: &Value) -> (String, Vec<(String, String, String)>) {
     (status, sig)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum CompareMode {
+    /// Standard 6-dimension regression comparison (requires matching replicas and arrival rate)
+    #[default]
+    Regression,
+    /// Multi-replica horizontal scaling linearity audit (1 -> 2 -> N replicas on same revision and per-replica quota)
+    Scaling,
+}
+
 pub fn compare_diagnoses(
     baseline_path: &Path,
     candidate_path: &Path,
@@ -407,17 +417,19 @@ pub fn compare_diagnoses(
     criteria_path: Option<&Path>,
     allow_unverified_scale: bool,
 ) -> Result<Value> {
-    compare_diagnoses_with_lang(
+    compare_diagnoses_with_mode(
         baseline_path,
         candidate_path,
         baseline_meta_path,
         candidate_meta_path,
         criteria_path,
         allow_unverified_scale,
+        CompareMode::Regression,
         Lang::En,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compare_diagnoses_with_lang(
     baseline_path: &Path,
     candidate_path: &Path,
@@ -427,6 +439,30 @@ pub fn compare_diagnoses_with_lang(
     allow_unverified_scale: bool,
     lang: Lang,
 ) -> Result<Value> {
+    compare_diagnoses_with_mode(
+        baseline_path,
+        candidate_path,
+        baseline_meta_path,
+        candidate_meta_path,
+        criteria_path,
+        allow_unverified_scale,
+        CompareMode::Regression,
+        lang,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compare_diagnoses_with_mode(
+    baseline_path: &Path,
+    candidate_path: &Path,
+    baseline_meta_path: Option<&Path>,
+    candidate_meta_path: Option<&Path>,
+    criteria_path: Option<&Path>,
+    allow_unverified_scale: bool,
+    mode: CompareMode,
+    lang: Lang,
+) -> Result<Value> {
+    let is_scaling = mode == CompareMode::Scaling;
     let base = load_diagnosis(baseline_path)?;
     let cand = load_diagnosis(candidate_path)?;
     let base_meta = match baseline_meta_path {
@@ -501,30 +537,40 @@ pub fn compare_diagnoses_with_lang(
             cand["scenario"].clone(),
         );
     }
-    let plan_keys = [
-        "level",
-        "iterations_per_second",
-        "requests_per_iteration",
-        "duration_seconds",
-        "max_concurrency",
-        "selection",
-        "step_weights",
-        "chain_services",
-    ];
+    let plan_keys: &[&str] = if is_scaling {
+        &[
+            "level",
+            "requests_per_iteration",
+            "selection",
+            "step_weights",
+            "chain_services",
+        ]
+    } else {
+        &[
+            "level",
+            "iterations_per_second",
+            "requests_per_iteration",
+            "duration_seconds",
+            "max_concurrency",
+            "selection",
+            "step_weights",
+            "chain_services",
+        ]
+    };
     let mut b_plan = Map::new();
     let mut c_plan = Map::new();
     for k in plan_keys {
         b_plan.insert(
-            k.into(),
+            (*k).into(),
             base["facts"]["planned"]
-                .get(k)
+                .get(*k)
                 .cloned()
                 .unwrap_or(Value::Null),
         );
         c_plan.insert(
-            k.into(),
+            (*k).into(),
             cand["facts"]["planned"]
-                .get(k)
+                .get(*k)
                 .cloned()
                 .unwrap_or(Value::Null),
         );
@@ -558,17 +604,19 @@ pub fn compare_diagnoses_with_lang(
     let b_rps = base["facts"]["arrival"]["steady_rps"].as_f64();
     let c_rps = cand["facts"]["arrival"]["steady_rps"].as_f64();
     let max_arr_drift = criteria["max_arrival_drift_ratio"].as_f64().unwrap();
-    if let (Some(br), Some(cr)) = (b_rps, c_rps) {
-        if br > 0.0 && (cr - br).abs() / br > max_arr_drift {
-            record_finding(
-                &mut blocking,
-                &mut f1,
-                "scenario_and_load",
-                "ARRIVAL_RATE_DRIFT",
-                i18n::reg_finding_msg("ARRIVAL_RATE_DRIFT", "", lang),
-                json!(br),
-                json!(cr),
-            );
+    if !is_scaling {
+        if let (Some(br), Some(cr)) = (b_rps, c_rps) {
+            if br > 0.0 && (cr - br).abs() / br > max_arr_drift {
+                record_finding(
+                    &mut blocking,
+                    &mut f1,
+                    "scenario_and_load",
+                    "ARRIVAL_RATE_DRIFT",
+                    i18n::reg_finding_msg("ARRIVAL_RATE_DRIFT", "", lang),
+                    json!(br),
+                    json!(cr),
+                );
+            }
         }
     }
     let b_lat_crit = base["criteria"]
@@ -601,14 +649,29 @@ pub fn compare_diagnoses_with_lang(
 
     // 2. Revision
     let mut f2 = Vec::new();
+    let b_cnt_rev = blocking.len();
     let b_rev = base["target"]["revision"].as_str().unwrap_or("");
     let c_rev = cand["target"]["revision"].as_str().unwrap_or("");
-    let comparison_kind = if b_rev == c_rev {
+    let comparison_kind = if is_scaling {
+        "scaling_audit"
+    } else if b_rev == c_rev {
         "same_revision_repeat"
     } else {
         "cross_revision"
     };
-    if b_rev == c_rev {
+    if is_scaling {
+        if b_rev != c_rev {
+            record_finding(
+                &mut blocking,
+                &mut f2,
+                "revision",
+                "REVISION_MISMATCH_FOR_SCALING",
+                i18n::reg_finding_msg("REVISION_MISMATCH_FOR_SCALING", "", lang),
+                json!(b_rev),
+                json!(c_rev),
+            );
+        }
+    } else if b_rev == c_rev {
         record_finding(
             &mut caveats,
             &mut f2,
@@ -625,7 +688,7 @@ pub fn compare_diagnoses_with_lang(
         json!(b_rev),
         json!(c_rev),
         f2,
-        false,
+        blocking.len() > b_cnt_rev,
     );
 
     // 3. Quota & Replicas
@@ -639,7 +702,24 @@ pub fn compare_diagnoses_with_lang(
         .get("replica_count")
         .cloned()
         .unwrap_or(Value::Null);
-    if b_rep != c_rep {
+    let b_rep_n = b_rep.as_i64().filter(|&n| n > 0);
+    let c_rep_n = c_rep.as_i64().filter(|&n| n > 0);
+    if is_scaling {
+        match (b_rep_n, c_rep_n) {
+            (Some(br), Some(cr)) if cr > br => {}
+            _ => {
+                record_finding(
+                    &mut blocking,
+                    &mut f3,
+                    "quota_and_replicas",
+                    "SCALING_REPLICAS_NOT_INCREASED",
+                    i18n::reg_finding_msg("SCALING_REPLICAS_NOT_INCREASED", "", lang),
+                    b_rep.clone(),
+                    c_rep.clone(),
+                );
+            }
+        }
+    } else if b_rep != c_rep {
         record_finding(
             &mut blocking,
             &mut f3,
@@ -654,9 +734,35 @@ pub fn compare_diagnoses_with_lang(
     let c_cpu_lim = service_metric_value(&cand, "cpu", "total_limit");
     let b_mem_lim = service_metric_value(&base, "memory", "total_limit");
     let c_mem_lim = service_metric_value(&cand, "memory", "total_limit");
+    let per_rep = |tot: Option<f64>, rep: Option<i64>| -> Option<f64> {
+        match (tot, rep) {
+            (Some(t), Some(r)) if r > 0 => Some(t / r as f64),
+            _ => tot,
+        }
+    };
+    let cmp_cpu_b = if is_scaling {
+        per_rep(b_cpu_lim, b_rep_n)
+    } else {
+        b_cpu_lim
+    };
+    let cmp_cpu_c = if is_scaling {
+        per_rep(c_cpu_lim, c_rep_n)
+    } else {
+        c_cpu_lim
+    };
+    let cmp_mem_b = if is_scaling {
+        per_rep(b_mem_lim, b_rep_n)
+    } else {
+        b_mem_lim
+    };
+    let cmp_mem_c = if is_scaling {
+        per_rep(c_mem_lim, c_rep_n)
+    } else {
+        c_mem_lim
+    };
     for (metric_name, b_lim, c_lim) in [
-        ("cpu", b_cpu_lim, c_cpu_lim),
-        ("memory", b_mem_lim, c_mem_lim),
+        ("cpu", cmp_cpu_b, cmp_cpu_c),
+        ("memory", cmp_mem_b, cmp_mem_c),
     ] {
         if b_lim.is_none() != c_lim.is_none() {
             record_finding(
@@ -669,15 +775,20 @@ pub fn compare_diagnoses_with_lang(
                 json!(c_lim),
             );
         } else if let (Some(bl), Some(cl)) = (b_lim, c_lim) {
-            if (bl - cl).abs() > 1e-6 {
+            if (bl - cl).abs() > 1e-4 {
+                let code = if is_scaling {
+                    "PER_REPLICA_QUOTA_MISMATCH"
+                } else {
+                    "QUOTA_MISMATCH"
+                };
                 record_finding(
                     &mut blocking,
                     &mut f3,
                     "quota_and_replicas",
-                    "QUOTA_MISMATCH",
-                    i18n::reg_finding_msg("QUOTA_MISMATCH", metric_name, lang),
-                    json!(bl),
-                    json!(cl),
+                    code,
+                    i18n::reg_finding_msg(code, metric_name, lang),
+                    json!(round_f64(Some(bl), 4)),
+                    json!(round_f64(Some(cl), 4)),
                 );
             }
         }
@@ -1225,6 +1336,173 @@ pub fn compare_diagnoses_with_lang(
         }
     };
 
+    let mut scaling_audit = Value::Null;
+    let final_verdict = if is_scaling && comparable {
+        let br = b_rep_n.unwrap_or(1) as f64;
+        let cr = c_rep_n.unwrap_or(1) as f64;
+        let replica_ratio = cr / br;
+
+        let ok_rps_of = |doc: &Value| -> Option<f64> {
+            doc["facts"]["business"]
+                .get("steady_ok_rps")
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    let rps = doc["facts"]["arrival"]["steady_rps"].as_f64()?;
+                    let ok = doc["facts"]["business"]["request_success_rate"]
+                        .as_f64()
+                        .unwrap_or(1.0);
+                    Some(rps * ok)
+                })
+        };
+        let b_ok_rps = ok_rps_of(&base);
+        let c_ok_rps = ok_rps_of(&cand);
+        let throughput_gain = match (b_ok_rps, c_ok_rps) {
+            (Some(b), Some(c)) if b > 0.0 => Some(c / b),
+            _ => None,
+        };
+        let scaling_efficiency = throughput_gain.map(|g| g / replica_ratio);
+        let b_p95 = base["facts"]["latency_ms"]["p95"].as_f64();
+        let c_p95 = cand["facts"]["latency_ms"]["p95"].as_f64();
+        let p95_amplification = match (b_p95, c_p95) {
+            (Some(b), Some(c)) if b > 0.0 => Some(c / b),
+            _ => None,
+        };
+        let b_cpu_pk = service_metric_value(&base, "cpu", "peak");
+        let c_cpu_pk = service_metric_value(&cand, "cpu", "peak");
+        let cpu_efficiency_ratio = match (b_ok_rps, b_cpu_pk, c_ok_rps, c_cpu_pk) {
+            (Some(brps), Some(bc), Some(crps), Some(cc)) if brps > 0.0 && bc > 0.0 && cc > 0.0 => {
+                Some((crps / cc) / (brps / bc))
+            }
+            _ => None,
+        };
+
+        let mut contention_signals: Vec<Value> = Vec::new();
+        if let Some(eff) = scaling_efficiency {
+            if eff < 0.85 {
+                contention_signals.push(json!({
+                    "code": "SUBLINEAR_THROUGHPUT",
+                    "value": round_f64(Some(eff), 4),
+                    "message": i18n::scaling_signal_msg("SUBLINEAR_THROUGHPUT", eff, lang),
+                }));
+            }
+        }
+        if let (Some(amp), Some(bp), Some(cp)) = (p95_amplification, b_p95, c_p95) {
+            if amp >= 1.25 && (cp - bp) >= 10.0 {
+                contention_signals.push(json!({
+                    "code": "TAIL_LATENCY_AMPLIFICATION",
+                    "value": round_f64(Some(amp), 4),
+                    "message": i18n::scaling_signal_msg("TAIL_LATENCY_AMPLIFICATION", amp, lang),
+                }));
+            }
+        }
+        let b_biz = base["facts"]["business"]["request_success_rate"].as_f64();
+        let c_biz = cand["facts"]["business"]["request_success_rate"].as_f64();
+        let b_err = base["facts"]["http"]["error_rate"].as_f64();
+        let c_err = cand["facts"]["http"]["error_rate"].as_f64();
+        let biz_drop = match (b_biz, c_biz) {
+            (Some(b), Some(c)) => (b - c).max(0.0),
+            _ => 0.0,
+        };
+        let err_inc = match (b_err, c_err) {
+            (Some(b), Some(c)) => (c - b).max(0.0),
+            _ => 0.0,
+        };
+        if biz_drop > 0.005 || err_inc > 0.005 {
+            let delta = biz_drop.max(err_inc);
+            contention_signals.push(json!({
+                "code": "CONFLICT_OR_ERROR_AMPLIFICATION",
+                "value": round_f64(Some(delta), 4),
+                "message": i18n::scaling_signal_msg("CONFLICT_OR_ERROR_AMPLIFICATION", delta, lang),
+            }));
+        }
+        // Check DB lock-wait amplification across dependencies
+        let max_db_lock = |doc: &Value| -> (f64, f64) {
+            let mut lock_ms: f64 = 0.0;
+            let mut deadlocks: f64 = 0.0;
+            if let Some(items) = doc["facts"]["dependencies"]["items"].as_array() {
+                for dep in items {
+                    if let Some(dbe) = dep.pointer("/metrics/db_engine") {
+                        if let Some(lw) = dbe["lock_wait_ms_per_sec_peak"].as_f64() {
+                            lock_ms = lock_ms.max(lw);
+                        }
+                        if let Some(dl) = dbe["deadlocks_per_sec_peak"].as_f64() {
+                            deadlocks = deadlocks.max(dl);
+                        }
+                    }
+                }
+            }
+            (lock_ms, deadlocks)
+        };
+        let (b_lock, b_dl) = max_db_lock(&base);
+        let (c_lock, c_dl) = max_db_lock(&cand);
+        if (c_dl > b_dl && c_dl > 0.0)
+            || (c_lock >= 100.0 && (b_lock <= 1.0 || c_lock / b_lock >= 2.0))
+        {
+            let ratio = if b_lock > 1.0 {
+                c_lock / b_lock
+            } else {
+                c_lock
+            };
+            contention_signals.push(json!({
+                "code": "DB_LOCK_AMPLIFICATION",
+                "value": round_f64(Some(ratio), 2),
+                "message": i18n::scaling_signal_msg("DB_LOCK_AMPLIFICATION", c_lock, lang),
+            }));
+        }
+        if let Some(ce) = cpu_efficiency_ratio {
+            if ce < 0.75 {
+                contention_signals.push(json!({
+                    "code": "CPU_EFFICIENCY_DROP",
+                    "value": round_f64(Some(ce), 4),
+                    "message": i18n::scaling_signal_msg("CPU_EFFICIENCY_DROP", ce, lang),
+                }));
+            }
+        }
+
+        let classification = match scaling_efficiency {
+            Some(e) if e >= 0.85 && contention_signals.is_empty() => "linear",
+            Some(e) if e >= 0.60 => "sublinear",
+            Some(_) => "poor_or_negative",
+            None if contention_signals.is_empty() => "linear",
+            None => "sublinear",
+        };
+        scaling_audit = json!({
+            "baseline_replicas": b_rep_n,
+            "candidate_replicas": c_rep_n,
+            "replica_ratio": round_f64(Some(replica_ratio), 3),
+            "baseline_ok_rps": round_f64(b_ok_rps, 3),
+            "candidate_ok_rps": round_f64(c_ok_rps, 3),
+            "throughput_gain": round_f64(throughput_gain, 4),
+            "scaling_efficiency": round_f64(scaling_efficiency, 4),
+            "p95_amplification": round_f64(p95_amplification, 4),
+            "cpu_efficiency_ratio": round_f64(cpu_efficiency_ratio, 4),
+            "classification": classification,
+            "contention_signals": contention_signals,
+        });
+
+        regressions.clear();
+        retest_plan.clear();
+        if classification == "linear" {
+            retest_plan.push(json!({
+                "action": "record_scaling_envelope",
+                "reason": i18n::reg_finding_msg("SCALING_LINEAR_RETEST", "", lang),
+            }));
+            "scaling_linear"
+        } else {
+            for sig in scaling_audit["contention_signals"].as_array().unwrap() {
+                regressions.push(sig.clone());
+            }
+            retest_plan.push(json!({
+                "action": "resolve_multi_replica_contention",
+                "reason": i18n::reg_finding_msg("SCALING_SUBLINEAR_RETEST", "", lang),
+            }));
+            "scaling_sublinear"
+        }
+    } else {
+        verdict
+    };
+    let verdict = final_verdict;
+
     let b_lvl = base
         .pointer("/facts/planned/level")
         .and_then(|v| v.as_str())
@@ -1311,6 +1589,7 @@ pub fn compare_diagnoses_with_lang(
             "caveats": caveats,
         },
         "parameter_changes": parameter_changes,
+        "scaling_audit": scaling_audit,
         "deltas": Value::Object(deltas),
         "regressions": regressions,
         "improvements": improvements,
@@ -1485,6 +1764,40 @@ pub fn comparison_markdown_lang(result: &Value, lang: Lang) -> String {
             "| {key} | {b_str} | {c_str} | {delta_str} | {ratio_str} | {} |",
             item["status"].as_str().unwrap_or(""),
         ));
+    }
+
+    if let Some(sa) = result.get("scaling_audit").filter(|v| v.is_object()) {
+        lines.push(String::new());
+        lines.push(i18n::cmp_md_str("h_scaling", lang).into());
+        lines.push(String::new());
+        let br = sa["baseline_replicas"].as_i64().unwrap_or(0);
+        let cr = sa["candidate_replicas"].as_i64().unwrap_or(0);
+        let tg = sa["throughput_gain"]
+            .as_f64()
+            .map(|v| format!("{v:.2}x"))
+            .unwrap_or_else(|| "—".into());
+        let eff = sa["scaling_efficiency"]
+            .as_f64()
+            .map(|v| format!("{:.1}%", v * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let p95a = sa["p95_amplification"]
+            .as_f64()
+            .map(|v| format!("{v:.2}x"))
+            .unwrap_or_else(|| "—".into());
+        lines.push(format!(
+            "- Replicas: `{br} -> {cr}` ({:.2}x) | Throughput Gain: `{tg}` | Scaling Efficiency: `{eff}` | P95 Amplification: `{p95a}` | Classification: `{}`",
+            sa["replica_ratio"].as_f64().unwrap_or(0.0),
+            sa["classification"].as_str().unwrap_or("unknown"),
+        ));
+        if let Some(sigs) = sa["contention_signals"].as_array() {
+            for sig in sigs {
+                lines.push(format!(
+                    "- `{}`: {}",
+                    sig["code"].as_str().unwrap_or(""),
+                    sig["message"].as_str().unwrap_or("")
+                ));
+            }
+        }
     }
 
     lines.push(String::new());

@@ -269,6 +269,20 @@ pub fn compare_verdict_meta(v: &str, lang: Lang) -> (&str, &'static str) {
             lang.t("Comparable · Regression Detected", "可比 · 检测到性能退化"),
             "bad",
         ),
+        "scaling_linear" => (
+            lang.t(
+                "Scaling Audit · Linear Scaling",
+                "多副本扩展审计 · 线性扩展健康",
+            ),
+            "ok",
+        ),
+        "scaling_sublinear" => (
+            lang.t(
+                "Scaling Audit · Sub-linear / Contention Detected",
+                "多副本扩展审计 · 亚线性/并发争用",
+            ),
+            "bad",
+        ),
         "not_comparable" => (
             lang.t(
                 "Not Comparable · Verdict Blocked",
@@ -1344,6 +1358,14 @@ pub fn reg_finding_msg(code: &str, extra: &str, lang: Lang) -> String {
         "ENVIRONMENT_MISMATCH" => lang.t("Baseline and candidate environments differ; not directly comparable.", "基线与候选环境不一致，不可直接对比。").into(),
         "SCENARIO_MISMATCH" => lang.t("Baseline and candidate scenarios differ; not directly comparable.", "基线与候选测试场景不一致，不可直接对比。").into(),
         "LOAD_MODEL_MISMATCH" => lang.t("Planned load models (rate, steps, duration, concurrency, weights, or topology) differ.", "计划负载模型（速率、步数、时长或并发上限）不一致。").into(),
+        "REVISION_MISMATCH_FOR_SCALING" => lang.t("Scaling audit requires the same service revision on baseline and candidate runs so replica scaling is isolated from code changes.", "多副本扩展审计要求基线与候选使用同一服务版本，避免把代码变更与扩容效果混淆。").into(),
+        "SCALING_REPLICAS_NOT_INCREASED" => lang.t("Scaling audit requires candidate replica count to exceed baseline replica count (e.g. 1 -> 2 -> N).", "多副本扩展审计要求候选副本数高于基线副本数（如 1 -> 2 -> N）。").into(),
+        "PER_REPLICA_QUOTA_MISMATCH" => match lang {
+            Lang::En => format!("Per-replica {extra} quota differs between baseline and candidate; keep per-Pod limits identical for scaling audits."),
+            Lang::Zh => format!("基线与候选的单副本 {extra} 配额不一致；扩展性审计须保持单 Pod 配额相同。"),
+        },
+        "SCALING_LINEAR_RETEST" => lang.t("Multi-replica scaling efficiency met linear bounds (>=85%) with no detected shared contention; record the verified multi-replica envelope.", "多副本扩展效率达到线性区间（>=85%）且未检出共享争用，可记录已验证的多副本承载区间。").into(),
+        "SCALING_SUBLINEAR_RETEST" => lang.t("Sub-linear scaling or multi-replica concurrency contention detected; inspect shared DB row locks, distributed locks, or unleased pollers before scaling further.", "检出亚线性扩展或多副本并发争用；继续扩容前请先排查共享数据库行锁、分布式锁或无租约定时轮询竞态。").into(),
         "MEASUREMENT_NOT_COMPARABLE" => lang.t("At least one run is invalid_measurement or inconclusive; regression verdict refused.", "至少一方为测量失真或证据不足，拒绝直接判定回归。").into(),
         "ARRIVAL_RATE_DRIFT" => lang.t("Actual steady arrival rate drifted beyond tolerance; load conditions are not comparable.", "两侧实际稳态到达速率偏差超过容忍上限，负载条件不可比。").into(),
         "CRITERIA_LATENCY_ASYMMETRIC" => lang.t("Only one side configured a P95 latency acceptance cap.", "仅单侧设置了 P95 延迟验收上限。").into(),
@@ -1528,6 +1550,7 @@ pub fn cmp_md_str(key: &str, lang: Lang) -> &'static str {
             "| 指标 | 基线 | 候选 | 差值 | 相对变化 | 状态 |",
         ),
         "h_regs" => lang.t("## Regressions & Improvements", "## 回归与改善"),
+        "h_scaling" => lang.t("## Multi-Replica Scaling Linearity Audit", "## 多副本扩展线性度审计"),
         "no_reg" => lang.t("- No performance regression detected.", "- 未检测到性能回归。"),
         "not_eval" => lang.t("- Conditions not comparable; regression evaluation skipped.", "- 条件不可比，未执行回归判定。"),
         "h_retest" => lang.t("## Recommended Next Steps", "## 下一步复测建议"),
@@ -1713,10 +1736,13 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         // Comparison HTML
         "cmp_kind_repeat" => lang.t("Same-Revision Repeatability Check", "同版本重复对比"),
         "cmp_kind_cross" => lang.t("Cross-Revision Regression Comparison", "跨版本回归对比"),
+        "cmp_kind_scaling" => lang.t("Multi-Replica Scaling Linearity Audit", "多副本扩展线性度审计"),
         "cmp_title_mid" => lang.t("Regression Comparison", "性能回归对比"),
         "cmp_banner_nc" => lang.t("Conditions are not comparable; regression verdict refused.", "条件不可比，拒绝直接判定性能回归。"),
         "cmp_banner_reg" => lang.t("Performance regression detected under comparable conditions:", "可比条件下检测到性能退化："),
         "cmp_banner_ok" => lang.t("All 6 comparability dimensions passed; no performance regression detected.", "六维可比性核验通过，未检测到性能回归。"),
+        "cmp_banner_scale_ok" => lang.t("Multi-replica scaling passed linearity bounds (>=85%) with no concurrency contention signals.", "多副本扩展通过线性度门禁（>=85%），未检出多副本并发争用信号。"),
+        "cmp_banner_scale_bad" => lang.t("Sub-linear scaling or multi-replica concurrency contention detected:", "检测到亚线性扩展或多副本并发争用信号："),
         "cmp_caveat_hdr" => lang.t("Conclusion Caveats:", "结论边界提示："),
         "cmp_dim_h" => lang.t("6-Dimension Comparability Gate", "六维可比性审查"),
         "cmp_dim_cols" => lang.t("<tr><th>Dimension</th><th>Status</th><th>Baseline</th><th>Candidate</th><th>Notes</th></tr>", "<tr><th>维度</th><th>状态</th><th>基线</th><th>候选</th><th>核验说明</th></tr>"),
@@ -3087,6 +3113,76 @@ pub fn rpt_cpu_profile_li(source_esc: &str, top_esc: &str, dominant: bool, lang:
             format!(r#"<li class="sub-ok">✓ 已关联 CPU 剖析（{source_esc}）：{top_esc}</li>"#)
         }
     }
+}
+
+pub fn scaling_signal_msg(code: &str, value: f64, lang: Lang) -> String {
+    match (code, lang) {
+        ("SUBLINEAR_THROUGHPUT", Lang::En) => format!(
+            "Throughput scaling efficiency dropped to {:.1}% (< 85% linear target); shared state or downstream bottlenecks are capping multi-replica gains.",
+            value * 100.0
+        ),
+        ("SUBLINEAR_THROUGHPUT", Lang::Zh) => format!(
+            "多副本吞吐扩展效率仅为 {:.1}%（低于 85% 线性标准），共享状态或下游瓶颈制约了水平扩容收益。",
+            value * 100.0
+        ),
+        ("TAIL_LATENCY_AMPLIFICATION", Lang::En) => format!(
+            "P95 tail latency amplified {value:.2}x after adding replicas, indicating cross-replica lock/queue contention."
+        ),
+        ("TAIL_LATENCY_AMPLIFICATION", Lang::Zh) => format!(
+            "增加副本后 P95 尾延迟反而放大 {value:.2}x，提示存在跨副本锁竞争或共享队列排队。"
+        ),
+        ("CONFLICT_OR_ERROR_AMPLIFICATION", Lang::En) => format!(
+            "Business failure / error rate rose by {:.2}% on multi-replica run (typical of optimistic-lock conflicts or unleased concurrent workers).",
+            value * 100.0
+        ),
+        ("CONFLICT_OR_ERROR_AMPLIFICATION", Lang::Zh) => format!(
+            "多副本下业务失败/错误率抬升 {:.2}%（典型特征：乐观锁冲突、重复消费或无租约并发轮询竞态）。",
+            value * 100.0
+        ),
+        ("DB_LOCK_AMPLIFICATION", Lang::En) => format!(
+            "Database lock-wait pressure escalated to {value:.1} ms/s across multiple replicas, indicating shared hot-row lock contention."
+        ),
+        ("DB_LOCK_AMPLIFICATION", Lang::Zh) => format!(
+            "多副本下数据库行锁等待飙升至 {value:.1} ms/s，存在明显共享热点行锁竞争。"
+        ),
+        ("CPU_EFFICIENCY_DROP", Lang::En) => format!(
+            "Throughput per CPU core dropped to {:.1}% of single-replica efficiency, suggesting spin-wait, retry storms, or redundant polling.",
+            value * 100.0
+        ),
+        ("CPU_EFFICIENCY_DROP", Lang::Zh) => format!(
+            "单核有效吞吐降至单副本的 {:.1}%，提示存在重试风暴、自旋等待或跨副本重复轮询开销。",
+            value * 100.0
+        ),
+        (_, Lang::En) => format!("Multi-replica scaling contention signal ({code}: {value:.2})."),
+        (_, Lang::Zh) => format!("多副本扩展争用信号（{code}: {value:.2}）。"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rpt_scaling_card(
+    br: i64,
+    cr: i64,
+    ratio: f64,
+    gain_s: &str,
+    eff_s: &str,
+    p95_s: &str,
+    cpu_eff_s: &str,
+    sigs_html: &str,
+    lang: Lang,
+) -> String {
+    let h = lang.t("Multi-Replica Scaling Linearity", "多副本水平扩展线性度");
+    let cols = lang.t(
+        "<tr><th>Replicas</th><th>Replica Ratio</th><th>Throughput Gain</th><th>Scaling Efficiency</th><th>P95 Amplification</th><th>Per-Core Efficiency</th></tr>",
+        "<tr><th>副本变化</th><th>副本倍数</th><th>吞吐增益</th><th>扩展效率</th><th>P95 放大倍数</th><th>单核效率比</th></tr>",
+    );
+    let sig_block = if sigs_html.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<ul class="clean">{sigs_html}</ul>"#)
+    };
+    format!(
+        r#"<h2>{h}</h2><div class="pane"><table><thead>{cols}</thead><tbody><tr><td>{br} → {cr}</td><td class="num">{ratio:.2}x</td><td class="num">{gain_s}</td><td class="num"><strong>{eff_s}</strong></td><td class="num">{p95_s}</td><td class="num">{cpu_eff_s}</td></tr></tbody></table>{sig_block}</div>"#
+    )
 }
 
 pub fn rpt_dep_subcheck_li(d: &DepSubcheck<'_>, lang: Lang) -> String {

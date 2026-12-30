@@ -5997,3 +5997,158 @@ fn m3_4_cpu_profile_summary_attaches_hot_functions_when_app_cpu_dominates() {
     assert_safe_html(&html_zh);
     assert!(html_zh.contains("CPU 剖析"));
 }
+
+#[test]
+fn m4_1_multi_replica_scaling_linearity_audit_flags_sublinear_and_contention() {
+    let tmp = TempDir::new("m4-1-scaling-audit");
+    let syn_dir = repo_root().join("examples/l1.5-synthetic");
+    let base_orig = read_json_file(&syn_dir.join("baseline-diagnosis.json"));
+
+    let make_diag = |replicas: i64,
+                     rps: f64,
+                     p95: f64,
+                     biz_ok: f64,
+                     cpu_peak: f64,
+                     db_lock_ms: f64,
+                     rev: &str| {
+        let mut d = base_orig.clone();
+        d["target"]["revision"] = json!(rev);
+        d["facts"]["planned"]["iterations_per_second"] = json!(rps as i64);
+        d["facts"]["arrival"]["steady_rps"] = json!(rps);
+        d["facts"]["business"]["steady_ok_rps"] = json!(rps * biz_ok);
+        d["facts"]["business"]["request_success_rate"] = json!(biz_ok);
+        d["facts"]["latency_ms"]["p95"] = json!(p95);
+        d["facts"]["service"]["replica_count"] = json!(replicas);
+        d["facts"]["service"]["metrics"]["cpu"]["total_limit"] = json!(2.0 * replicas as f64);
+        d["facts"]["service"]["metrics"]["cpu"]["peak"] = json!(cpu_peak);
+        d["facts"]["service"]["metrics"]["memory"]["total_limit"] = json!(1024.0 * replicas as f64);
+        d["facts"]["dependencies"] = json!({
+            "status": "observed",
+            "items": [{
+                "name": "mysql",
+                "kind": "db",
+                "mode": "real",
+                "metrics": {
+                    "db_engine": {
+                        "engine": "mysql",
+                        "lock_wait_ms_per_sec_peak": db_lock_ms,
+                        "deadlocks_per_sec_peak": 0.0
+                    }
+                }
+            }]
+        });
+        d
+    };
+
+    // 1. Baseline 1 replica (50 RPS, 40ms P95, 1.0 core) vs Linear 2 replicas (96 RPS, 42ms P95, 1.95 cores)
+    let d1 = tmp.path().join("rep1.json");
+    let d2_lin = tmp.path().join("rep2-linear.json");
+    write_json_file(&d1, &make_diag(1, 50.0, 40.0, 1.0, 1.0, 15.0, "v2.1.0"));
+    write_json_file(
+        &d2_lin,
+        &make_diag(2, 96.0, 42.0, 1.0, 1.95, 22.0, "v2.1.0"),
+    );
+
+    let out_lin = tmp.path().join("cmp-linear");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "compare",
+            "--baseline",
+            d1.to_str().unwrap(),
+            "--candidate",
+            d2_lin.to_str().unwrap(),
+            "--mode",
+            "scaling",
+            "--allow-unverified-scale",
+            "--out",
+            out_lin.to_str().unwrap(),
+        ]),
+        0
+    );
+    let cmp_lin = read_json_file(&out_lin.join("comparison.json"));
+    assert_eq!(cmp_lin["verdict"], "scaling_linear");
+    assert_eq!(cmp_lin["scaling_audit"]["classification"], "linear");
+    assert!(
+        cmp_lin["scaling_audit"]["scaling_efficiency"]
+            .as_f64()
+            .unwrap()
+            >= 0.90
+    );
+    let html_lin = fs::read_to_string(out_lin.join("report.html")).unwrap();
+    assert_safe_html(&html_lin);
+    assert!(html_lin.contains("Multi-Replica Scaling Linearity"));
+    assert!(!html_lin
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    // 2. Sub-linear 2 replicas with shared DB lock contention, tail latency amplification, and optimistic lock errors
+    let d2_bad = tmp.path().join("rep2-sublinear.json");
+    write_json_file(
+        &d2_bad,
+        &make_diag(2, 68.0, 115.0, 0.94, 2.2, 420.0, "v2.1.0"),
+    );
+    let out_bad = tmp.path().join("cmp-sublinear-zh");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "zh",
+            "compare",
+            "--baseline",
+            d1.to_str().unwrap(),
+            "--candidate",
+            d2_bad.to_str().unwrap(),
+            "--mode",
+            "scaling",
+            "--allow-unverified-scale",
+            "--out",
+            out_bad.to_str().unwrap(),
+        ]),
+        3
+    );
+    let cmp_bad = read_json_file(&out_bad.join("comparison.json"));
+    assert_eq!(cmp_bad["verdict"], "scaling_sublinear");
+    let sigs = cmp_bad["scaling_audit"]["contention_signals"]
+        .as_array()
+        .unwrap();
+    assert!(sigs.iter().any(|s| s["code"] == "SUBLINEAR_THROUGHPUT"));
+    assert!(sigs
+        .iter()
+        .any(|s| s["code"] == "TAIL_LATENCY_AMPLIFICATION"));
+    assert!(sigs
+        .iter()
+        .any(|s| s["code"] == "CONFLICT_OR_ERROR_AMPLIFICATION"));
+    assert!(sigs.iter().any(|s| s["code"] == "DB_LOCK_AMPLIFICATION"));
+    let html_bad = fs::read_to_string(out_bad.join("report.html")).unwrap();
+    assert_safe_html(&html_bad);
+    assert!(html_bad.contains("多副本水平扩展线性度"));
+
+    // 3. Revision mismatch is rejected in scaling mode (cannot mix code change with replica scaling)
+    let d2_diff_rev = tmp.path().join("rep2-diff-rev.json");
+    write_json_file(
+        &d2_diff_rev,
+        &make_diag(2, 96.0, 40.0, 1.0, 1.9, 20.0, "v2.2.0"),
+    );
+    let out_nc = tmp.path().join("cmp-diff-rev");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "compare",
+            "--baseline",
+            d1.to_str().unwrap(),
+            "--candidate",
+            d2_diff_rev.to_str().unwrap(),
+            "--mode",
+            "scaling",
+            "--allow-unverified-scale",
+            "--out",
+            out_nc.to_str().unwrap(),
+        ]),
+        3
+    );
+    let cmp_nc = read_json_file(&out_nc.join("comparison.json"));
+    assert_eq!(cmp_nc["verdict"], "not_comparable");
+}

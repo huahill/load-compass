@@ -203,6 +203,7 @@ struct ComparisonReportTemplate<'a> {
     subline_html: String,
     banner_html: String,
     caveat_html: String,
+    scaling_html: String,
     dim_heading: &'a str,
     dim_cols_html: &'a str,
     dim_rows_html: String,
@@ -2673,10 +2674,10 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
     let comparable = comp["comparable"].as_bool().unwrap_or(false);
     let verdict = comparison["verdict"].as_str().unwrap_or("");
     let (v_label, v_tone) = i18n::compare_verdict_meta(verdict, lang);
-    let kind_label = if comparison["comparison_kind"].as_str() == Some("same_revision_repeat") {
-        i18n::rpt("cmp_kind_repeat", lang)
-    } else {
-        i18n::rpt("cmp_kind_cross", lang)
+    let kind_label = match comparison["comparison_kind"].as_str() {
+        Some("same_revision_repeat") => i18n::rpt("cmp_kind_repeat", lang),
+        Some("scaling_audit") => i18n::rpt("cmp_kind_scaling", lang),
+        _ => i18n::rpt("cmp_kind_cross", lang),
     };
 
     let banner = if !comparable {
@@ -2702,7 +2703,7 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
             r#"<aside class="danger"><strong>{}</strong><ul class="clean">{block_list}</ul></aside>"#,
             i18n::rpt("cmp_banner_nc", lang)
         )
-    } else if verdict == "regressed" {
+    } else if matches!(verdict, "regressed" | "scaling_sublinear") {
         let reg_list: String = comparison["regressions"]
             .as_array()
             .map(|a| {
@@ -2717,9 +2718,18 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
                     .collect()
             })
             .unwrap_or_default();
-        format!(
-            r#"<aside class="danger"><strong>{}</strong><ul class="clean">{reg_list}</ul></aside>"#,
+        let hdr = if verdict == "scaling_sublinear" {
+            i18n::rpt("cmp_banner_scale_bad", lang)
+        } else {
             i18n::rpt("cmp_banner_reg", lang)
+        };
+        format!(
+            r#"<aside class="danger"><strong>{hdr}</strong><ul class="clean">{reg_list}</ul></aside>"#
+        )
+    } else if verdict == "scaling_linear" {
+        format!(
+            r#"<aside class="ok"><strong>{}</strong></aside>"#,
+            i18n::rpt("cmp_banner_scale_ok", lang)
         )
     } else {
         format!(
@@ -2727,6 +2737,49 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
             i18n::rpt("cmp_banner_ok", lang)
         )
     };
+
+    let scaling_html = comparison
+        .get("scaling_audit")
+        .filter(|v| v.is_object())
+        .map(|sa| {
+            let br = sa["baseline_replicas"].as_i64().unwrap_or(0);
+            let cr = sa["candidate_replicas"].as_i64().unwrap_or(0);
+            let ratio = sa["replica_ratio"].as_f64().unwrap_or(0.0);
+            let gain_s = sa["throughput_gain"]
+                .as_f64()
+                .map(|v| format!("{v:.2}x"))
+                .unwrap_or_else(|| "—".into());
+            let eff_s = sa["scaling_efficiency"]
+                .as_f64()
+                .map(|v| format!("{:.1}%", v * 100.0))
+                .unwrap_or_else(|| "—".into());
+            let p95_s = sa["p95_amplification"]
+                .as_f64()
+                .map(|v| format!("{v:.2}x"))
+                .unwrap_or_else(|| "—".into());
+            let cpu_eff_s = sa["cpu_efficiency_ratio"]
+                .as_f64()
+                .map(|v| format!("{:.1}%", v * 100.0))
+                .unwrap_or_else(|| "—".into());
+            let sigs_html: String = sa["contention_signals"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|s| {
+                            format!(
+                                "<li><strong>{}</strong>: {}</li>",
+                                escape_html(s["code"].as_str().unwrap_or("")),
+                                escape_html(s["message"].as_str().unwrap_or("")),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            i18n::rpt_scaling_card(
+                br, cr, ratio, &gain_s, &eff_s, &p95_s, &cpu_eff_s, &sigs_html, lang,
+            )
+        })
+        .unwrap_or_default();
 
     let caveat_box = match comp["caveats"].as_array() {
         Some(cavs) if !cavs.is_empty() => {
@@ -2914,6 +2967,7 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
         subline_html: subline,
         banner_html: banner,
         caveat_html: caveat_box,
+        scaling_html,
         dim_heading: i18n::rpt("cmp_dim_h", lang),
         dim_cols_html: i18n::rpt("cmp_dim_cols", lang),
         dim_rows_html: dim_rows,
