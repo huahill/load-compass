@@ -20,10 +20,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Check changelog and release notes
-        run: |
-          python3 scripts/changelog.py check
-          python3 -B scripts/test_changelog.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -31,9 +27,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run test suite
-        run: cargo test --locked
+        run: cargo test --workspace --locked
+      - name: Check changelog
+        run: cargo xtask changelog check
       - name: Build release binaries & smoke-test
         shell: bash
         run: |
