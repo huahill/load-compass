@@ -869,6 +869,8 @@ fn analyze_service_diagnostics(
             "limits_source": Value::Null,
             "capability_coverage": {},
             "db_engine": Value::Null,
+            "cache_engine": Value::Null,
+            "mq_engine": Value::Null,
             "hikaricp_pending_peak": Value::Null,
             "hikaricp_active_ratio_peak": Value::Null,
             "jvm_gc_pause_peak": Value::Null,
@@ -925,6 +927,21 @@ fn analyze_service_diagnostics(
         })
         .unwrap_or(Value::Null);
 
+    let cache_eng_summary = crate::middleware::summarize_cache_engine(
+        diag.get("cache_engine"),
+        start,
+        step,
+        load_start,
+        load_end,
+    );
+    let mq_eng_summary = crate::middleware::summarize_mq_engine(
+        diag.get("mq_engine"),
+        start,
+        step,
+        load_start,
+        load_end,
+    );
+
     json!({
         "available": true,
         "cpu_throttling_peak": peak_of(diag.get("cpu_throttling_ratio")),
@@ -936,6 +953,8 @@ fn analyze_service_diagnostics(
         "limits_source": diag.get("limits_source").cloned().unwrap_or(Value::Null),
         "capability_coverage": cap_cov,
         "db_engine": db_eng_summary,
+        "cache_engine": cache_eng_summary,
+        "mq_engine": mq_eng_summary,
         "hikaricp_pending_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_pending"))),
         "hikaricp_active_ratio_peak": peak_of(app_rt.and_then(|a| a.get("hikaricp_active_ratio"))),
         "jvm_gc_pause_peak": peak_of(app_rt.and_then(|a| a.get("jvm_gc_pause_ratio"))),
@@ -1445,6 +1464,12 @@ fn analyze_dependencies(
             }
             if let Some(dbe) = ddiag.get("db_engine").filter(|v| v.is_object()) {
                 dep_metrics.insert("db_engine".into(), dbe.clone());
+            }
+            if let Some(ce) = ddiag.get("cache_engine").filter(|v| v.is_object()) {
+                dep_metrics.insert("cache_engine".into(), ce.clone());
+            }
+            if let Some(mq) = ddiag.get("mq_engine").filter(|v| v.is_object()) {
+                dep_metrics.insert("mq_engine".into(), mq.clone());
             }
             let sat = [cpu_ratio_peak, mem_ratio_peak, thr_peak]
                 .into_iter()
@@ -2951,15 +2976,25 @@ pub fn diagnose_run_with_options(
     } else {
         "unknown"
     };
-    let app_dep_status =
-        if !degraded_deps.is_empty() || hikari_blocked || gc_stalled || (breached && ttfb_dominant)
-        {
-            "suspect"
-        } else if !missing_caps.is_empty() || (deps_doc.is_none() && dep_service_docs.is_empty()) {
-            "blind_spot"
-        } else {
-            "cleared"
-        };
+    let dep_items_slice = deps_facts["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let cache_engine_issues = crate::middleware::detect_cache_engine_issues(dep_items_slice);
+    let mq_engine_issues = crate::middleware::detect_mq_engine_issues(dep_items_slice);
+    let app_dep_status = if !degraded_deps.is_empty()
+        || !cache_engine_issues.is_empty()
+        || !mq_engine_issues.is_empty()
+        || hikari_blocked
+        || gc_stalled
+        || (breached && ttfb_dominant)
+    {
+        "suspect"
+    } else if !missing_caps.is_empty() || (deps_doc.is_none() && dep_service_docs.is_empty()) {
+        "blind_spot"
+    } else {
+        "cleared"
+    };
 
     let has_partial_pod = service_cpu_ratio.is_some() || service_mem_ratio.is_some();
     let peak_vus_txt = peak_vus.map_or_else(|| "None".into(), |v| v.to_string());
@@ -3817,9 +3852,132 @@ pub fn diagnose_run_with_options(
         hypotheses.insert(insert_idx, db_hyp);
     }
 
+    if !cache_engine_issues.is_empty() {
+        let mut ev: Vec<String> = Vec::new();
+        for iss in &cache_engine_issues {
+            let name = iss["name"].as_str().unwrap_or("cache");
+            let eng = iss["engine"].as_str().unwrap_or("cache");
+            let mut parts = Vec::new();
+            if let Some(v) = iss["evicted_keys_per_sec_peak"].as_f64() {
+                if v >= 1.0 {
+                    parts.push(format!("evictions={v:.1}/s"));
+                }
+            }
+            if let Some(v) = iss["hit_ratio_min"].as_f64() {
+                if v < 0.80 {
+                    parts.push(format!("hit_ratio_min={:.1}%", v * 100.0));
+                }
+            }
+            if let Some(v) = iss["memory_used_ratio_peak"].as_f64() {
+                if v >= 0.85 {
+                    parts.push(format!("memory_used={:.1}%", v * 100.0));
+                }
+            }
+            if let Some(v) = iss["mem_fragmentation_ratio_peak"].as_f64() {
+                if v >= 2.0 {
+                    parts.push(format!("mem_frag={v:.2}x"));
+                }
+            }
+            if let Some(v) = iss["blocked_clients_peak"].as_f64() {
+                if v >= 1.0 {
+                    parts.push(format!("blocked_clients={v:.0}"));
+                }
+            }
+            if let Some(v) = iss["connected_clients_ratio_peak"].as_f64() {
+                if v >= 0.85 {
+                    parts.push(format!("clients_ratio={:.1}%", v * 100.0));
+                }
+            }
+            ev.push(format!("{name}({eng}): {}", parts.join(", ")));
+        }
+        let cache_hyp = json!({
+            "code": "CACHE_ENGINE_BOTTLENECK",
+            "confidence": "high",
+            "summary": i18n::hyp_cache_engine_summary(&cache_engine_issues, lang),
+            "supporting_evidence": ev,
+            "missing_evidence": [],
+        });
+        let insert_idx = hypotheses
+            .iter()
+            .position(|h| {
+                !matches!(
+                    h["code"].as_str(),
+                    Some(
+                        "GENERATOR_BOTTLENECK"
+                            | "MOCK_DEPENDENCY_SATURATED"
+                            | "DEPENDENCY_BOTTLENECK"
+                            | "DB_ENGINE_BOTTLENECK"
+                    )
+                )
+            })
+            .unwrap_or(hypotheses.len());
+        hypotheses.insert(insert_idx, cache_hyp);
+    }
+
+    if !mq_engine_issues.is_empty() {
+        let mut ev: Vec<String> = Vec::new();
+        for iss in &mq_engine_issues {
+            let name = iss["name"].as_str().unwrap_or("mq");
+            let eng = iss["engine"].as_str().unwrap_or("mq");
+            let mut parts = Vec::new();
+            if let Some(v) = iss["consumer_lag_delta"].as_f64() {
+                if v >= 100.0 {
+                    parts.push(format!("lag_delta=+{v:.0}"));
+                }
+            }
+            if let Some(v) = iss["consumer_lag_peak"].as_f64() {
+                if v >= 1000.0 {
+                    parts.push(format!("lag_peak={v:.0}"));
+                }
+            }
+            if let Some(v) = iss["partition_skew_ratio_peak"].as_f64() {
+                if v >= 3.0 {
+                    parts.push(format!("partition_skew={v:.1}x"));
+                }
+            }
+            if let Some(v) = iss["unacked_messages_peak"].as_f64() {
+                if v >= 500.0 {
+                    parts.push(format!("unacked={v:.0}"));
+                }
+            }
+            if let Some(v) = iss["broker_issues_peak"].as_f64() {
+                if v >= 1.0 {
+                    parts.push(format!("broker_issues={v:.1}"));
+                }
+            }
+            ev.push(format!("{name}({eng}): {}", parts.join(", ")));
+        }
+        let mq_hyp = json!({
+            "code": "MQ_ENGINE_BOTTLENECK",
+            "confidence": "high",
+            "summary": i18n::hyp_mq_engine_summary(&mq_engine_issues, lang),
+            "supporting_evidence": ev,
+            "missing_evidence": [],
+        });
+        let insert_idx = hypotheses
+            .iter()
+            .position(|h| {
+                !matches!(
+                    h["code"].as_str(),
+                    Some(
+                        "GENERATOR_BOTTLENECK"
+                            | "MOCK_DEPENDENCY_SATURATED"
+                            | "DEPENDENCY_BOTTLENECK"
+                            | "DB_ENGINE_BOTTLENECK"
+                            | "CACHE_ENGINE_BOTTLENECK"
+                    )
+                )
+            })
+            .unwrap_or(hypotheses.len());
+        hypotheses.insert(insert_idx, mq_hyp);
+    }
+
     if breached
         && !trace_span_dominant
         && degraded_deps.is_empty()
+        && db_engine_issues.is_empty()
+        && cache_engine_issues.is_empty()
+        && mq_engine_issues.is_empty()
         && !service_saturated
         && !pod_throttled
         && !node_saturated
@@ -4133,6 +4291,60 @@ pub fn diagnose_run_with_options(
             "evidence": ev,
             "guardrails": i18n::tuning_db_engine_guardrail(top_db_sql_span.as_deref(), lang),
             "typical_knobs": i18n::tuning_knobs("db_engine_and_query", lang),
+        }));
+    }
+
+    // 4c. Cache Engine lever (Redis / Valkey)
+    if !cache_engine_issues.is_empty() {
+        let ev: Vec<String> = cache_engine_issues
+            .iter()
+            .map(|iss| {
+                let name = iss["name"].as_str().unwrap_or("cache");
+                let eng = iss["engine"].as_str().unwrap_or("cache");
+                let syms: Vec<&str> = iss["symptoms"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                format!("{name}({eng}): {}", syms.join("+"))
+            })
+            .collect();
+        tuning_recommendations.push(json!({
+            "category": "cache_engine",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("cache_engine", lang),
+            "summary": i18n::hyp_cache_engine_summary(&cache_engine_issues, lang),
+            "suggested_value": Value::Null,
+            "evidence": ev,
+            "guardrails": i18n::tuning_cache_engine_guardrail(lang),
+            "typical_knobs": i18n::tuning_knobs("cache_engine_tuning", lang),
+        }));
+    }
+
+    // 4d. Message Queue Engine lever (Kafka / RabbitMQ / RocketMQ)
+    if !mq_engine_issues.is_empty() {
+        let ev: Vec<String> = mq_engine_issues
+            .iter()
+            .map(|iss| {
+                let name = iss["name"].as_str().unwrap_or("mq");
+                let eng = iss["engine"].as_str().unwrap_or("mq");
+                let syms: Vec<&str> = iss["symptoms"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                format!("{name}({eng}): {}", syms.join("+"))
+            })
+            .collect();
+        tuning_recommendations.push(json!({
+            "category": "mq_engine",
+            "priority": "high",
+            "direction": "optimize",
+            "title": i18n::tuning_category_label("mq_engine", lang),
+            "summary": i18n::hyp_mq_engine_summary(&mq_engine_issues, lang),
+            "suggested_value": Value::Null,
+            "evidence": ev,
+            "guardrails": i18n::tuning_mq_engine_guardrail(lang),
+            "typical_knobs": i18n::tuning_knobs("mq_engine_tuning", lang),
         }));
     }
 

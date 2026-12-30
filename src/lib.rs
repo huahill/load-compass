@@ -4,6 +4,7 @@ pub mod diagnosis;
 pub mod discover;
 pub mod engine;
 pub mod i18n;
+pub mod middleware;
 pub mod observations;
 pub mod planning;
 pub mod prometheus;

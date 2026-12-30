@@ -1106,6 +1106,60 @@ fn render_app_subchecks(
                     lang,
                 ));
             }
+            if let Some(ce) = dep
+                .pointer("/metrics/cache_engine")
+                .and_then(|v| v.as_object())
+            {
+                let eng_esc =
+                    escape_html(ce.get("engine").and_then(|v| v.as_str()).unwrap_or("cache"));
+                let hit_ratio_min = ce.get("hit_ratio_min").and_then(|v| v.as_f64());
+                let evicted_per_sec = ce.get("evicted_keys_per_sec_peak").and_then(|v| v.as_f64());
+                let mem_r = ce.get("memory_used_ratio_peak").and_then(|v| v.as_f64());
+                let frag_ratio = ce
+                    .get("mem_fragmentation_ratio_peak")
+                    .and_then(|v| v.as_f64());
+                let blocked_clients = ce.get("blocked_clients_peak").and_then(|v| v.as_f64());
+                let cache_bad = !crate::middleware::cache_engine_symptoms(ce).is_empty();
+                items.push(i18n::rpt_dep_cache_engine_li(
+                    &i18n::DepCacheEngineSubcheck {
+                        name_esc: &name_esc,
+                        engine_esc: &eng_esc,
+                        hit_ratio_min,
+                        evicted_per_sec,
+                        mem_pct: &pct(mem_r),
+                        frag_ratio,
+                        blocked_clients,
+                        degraded: cache_bad,
+                    },
+                    lang,
+                ));
+            }
+            if let Some(mq) = dep
+                .pointer("/metrics/mq_engine")
+                .and_then(|v| v.as_object())
+            {
+                let eng_esc =
+                    escape_html(mq.get("engine").and_then(|v| v.as_str()).unwrap_or("mq"));
+                let lag_peak = mq.get("consumer_lag_peak").and_then(|v| v.as_f64());
+                let lag_delta = mq.get("consumer_lag_delta").and_then(|v| v.as_f64());
+                let skew_ratio = mq.get("partition_skew_ratio_peak").and_then(|v| v.as_f64());
+                let unacked_peak = mq.get("unacked_messages_peak").and_then(|v| v.as_f64());
+                let broker_issues_peak = mq.get("broker_issues_peak").and_then(|v| v.as_f64());
+                let mq_bad = !crate::middleware::mq_engine_symptoms(mq).is_empty();
+                items.push(i18n::rpt_dep_mq_engine_li(
+                    &i18n::DepMqEngineSubcheck {
+                        name_esc: &name_esc,
+                        engine_esc: &eng_esc,
+                        lag_peak,
+                        lag_delta,
+                        skew_ratio,
+                        unacked_peak,
+                        broker_issues_peak,
+                        degraded: mq_bad,
+                    },
+                    lang,
+                ));
+            }
         }
     }
     if items.is_empty() {

@@ -4865,3 +4865,244 @@ fn quick_read_only_probe_and_safety_gates_e2e() {
 
     server_handle.abort();
 }
+
+#[test]
+fn cache_and_mq_engine_diagnostics_detects_redis_kafka_rabbitmq_rocketmq_bottlenecks() {
+    let tmp = TempDir::new("cache-mq-engine-diag");
+    let base_dir = repo_root().join("examples/l1.4-synthetic");
+    let exec_doc = read_json_file(&base_dir.join("execution.json"));
+    let start_ts = exec_doc["window"]["started_unix"].as_i64().unwrap();
+
+    // Target service with ample CPU/memory headroom
+    let svc_doc = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "aaaa1111111111111111111111111111",
+        "source": "prometheus-live",
+        "target": exec_doc["target"],
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 2048.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.2, 0.7, 0.8, 0.75, 0.7, 0.3, 0.2, 0.2]},
+            "memory": {"values": [400.0, 480.0, 490.0, 485.0, 480.0, 470.0, 460.0, 460.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling_ratio": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "restarts_total": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+    });
+    let svc_path = tmp.path().join("svc.json");
+    write_json_file(&svc_path, &svc_doc);
+
+    // 1. Redis dependency with eviction storm + low hit ratio + high memory + blocked clients
+    let redis_bad = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "aaaa2222222222222222222222222222",
+        "source": "prometheus-live",
+        "target": {"service": "redis-cache", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 2.0, "memory": 1024.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.1, 0.8, 0.9, 0.85, 0.8, 0.2, 0.1, 0.1]},
+            "memory": {"values": [400.0, 620.0, 640.0, 630.0, 625.0, 600.0, 590.0, 580.0]}
+        },
+        "diagnostics": {
+            "cache_engine": {
+                "engine": "redis",
+                "hit_ratio": [0.95, 0.72, 0.58, 0.61, 0.65, 0.91, 0.94, 0.95],
+                "evicted_keys_per_sec": [0.0, 12.5, 42.0, 35.0, 20.0, 0.0, 0.0, 0.0],
+                "memory_used_ratio": [0.70, 0.88, 0.93, 0.91, 0.89, 0.74, 0.72, 0.70],
+                "mem_fragmentation_ratio": [1.1, 1.3, 1.4, 1.35, 1.3, 1.15, 1.1, 1.1],
+                "blocked_clients": [0.0, 2.0, 4.0, 3.0, 1.0, 0.0, 0.0, 0.0],
+                "ops_per_sec": [50.0, 850.0, 1100.0, 980.0, 920.0, 80.0, 50.0, 50.0]
+            }
+        }
+    });
+    let redis_bad_path = tmp.path().join("dep-redis-bad.json");
+    write_json_file(&redis_bad_path, &redis_bad);
+
+    // 2. Kafka dependency with growing consumer lag + partition skew
+    let kafka_bad = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "aaaa3333333333333333333333333333",
+        "source": "prometheus-live",
+        "target": {"service": "orders-kafka", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 4096.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.2, 0.9, 1.0, 1.1, 1.0, 0.3, 0.2, 0.2]},
+            "memory": {"values": [800.0, 1200.0, 1250.0, 1260.0, 1240.0, 1100.0, 1000.0, 950.0]}
+        },
+        "diagnostics": {
+            "mq_engine": {
+                "engine": "kafka",
+                "consumer_lag": [50.0, 120.0, 680.0, 1340.0, 1890.0, 1750.0, 1600.0, 1500.0],
+                "partition_skew_ratio": [1.1, 2.5, 4.5, 4.8, 4.2, 1.5, 1.2, 1.1],
+                "broker_issues": [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "message_rate": [10.0, 320.0, 410.0, 405.0, 390.0, 20.0, 10.0, 10.0]
+            }
+        }
+    });
+    let kafka_bad_path = tmp.path().join("dep-kafka-bad.json");
+    write_json_file(&kafka_bad_path, &kafka_bad);
+
+    let diag_dir = tmp.path().join("diag-cache-mq-en");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_path.to_str().unwrap(),
+        "--dep-service",
+        &format!("redis:cache={}", redis_bad_path.to_str().unwrap()),
+        "--dep-service",
+        &format!("kafka:mq={}", kafka_bad_path.to_str().unwrap()),
+        "--out",
+        diag_dir.to_str().unwrap(),
+    ]);
+    let diag = read_json_file(&diag_dir.join("diagnosis.json"));
+    let hyps = diag["hypotheses"].as_array().unwrap();
+    assert!(
+        hyps.iter().any(|h| h["code"] == "CACHE_ENGINE_BOTTLENECK"),
+        "expected CACHE_ENGINE_BOTTLENECK in {hyps:?}"
+    );
+    assert!(
+        hyps.iter().any(|h| h["code"] == "MQ_ENGINE_BOTTLENECK"),
+        "expected MQ_ENGINE_BOTTLENECK in {hyps:?}"
+    );
+    let levers = diag["tuning_recommendations"].as_array().unwrap();
+    assert!(levers.iter().any(|l| l["category"] == "cache_engine"));
+    assert!(levers.iter().any(|l| l["category"] == "mq_engine"));
+    let layer6 = diag["layer_audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["layer"] == "app_runtime_and_dependencies")
+        .unwrap();
+    assert_eq!(layer6["status"], "suspect");
+
+    let html_en =
+        loadcompass::report::render_diagnosis_lang(&diag, None, loadcompass::i18n::Lang::En);
+    assert_safe_html(&html_en);
+    assert!(html_en.contains("Cache engine"));
+    assert!(html_en.contains("MQ engine"));
+    assert!(!html_en
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let diag_zh_dir = tmp.path().join("diag-cache-mq-zh");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "zh",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_path.to_str().unwrap(),
+        "--dep-service",
+        &format!("redis:cache={}", redis_bad_path.to_str().unwrap()),
+        "--dep-service",
+        &format!("kafka:mq={}", kafka_bad_path.to_str().unwrap()),
+        "--out",
+        diag_zh_dir.to_str().unwrap(),
+    ]);
+    let diag_zh = read_json_file(&diag_zh_dir.join("diagnosis.json"));
+    let html_zh =
+        loadcompass::report::render_diagnosis_lang(&diag_zh, None, loadcompass::i18n::Lang::Zh);
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("缓存引擎"));
+    assert!(html_zh.contains("消息队列"));
+
+    // 3. Healthy Redis + draining Kafka + mocked Redis must NOT trigger real engine bottlenecks
+    let redis_ok = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "aaaa4444444444444444444444444444",
+        "source": "prometheus-live",
+        "target": {"service": "redis-ok", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 2.0, "memory": 1024.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.1, 0.3, 0.35, 0.3, 0.25, 0.1, 0.1, 0.1]},
+            "memory": {"values": [300.0, 320.0, 330.0, 325.0, 320.0, 310.0, 305.0, 300.0]}
+        },
+        "diagnostics": {
+            "cache_engine": {
+                "engine": "redis",
+                "hit_ratio": [0.97, 0.96, 0.95, 0.96, 0.97, 0.97, 0.97, 0.97],
+                "evicted_keys_per_sec": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "memory_used_ratio": [0.30, 0.32, 0.33, 0.32, 0.31, 0.30, 0.30, 0.30],
+                "blocked_clients": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "ops_per_sec": [100.0, 900.0, 950.0, 920.0, 880.0, 120.0, 100.0, 100.0]
+            }
+        }
+    });
+    let redis_ok_path = tmp.path().join("dep-redis-ok.json");
+    write_json_file(&redis_ok_path, &redis_ok);
+
+    let kafka_draining = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "aaaa5555555555555555555555555555",
+        "source": "prometheus-live",
+        "target": {"service": "kafka-ok", "environment": "staging", "revision": "history"},
+        "range": {"start": start_ts - 10, "end": start_ts + 60, "step_seconds": 10},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 4.0, "memory": 4096.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.1, 0.4, 0.4, 0.35, 0.3, 0.1, 0.1, 0.1]},
+            "memory": {"values": [600.0, 620.0, 630.0, 620.0, 610.0, 600.0, 600.0, 600.0]}
+        },
+        "diagnostics": {
+            "mq_engine": {
+                "engine": "kafka",
+                "consumer_lag": [2000.0, 1800.0, 1200.0, 600.0, 150.0, 50.0, 10.0, 0.0],
+                "partition_skew_ratio": [1.2, 1.2, 1.1, 1.1, 1.0, 1.0, 1.0, 1.0],
+                "broker_issues": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }
+        }
+    });
+    let kafka_draining_path = tmp.path().join("dep-kafka-draining.json");
+    write_json_file(&kafka_draining_path, &kafka_draining);
+
+    let diag_ok_dir = tmp.path().join("diag-cache-mq-ok");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        base_dir.join("execution.json").to_str().unwrap(),
+        "--service",
+        svc_path.to_str().unwrap(),
+        "--dep-service",
+        &format!("redis:cache={}", redis_ok_path.to_str().unwrap()),
+        "--dep-service",
+        &format!("kafka:mq={}", kafka_draining_path.to_str().unwrap()),
+        "--dep-service",
+        &format!("redis-stub:cache:mock={}", redis_bad_path.to_str().unwrap()),
+        "--out",
+        diag_ok_dir.to_str().unwrap(),
+    ]);
+    let diag_ok = read_json_file(&diag_ok_dir.join("diagnosis.json"));
+    let ok_hyps = diag_ok["hypotheses"].as_array().unwrap();
+    assert!(!ok_hyps
+        .iter()
+        .any(|h| h["code"] == "CACHE_ENGINE_BOTTLENECK"));
+    assert!(!ok_hyps.iter().any(|h| h["code"] == "MQ_ENGINE_BOTTLENECK"));
+}

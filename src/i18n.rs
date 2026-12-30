@@ -400,6 +400,14 @@ pub fn hyp_label(c: &str, lang: Lang) -> &str {
             "Database Engine Bottleneck (Full Scan / Temp Spill / Lock / Fsync)",
             "数据库引擎内部瓶颈（全表扫描 / 临时表落盘 / 锁等待 / 刷盘）",
         ),
+        "CACHE_ENGINE_BOTTLENECK" => lang.t(
+            "Cache Engine Bottleneck (Low Hit Ratio / Evictions / Memory / Blocked Clients)",
+            "缓存引擎内部瓶颈（低命中率 / 内存驱逐 / 碎片 / 阻塞客户端）",
+        ),
+        "MQ_ENGINE_BOTTLENECK" => lang.t(
+            "Message Queue Bottleneck (Consumer Lag / Partition Skew / Unacked Backlog)",
+            "消息队列内部瓶颈（消费积压增长 / 分区倾斜 / 未确认堆积）",
+        ),
         "DEPENDENCY_BOTTLENECK" => {
             lang.t("Downstream Dependency Degradation", "下游依赖异常/慢响应")
         }
@@ -482,6 +490,14 @@ pub fn hyp_next_step(c: &str, lang: Lang) -> Option<&'static str> {
         "DB_ENGINE_BOTTLENECK" => Some(lang.t(
             "Inspect top slow SQL plans (EXPLAIN), missing indexes, disk temp-table/sort spills, row-lock contention, or WAL/redo fsync saturation on the database engine before scaling app Pods or connection pools.",
             "优先核查数据库慢 SQL 执行计划（EXPLAIN）、缺失索引、临时表/排序落盘、行锁争用或 WAL/redo 刷盘饱和，解除数据库引擎瓶颈后再评估应用扩容或连接池。",
+        )),
+        "CACHE_ENGINE_BOTTLENECK" => Some(lang.t(
+            "Inspect cache key TTL/eviction policy, maxmemory sizing, hot/missing keys causing cache misses, slow commands (SLOWLOG), and blocking list/stream operations before scaling application Pods.",
+            "优先排查缓存键 TTL 与淘汰策略、maxmemory 内存配额、缓存穿透/击穿导致的低命中率、慢命令（SLOWLOG）与阻塞操作，勿盲目扩容应用 Pod。",
+        )),
+        "MQ_ENGINE_BOTTLENECK" => Some(lang.t(
+            "Inspect consumer concurrency/prefetch, hot partition/queue key skew, slow message handlers, and broker replication or redelivery storms until consumer lag stops growing under load.",
+            "优先排查消费者并发度与 prefetch、热点分区/队列路由倾斜、单条消费慢处理及 Broker 副本/重投递异常，确保压测窗内消费积压不再上涨。",
         )),
         "DEPENDENCY_BOTTLENECK" => Some(lang.t(
             "Correlate dependency logs, slow queries, and saturation during latency/error spike buckets.",
@@ -571,6 +587,7 @@ pub fn cap_label(c: &str, lang: Lang) -> &str {
         "http_app_metrics" => lang.t("App HTTP Duration Metrics", "应用内部 HTTP 耗时"),
         "database_exporter" => lang.t("Database Exporter", "数据库 Exporter"),
         "cache_exporter" => lang.t("Cache Exporter", "缓存 Exporter"),
+        "mq_exporter" => lang.t("MQ Exporter", "消息队列 Exporter"),
         other => other,
     }
 }
@@ -1031,6 +1048,14 @@ pub fn hyp_summary(code: &str, lang: Lang) -> &'static str {
         "DB_ENGINE_BOTTLENECK" => lang.t(
             "Database engine metrics showed elevated full-table scans, on-disk temp/sort spills, lock waits/deadlocks, fsync I/O pressure, or connection saturation during load.",
             "数据库引擎在主窗内出现全表扫描激增、临时表/排序落盘、行锁/死锁等待、刷盘 I/O 压力或连接数饱和，直接拖慢应用请求。",
+        ),
+        "CACHE_ENGINE_BOTTLENECK" => lang.t(
+            "Cache engine metrics showed key evictions, low hit ratio, memory/fragmentation pressure, blocked clients, or connection saturation during load.",
+            "缓存引擎在主窗内出现键驱逐、命中率偏低、内存/碎片压力、客户端阻塞或连接数饱和，导致回源放大或响应变慢。",
+        ),
+        "MQ_ENGINE_BOTTLENECK" => lang.t(
+            "Message queue telemetry showed growing consumer lag, hot partition/queue skew, elevated unacked messages, or broker replication/retry pressure during load.",
+            "消息队列在主窗内出现消费积压持续增长、分区/队列倾斜、未确认消息堆积或 Broker 副本/重投递异常，成为异步处理主瓶颈。",
         ),
         "DEPENDENCY_BOTTLENECK" => lang.t(
             "Downstream dependencies showed elevated errors, latency spikes, or saturation during load.",
@@ -2077,6 +2102,8 @@ pub fn tuning_category_label(cat: &str, lang: Lang) -> &'static str {
         "batching_and_caching" => lang.t("Batching, Fan-Out & Caching", "批处理、并行与缓存"),
         "gateway_and_timeout" => lang.t("Gateway Queue & Timeouts", "入口队列与超时"),
         "database_engine" => lang.t("Database Engine & Query Plans", "数据库引擎与 SQL 执行计划"),
+        "cache_engine" => lang.t("Cache Engine & Hit Efficiency", "缓存引擎与命中效率"),
+        "mq_engine" => lang.t("Message Queue & Consumer Lag", "消息队列与消费积压"),
         "runtime_and_quota" => lang.t("Container Quota & Runtime", "容器配额与运行时"),
         _ => lang.t("Mechanism Tuning", "机制调优"),
     }
@@ -2128,6 +2155,14 @@ pub fn tuning_knobs(kind: &str, lang: Lang) -> &'static str {
         "db_engine_and_query" => lang.t(
             "SQL indexes & query plans (EXPLAIN / remove unnecessary JOIN or ORDER BY filesorts), table statistics (ANALYZE), short transactions, DB buffer/tmp memory, and disk IOPS / WAL fsync durability settings",
             "SQL 索引与执行计划（EXPLAIN / 消除冗余 JOIN 或 ORDER BY 落盘排序）、表统计信息（ANALYZE）、缩短事务持锁窗口、数据库缓冲/临时表内存以及磁盘 IOPS 与刷盘策略",
+        ),
+        "cache_engine_tuning" => lang.t(
+            "Cache maxmemory & eviction policy (allkeys-lru/lfu), key TTL & singleflight/negative caching for miss storms, big-key/SLOWLOG elimination, and client connection pool sizing",
+            "缓存 maxmemory 与淘汰策略（allkeys-lru/lfu）、热点键 TTL 与防穿透/防击穿（singleflight / 空值缓存）、大 Key 与 SLOWLOG 治理及连接池配比",
+        ),
+        "mq_engine_tuning" => lang.t(
+            "Consumer group concurrency & prefetch/batch size, partition/queue sharding keys to eliminate skew, handler latency/downstream DB bottlenecks, and broker ISR / retry backoff settings",
+            "消费组并发度与 prefetch / 批量拉取大小、分区/队列路由键打散防倾斜、单条消费下游耗时治理以及 Broker 副本同步（ISR）与重试退避策略",
         ),
         "jvm_gc_tuning" => lang.t(
             "Runtime heap sizing (-Xmx vs container memory limit), GC algorithm / max pause target, and object allocation rate",
@@ -2521,6 +2556,307 @@ pub fn rpt_dep_db_engine_li(d: &DepDbEngineSubcheck<'_>, lang: Lang) -> String {
         ),
         (false, Lang::Zh) => format!(
             r#"<li class="sub-ok">✓ 数据库引擎 <code>{}</code>（{}）健康（{}）</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+    }
+}
+
+pub fn hyp_cache_engine_summary(issues: &[serde_json::Value], lang: Lang) -> String {
+    let parts: Vec<String> = issues
+        .iter()
+        .map(|iss| {
+            let name = iss["name"].as_str().unwrap_or("cache");
+            let eng = iss["engine"].as_str().unwrap_or("cache");
+            let mut details = Vec::new();
+            if let Some(v) = iss["evicted_keys_per_sec_peak"].as_f64() {
+                if v >= 1.0 {
+                    details.push(match lang {
+                        Lang::En => format!("evictions {v:.1}/s"),
+                        Lang::Zh => format!("驱逐 {v:.1} 键/s"),
+                    });
+                }
+            }
+            if let Some(v) = iss["hit_ratio_min"].as_f64() {
+                if v < 0.80 {
+                    details.push(match lang {
+                        Lang::En => format!("min hit ratio {:.1}%", v * 100.0),
+                        Lang::Zh => format!("最低命中率 {:.1}%", v * 100.0),
+                    });
+                }
+            }
+            if let Some(v) = iss["memory_used_ratio_peak"].as_f64() {
+                if v >= 0.85 {
+                    details.push(match lang {
+                        Lang::En => format!("memory {:.1}%", v * 100.0),
+                        Lang::Zh => format!("内存占用 {:.1}%", v * 100.0),
+                    });
+                }
+            }
+            if let Some(v) = iss["mem_fragmentation_ratio_peak"].as_f64() {
+                if v >= 2.0 {
+                    details.push(match lang {
+                        Lang::En => format!("frag ratio {v:.2}x"),
+                        Lang::Zh => format!("内存碎片率 {v:.2}x"),
+                    });
+                }
+            }
+            if let Some(v) = iss["blocked_clients_peak"].as_f64() {
+                if v >= 1.0 {
+                    details.push(match lang {
+                        Lang::En => format!("blocked clients {v:.0}"),
+                        Lang::Zh => format!("阻塞客户端 {v:.0}"),
+                    });
+                }
+            }
+            if let Some(v) = iss["connected_clients_ratio_peak"].as_f64() {
+                if v >= 0.85 {
+                    details.push(match lang {
+                        Lang::En => format!("clients {:.1}%", v * 100.0),
+                        Lang::Zh => format!("连接占比 {:.1}%", v * 100.0),
+                    });
+                }
+            }
+            if details.is_empty() {
+                format!("{name} ({eng})")
+            } else {
+                format!("{name} ({eng}: {})", details.join(" · "))
+            }
+        })
+        .collect();
+    let joined = parts.join(list_sep(lang));
+    match lang {
+        Lang::En => format!(
+            "Cache engine telemetry detected internal bottlenecks during load: {joined}. Inspect eviction pressure, maxmemory sizing, cache miss storms, slow commands, and blocking operations before scaling application Pods."
+        ),
+        Lang::Zh => format!(
+            "缓存引擎指标在主窗内检出内部瓶颈：{joined}。请优先排查键驱逐压力、maxmemory 配额、缓存穿透/击穿、慢命令及阻塞操作，勿盲目扩容应用 Pod。"
+        ),
+    }
+}
+
+pub fn tuning_cache_engine_guardrail(lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            "Verify cache evictions drop to zero, hit ratio stabilizes >= 85%, and memory usage stays below 80% under the same load tier before increasing upstream request rate."
+                .into()
+        }
+        Lang::Zh => {
+            "先在同档负载下复测确认缓存驱逐归零、命中率回升至 >= 85% 且内存占用低于 80%，再考虑提升上游发压速率。"
+                .into()
+        }
+    }
+}
+
+pub fn hyp_mq_engine_summary(issues: &[serde_json::Value], lang: Lang) -> String {
+    let parts: Vec<String> = issues
+        .iter()
+        .map(|iss| {
+            let name = iss["name"].as_str().unwrap_or("mq");
+            let eng = iss["engine"].as_str().unwrap_or("mq");
+            let mut details = Vec::new();
+            if let Some(v) = iss["consumer_lag_delta"].as_f64() {
+                if v >= 100.0 {
+                    details.push(match lang {
+                        Lang::En => format!("lag +{v:.0} in window"),
+                        Lang::Zh => format!("主窗积压 +{v:.0}"),
+                    });
+                }
+            }
+            if let Some(v) = iss["consumer_lag_peak"].as_f64() {
+                if v >= 1000.0 {
+                    details.push(match lang {
+                        Lang::En => format!("peak lag {v:.0}"),
+                        Lang::Zh => format!("峰值积压 {v:.0}"),
+                    });
+                }
+            }
+            if let Some(v) = iss["partition_skew_ratio_peak"].as_f64() {
+                if v >= 3.0 {
+                    details.push(match lang {
+                        Lang::En => format!("skew {v:.1}x"),
+                        Lang::Zh => format!("分区/队列倾斜 {v:.1}x"),
+                    });
+                }
+            }
+            if let Some(v) = iss["unacked_messages_peak"].as_f64() {
+                if v >= 500.0 {
+                    details.push(match lang {
+                        Lang::En => format!("unacked {v:.0}"),
+                        Lang::Zh => format!("未确认 {v:.0}"),
+                    });
+                }
+            }
+            if let Some(v) = iss["broker_issues_peak"].as_f64() {
+                if v >= 1.0 {
+                    details.push(match lang {
+                        Lang::En => format!("broker issues {v:.1}"),
+                        Lang::Zh => format!("Broker 异常/重投 {v:.1}"),
+                    });
+                }
+            }
+            if details.is_empty() {
+                format!("{name} ({eng})")
+            } else {
+                format!("{name} ({eng}: {})", details.join(" · "))
+            }
+        })
+        .collect();
+    let joined = parts.join(list_sep(lang));
+    match lang {
+        Lang::En => format!(
+            "Message queue telemetry detected backlog or broker bottlenecks during load: {joined}. Inspect consumer concurrency, hot partition/queue skew, slow message handlers, and broker replication/retries before scaling producers."
+        ),
+        Lang::Zh => format!(
+            "消息队列指标在主窗内检出消费积压或 Broker 瓶颈：{joined}。请优先排查消费者并发度、热点分区/队列倾斜、单条消息处理慢点及 Broker 副本/重投递压力，勿盲目提高生产端速率。"
+        ),
+    }
+}
+
+pub fn tuning_mq_engine_guardrail(lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            "Confirm consumer lag stays flat or drains to zero during steady load and partition skew drops below 2x before raising producer arrival rate."
+                .into()
+        }
+        Lang::Zh => {
+            "先在稳态负载下确认消费积压不再净增长并可平稳排空、分区倾斜降至 2x 以下，再提高生产端到达速率。"
+                .into()
+        }
+    }
+}
+
+pub struct DepCacheEngineSubcheck<'a> {
+    pub name_esc: &'a str,
+    pub engine_esc: &'a str,
+    pub hit_ratio_min: Option<f64>,
+    pub evicted_per_sec: Option<f64>,
+    pub mem_pct: &'a str,
+    pub frag_ratio: Option<f64>,
+    pub blocked_clients: Option<f64>,
+    pub degraded: bool,
+}
+
+pub fn rpt_dep_cache_engine_li(d: &DepCacheEngineSubcheck<'_>, lang: Lang) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(v) = d.hit_ratio_min {
+        parts.push(match lang {
+            Lang::En => format!("hit {:.1}%", v * 100.0),
+            Lang::Zh => format!("命中率 {:.1}%", v * 100.0),
+        });
+    }
+    if let Some(v) = d.evicted_per_sec {
+        parts.push(match lang {
+            Lang::En => format!("evictions {v:.1}/s"),
+            Lang::Zh => format!("驱逐 {v:.1}/s"),
+        });
+    }
+    if d.mem_pct != na_label(lang) {
+        parts.push(match lang {
+            Lang::En => format!("mem {}", d.mem_pct),
+            Lang::Zh => format!("内存 {}", d.mem_pct),
+        });
+    }
+    if let Some(v) = d.frag_ratio {
+        parts.push(match lang {
+            Lang::En => format!("frag {v:.2}x"),
+            Lang::Zh => format!("碎片 {v:.2}x"),
+        });
+    }
+    if let Some(v) = d.blocked_clients {
+        parts.push(match lang {
+            Lang::En => format!("blocked {v:.0}"),
+            Lang::Zh => format!("阻塞 {v:.0}"),
+        });
+    }
+    let summary = if parts.is_empty() {
+        na_label(lang).to_string()
+    } else {
+        parts.join(" · ")
+    };
+    match (d.degraded, lang) {
+        (true, Lang::En) => format!(
+            r#"<li class="sub-bad">● Cache engine <code>{}</code> ({}) bottleneck: {}</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+        (true, Lang::Zh) => format!(
+            r#"<li class="sub-bad">● 缓存引擎 <code>{}</code>（{}）内部瓶颈：{}</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+        (false, Lang::En) => format!(
+            r#"<li class="sub-ok">✓ Cache engine <code>{}</code> ({}) healthy ({})</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+        (false, Lang::Zh) => format!(
+            r#"<li class="sub-ok">✓ 缓存引擎 <code>{}</code>（{}）健康（{}）</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+    }
+}
+
+pub struct DepMqEngineSubcheck<'a> {
+    pub name_esc: &'a str,
+    pub engine_esc: &'a str,
+    pub lag_peak: Option<f64>,
+    pub lag_delta: Option<f64>,
+    pub skew_ratio: Option<f64>,
+    pub unacked_peak: Option<f64>,
+    pub broker_issues_peak: Option<f64>,
+    pub degraded: bool,
+}
+
+pub fn rpt_dep_mq_engine_li(d: &DepMqEngineSubcheck<'_>, lang: Lang) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(v) = d.lag_peak {
+        parts.push(match lang {
+            Lang::En => format!("lag {v:.0}"),
+            Lang::Zh => format!("积压 {v:.0}"),
+        });
+    }
+    if let Some(v) = d.lag_delta {
+        let sign = if v > 0.0 { "+" } else { "" };
+        parts.push(match lang {
+            Lang::En => format!("delta {sign}{v:.0}"),
+            Lang::Zh => format!("增量 {sign}{v:.0}"),
+        });
+    }
+    if let Some(v) = d.skew_ratio {
+        parts.push(match lang {
+            Lang::En => format!("skew {v:.1}x"),
+            Lang::Zh => format!("倾斜 {v:.1}x"),
+        });
+    }
+    if let Some(v) = d.unacked_peak {
+        parts.push(match lang {
+            Lang::En => format!("unacked {v:.0}"),
+            Lang::Zh => format!("未确认 {v:.0}"),
+        });
+    }
+    if let Some(v) = d.broker_issues_peak {
+        parts.push(match lang {
+            Lang::En => format!("issues {v:.1}"),
+            Lang::Zh => format!("异常 {v:.1}"),
+        });
+    }
+    let summary = if parts.is_empty() {
+        na_label(lang).to_string()
+    } else {
+        parts.join(" · ")
+    };
+    match (d.degraded, lang) {
+        (true, Lang::En) => format!(
+            r#"<li class="sub-bad">● MQ engine <code>{}</code> ({}) bottleneck: {}</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+        (true, Lang::Zh) => format!(
+            r#"<li class="sub-bad">● 消息队列 <code>{}</code>（{}）内部瓶颈：{}</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+        (false, Lang::En) => format!(
+            r#"<li class="sub-ok">✓ MQ engine <code>{}</code> ({}) healthy ({})</li>"#,
+            d.name_esc, d.engine_esc, summary
+        ),
+        (false, Lang::Zh) => format!(
+            r#"<li class="sub-ok">✓ 消息队列 <code>{}</code>（{}）健康（{}）</li>"#,
             d.name_esc, d.engine_esc, summary
         ),
     }

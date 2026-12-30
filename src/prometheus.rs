@@ -289,7 +289,7 @@ fn membership_queries(service: &str, scope: &str) -> (String, String) {
     (pods, desired)
 }
 
-fn grid_series(
+pub(crate) fn grid_series(
     start: i64,
     end: i64,
     step: i64,
@@ -316,7 +316,11 @@ fn grid_series(
     out
 }
 
-fn round_series(series: Vec<Option<f64>>, digits: i32, cap_one: bool) -> Vec<Option<f64>> {
+pub(crate) fn round_series(
+    series: Vec<Option<f64>>,
+    digits: i32,
+    cap_one: bool,
+) -> Vec<Option<f64>> {
     let factor = 10.0_f64.powi(digits);
     series
         .into_iter()
@@ -333,7 +337,7 @@ fn round_series(series: Vec<Option<f64>>, digits: i32, cap_one: bool) -> Vec<Opt
         .collect()
 }
 
-fn escape_promql_regex(raw: &str) -> String {
+pub(crate) fn escape_promql_regex(raw: &str) -> String {
     regex::escape(raw).replace('\\', "\\\\")
 }
 
@@ -533,7 +537,7 @@ where
     }
 
     // 6. Capability probing
-    static CAP_PATTERNS: OnceLock<[(&str, Regex); 5]> = OnceLock::new();
+    static CAP_PATTERNS: OnceLock<[(&str, Regex); 6]> = OnceLock::new();
     let caps = CAP_PATTERNS.get_or_init(|| {
         [
             ("ingress", Regex::new(r"^(?:nginx_ingress_|traefik_|envoy_http_)").unwrap()),
@@ -544,6 +548,10 @@ where
             ),
             ("database_exporter", Regex::new(r"^(?:mysql_|pg_|postgres_|druid_|jdbc_)").unwrap()),
             ("cache_exporter", Regex::new(r"^(?:redis_|memcached_)").unwrap()),
+            (
+                "mq_exporter",
+                Regex::new(r"^(?:kafka_consumergroup_|kafka_topic_partition_|kafka_brokers$|rabbitmq_queue_|rabbitmq_connections$|rocketmq_group_|rocketmq_consumer_|rocketmq_send_back_nums$)").unwrap(),
+            ),
         ]
     });
     let mut discovered_metrics: HashSet<String> = HashSet::new();
@@ -695,6 +703,48 @@ where
         Value::Null
     };
 
+    let cache_engine = if capability_coverage
+        .get("cache_exporter")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        crate::middleware::collect_cache_engine_diagnostics(
+            &safe_range,
+            &discovered_metrics,
+            &args.namespace,
+            args.deployment.as_deref().unwrap_or(""),
+            scope,
+            &member_filter,
+            rate_window,
+            start,
+            end,
+            step,
+        )
+    } else {
+        Value::Null
+    };
+
+    let mq_engine = if capability_coverage
+        .get("mq_exporter")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        crate::middleware::collect_mq_engine_diagnostics(
+            &safe_range,
+            &discovered_metrics,
+            &args.namespace,
+            args.deployment.as_deref().unwrap_or(""),
+            scope,
+            &member_filter,
+            rate_window,
+            start,
+            end,
+            step,
+        )
+    } else {
+        Value::Null
+    };
+
     json!({
         "cpu_throttling_ratio": cpu_throttling,
         "network_drops_per_second": network_drops,
@@ -707,6 +757,8 @@ where
         "http_metrics_adapter": http_adapter.map(|a| a.name),
         "read_endpoint_shares": read_endpoint_shares,
         "db_engine": db_engine,
+        "cache_engine": cache_engine,
+        "mq_engine": mq_engine,
         "app_runtime": {
             "hikaricp_pending": hikari_pending,
             "hikaricp_active_ratio": hikari_active_ratio,
