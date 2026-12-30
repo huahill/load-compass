@@ -14,7 +14,8 @@
 | `lc observe --config <配置> --data <目录> --out <目录>` | 离线分析脱敏 K8s/Prometheus 导出 | `0` 成功，`2` 输入错误 |
 | `lc collect --kubeconfig <文件> ... --out <目录>` | 在线只读采集 K8s 快照或 Prometheus 历史 | `0` 成功，`2` 权限/参数错误 |
 | `lc plan --spec <JSON> --out <目录>` | 离线安全审查 L1 / L2 / L3 计划（零请求） | `0` ready/review，`3` blocked，`2` 无效输入 |
-| `lc run --plan <plan.json> --scenario <名称> --base-url <origin> --out <目录>` | 经内置 Rust 原生异步引擎执行 `ready` 计划（支持单流 `steps`、并发混合 `workloads` 与多阶段状态传递 `phases`） | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
+| `lc quick --url <URL> [--rate <rps>] [--duration <秒>] --out <目录>` | 零配置只读快速探测（仅允许 `GET`/`HEAD`，复用本机/非生产门禁并输出标准 `plan.json` 与 `execution.json`） | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
+| `lc run --plan <plan.json> --scenario <名称> --base-url <origin> --out <目录>` | 经内置 Rust 原生异步引擎执行 `ready` 计划（支持单流 `steps`、并发混合 `workloads`、多阶段状态传递 `phases` 与终端实时进度刷新，`-q/--quiet` 可静默） | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
 | `lc discover --plan <plan.json> --scenario <名称> --base-url <origin> --rates <r1,r2,...> --out <目录>` | 带客户端守卫与宿主机/Pod 实时反压护栏的阶梯摸顶压测，自动标记甜蜜点与饱和拐点 | `0` 成功，`2` 输入无效 |
 | `lc traces --execution <exec.json> (--kubeconfig <文件> --trace-namespace <ns> --trace-service <svc> \| --backend-url <url>) --out <目录>` | 只读拉取 Grafana Tempo / Jaeger / Zipkin 慢请求链路并聚合内部 Span | `0` 成功，`2` 权限/参数错误 |
 | `lc diagnose --execution <exec.json> [--service <sum.json>] [--dependencies <deps.json>] [--criteria <crit.json>] [--traces <traces.json>] --out <目录>` | 纯离线对齐时间窗、六层排障、内部 Span 瓶颈归因与容量下界 | `0` verified_lower_bound，`3` 未达标/失真/证据不足，`2` 无效输入 |

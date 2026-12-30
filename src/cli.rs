@@ -27,11 +27,14 @@ use crate::report::{
 };
 use crate::tracing::{collect_traces, traces_markdown_lang, TraceBackend, TraceCollectArgs};
 use clap::{Parser, Subcommand};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use url::Url;
 use uuid::Uuid;
 
 #[cfg(unix)]
@@ -47,6 +50,10 @@ struct Cli {
     /// Report and output language (en or zh; overrides LC_LANG and OS/shell locale auto-detection)
     #[arg(long, global = true, value_enum)]
     lang: Option<Lang>,
+
+    /// Suppress live terminal progress output on stderr
+    #[arg(short = 'q', long, global = true)]
+    quiet: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -131,6 +138,72 @@ enum Commands {
         /// Local load specification JSON
         #[arg(long)]
         spec: PathBuf,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Quick guarded read-only HTTP probe (GET/HEAD only, zero hand-written spec needed)
+    Quick {
+        /// Target HTTP/HTTPS URL (loopback only by default; path and query allowed, no credentials)
+        #[arg(long)]
+        url: String,
+        /// Read-only HTTP method (GET or HEAD, default: GET)
+        #[arg(long, default_value = "GET")]
+        method: String,
+        /// Target arrival rate in requests per second (default: 10)
+        #[arg(long, default_value_t = 10)]
+        rate: i64,
+        /// Duration in seconds (default: 10)
+        #[arg(long, default_value_t = 10)]
+        duration: i64,
+        /// Optional max concurrency override
+        #[arg(long = "max-concurrency")]
+        max_concurrency: Option<i64>,
+        /// Expected HTTP status code (default: 200)
+        #[arg(long = "expect-status", default_value_t = 200)]
+        expect_status: i64,
+        /// Optional substring expected in response body
+        #[arg(long = "expect-contains")]
+        expect_contains: Option<String>,
+        /// Optional JSON root path for type assertion (e.g. $.items; requires --expect-json-type)
+        #[arg(long = "expect-json-path")]
+        expect_json_path: Option<String>,
+        /// Optional JSON type for --expect-json-path (array, object, string, number, boolean, null)
+        #[arg(long = "expect-json-type")]
+        expect_json_type: Option<String>,
+        /// Runtime auth/header mapping from LC_* env var (repeatable HEADER=LC_ENV_VAR)
+        #[arg(long = "header-from-env", value_parser = parse_header_env_pair)]
+        headers_from_env: Vec<(String, String)>,
+        /// Explicitly authorized non-production host (must exactly match --url host)
+        #[arg(long = "allow-remote-host")]
+        allow_remote_host: Option<String>,
+        /// Sanitized target service alias (defaults to sanitized host)
+        #[arg(long)]
+        service: Option<String>,
+        /// Sanitized non-production environment alias (default: quick-lab)
+        #[arg(long, default_value = "quick-lab")]
+        environment: String,
+        /// Stop early when cumulative HTTP failure ratio exceeds this threshold (default: 0.05)
+        #[arg(long = "max-error-rate", default_value_t = 0.05, value_parser = parse_guard_rate)]
+        max_error_rate: f64,
+        /// Stop early when no HTTP metrics arrive for this many seconds (default: 10.0)
+        #[arg(long = "max-stale-seconds", default_value_t = 10.0, value_parser = parse_guard_seconds)]
+        max_stale_seconds: f64,
+        /// Optional P95 latency stop guard in milliseconds
+        #[arg(long = "max-p95-latency-ms", value_parser = parse_guard_seconds)]
+        max_p95_latency_ms: Option<f64>,
+        /// Stop early when this local file exists
+        #[arg(long = "stop-file")]
+        stop_file: Option<PathBuf>,
+        /// Validate generated plan without sending traffic
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Disable HTTP/1.1 Keep-Alive connection pooling
+        #[arg(long = "no-keepalive")]
+        no_keepalive: bool,
+        /// Disable automatic W3C traceparent header injection
+        #[arg(long = "no-trace-w3c")]
+        no_trace_w3c: bool,
         /// New output directory (refuses existing paths)
         #[arg(long)]
         out: PathBuf,
@@ -407,6 +480,69 @@ fn parse_non_negative_seconds(s: &str) -> Result<f64, String> {
     Ok(v)
 }
 
+fn parse_header_env_pair(raw: &str) -> Result<(String, String), String> {
+    let Some((hdr, env_var)) = raw.split_once('=') else {
+        return Err("expected HEADER=LC_ENV_VAR format".into());
+    };
+    let h = hdr.trim();
+    let e = env_var.trim();
+    if h.is_empty() || e.is_empty() {
+        return Err("header name and LC_* env var must be non-empty".into());
+    }
+    Ok((h.to_string(), e.to_string()))
+}
+
+fn split_quick_url(raw: &str) -> Result<(String, String, Map<String, Value>, String), String> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| {
+        "invalid --url; expected http:// or https:// URL without credentials".to_string()
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "--url must be an http:// or https:// URL without embedded credentials or fragments"
+                .into(),
+        );
+    }
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "--url must include a host".to_string())?;
+    let base_url = match parsed.port() {
+        Some(p) => format!("{}://{host_raw}:{p}", parsed.scheme()),
+        None => format!("{}://{host_raw}", parsed.scheme()),
+    };
+    let path = if parsed.path().is_empty() {
+        "/".to_string()
+    } else {
+        parsed.path().to_string()
+    };
+    let mut query = Map::new();
+    for (k, v) in parsed.query_pairs() {
+        if !k.is_empty() {
+            query.insert(k.into_owned(), Value::String(v.into_owned()));
+        }
+    }
+    let sanitized_host: String = host_raw
+        .trim_matches(|c| c == '[' || c == ']')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let default_service = if sanitized_host.is_empty() {
+        "quick-target".into()
+    } else {
+        sanitized_host
+    };
+    Ok((base_url, path, query, default_service))
+}
+
 fn ensure_new_out_dir(out: &Path) -> Result<(), &'static str> {
     if fs::symlink_metadata(out).is_ok() {
         return Err("output directory already exists; specify a new path");
@@ -468,6 +604,7 @@ where
         }
     };
     let lang = resolve_lang(cli.lang);
+    let show_progress = !cli.quiet && std::io::stderr().is_terminal();
 
     match cli.command {
         Commands::Demo { out } => {
@@ -630,6 +767,216 @@ where
             }
         }
 
+        Commands::Quick {
+            url,
+            method,
+            rate,
+            duration,
+            max_concurrency,
+            expect_status,
+            expect_contains,
+            expect_json_path,
+            expect_json_type,
+            headers_from_env,
+            allow_remote_host,
+            service,
+            environment,
+            max_error_rate,
+            max_stale_seconds,
+            max_p95_latency_ms,
+            stop_file,
+            dry_run,
+            no_keepalive,
+            no_trace_w3c,
+            out,
+        } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let method_upper = method.trim().to_ascii_uppercase();
+            if !matches!(method_upper.as_str(), "GET" | "HEAD") {
+                return cli_err(
+                    "lc quick is strictly read-only and only allows GET or HEAD (use lc plan + lc run for L2 writes)",
+                );
+            }
+            if rate <= 0 || duration <= 0 {
+                return cli_err("--rate and --duration must be positive integers");
+            }
+            let (base_url, rel_path, query, default_svc) = match split_quick_url(&url) {
+                Ok(v) => v,
+                Err(e) => return cli_err(&e),
+            };
+            if expect_json_path.is_some() != expect_json_type.is_some() {
+                return cli_err(
+                    "--expect-json-path and --expect-json-type must be provided together",
+                );
+            }
+            let mut assertions = vec![json!({"kind": "status", "equals": expect_status})];
+            if let (Some(jp), Some(jt)) = (expect_json_path, expect_json_type) {
+                assertions.push(json!({"kind": "json_type", "path": jp, "equals": jt}));
+            } else if let Some(needle) = expect_contains {
+                assertions.push(json!({"kind": "body_contains", "equals": needle}));
+            } else {
+                assertions.push(json!({
+                    "kind": "body_non_empty",
+                    "equals": method_upper != "HEAD"
+                }));
+            }
+
+            let total_reqs = rate.saturating_mul(duration).max(1);
+            let default_conc = if allow_remote_host.is_some() {
+                (rate.saturating_mul(5)).clamp(10, 50)
+            } else {
+                (rate.saturating_mul(5)).clamp(10, 200)
+            };
+            let conc = max_concurrency.unwrap_or(default_conc);
+            let mut step = json!({
+                "name": "quick-probe",
+                "method": method_upper,
+                "path": rel_path,
+                "query": Value::Object(query),
+                "effect": "read",
+                "assertions": assertions,
+            });
+            if !headers_from_env.is_empty() {
+                let mut hmap = BTreeMap::new();
+                for (k, v) in headers_from_env {
+                    hmap.insert(k, v);
+                }
+                step["headers_from_env"] = json!(hmap);
+            }
+            let svc_name = service.unwrap_or(default_svc);
+            let spec = json!({
+                "schema": 1,
+                "target": {
+                    "service": svc_name,
+                    "environment": environment,
+                    "revision": "quick",
+                },
+                "load": {
+                    "iterations_per_second": rate,
+                    "duration_seconds": duration,
+                    "max_total_requests": total_reqs,
+                    "max_concurrency": conc,
+                    "retries": 0,
+                    "redirects": 0,
+                },
+                "scenarios": [{
+                    "name": "quick",
+                    "steps": [step],
+                }],
+            });
+            let reviewed = match review_plan(&spec) {
+                Ok(r) if r["status"].as_str() == Some("ready") => r,
+                Ok(r) => {
+                    return cli_err(&format!(
+                        "quick probe blocked by safety review: {}",
+                        r["findings"]
+                    ));
+                }
+                Err(e) => return cli_err(&format!("invalid quick probe parameters ({e})")),
+            };
+
+            // Validate execution target & remote non-prod caps via standard load_execution_plan
+            if let Err(m) = create_out_dir(&out) {
+                return cli_err(m);
+            }
+            let plan_path = out.join("plan.json");
+            if let Err(m) = write_json_file(&plan_path, &reviewed) {
+                return cli_err(m);
+            }
+            let execution = match load_execution_plan(
+                &plan_path,
+                "quick",
+                &base_url,
+                allow_remote_host.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&out);
+                    return cli_err(&e.to_string());
+                }
+            };
+            if !dry_run {
+                let missing: Vec<String> = required_env_headers(&execution)
+                    .into_iter()
+                    .filter(|name| env::var(name).map(|v| v.is_empty()).unwrap_or(true))
+                    .collect();
+                if !missing.is_empty() {
+                    let _ = fs::remove_dir_all(&out);
+                    return cli_err(&format!(
+                        "missing runtime auth header environment variable(s) (values are never written to disk): {}",
+                        missing.join(", ")
+                    ));
+                }
+            }
+
+            let run_id = Uuid::new_v4().simple().to_string();
+            let policy = RunPolicy {
+                max_error_rate: Some(max_error_rate),
+                max_stale_seconds: Some(max_stale_seconds),
+                max_p95_latency_ms,
+                max_terminal_failure_rate: None,
+                stop_file,
+                poll_interval: 0.5,
+                min_latency_samples: 20,
+                keep_alive: !no_keepalive,
+                trace_w3c: !no_trace_w3c,
+                runtime_params: BTreeMap::new(),
+                server_guard: None,
+                show_progress,
+            };
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(_) => return cli_err("failed to initialize async runtime"),
+            };
+            let outcome = rt.block_on(run_execution(&execution, &run_id, &policy, dry_run));
+            if let Some(metrics_doc) = &outcome.metrics_doc {
+                if let Err(m) = write_json_file(&out.join("metrics.json"), metrics_doc) {
+                    return cli_err(m);
+                }
+            }
+            if let Err(m) = write_json_file(&out.join("execution.json"), &outcome.descriptor) {
+                return cli_err(m);
+            }
+            if !dry_run && !cli.quiet {
+                let sum = &outcome.descriptor["summary"];
+                let dur_s = outcome.descriptor["window"]["actual_duration_seconds"]
+                    .as_f64()
+                    .unwrap_or(duration as f64)
+                    .max(0.001);
+                let reqs = sum["actual_requests"].as_u64().unwrap_or(0);
+                let failed = sum["http_failed_requests"].as_u64().unwrap_or(0);
+                let biz_ok = sum["business_ok_requests"].as_u64().unwrap_or(0);
+                let p50 = sum["latency_ms"]["p50"].as_f64().unwrap_or(0.0);
+                let p95 = sum["latency_ms"]["p95"].as_f64().unwrap_or(0.0);
+                let p99 = sum["latency_ms"]["p99"].as_f64().unwrap_or(0.0);
+                let rps = reqs as f64 / dur_s;
+                let err_pct = if reqs > 0 {
+                    (failed as f64 / reqs as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let ok_pct = if reqs > 0 {
+                    (biz_ok as f64 / reqs as f64) * 100.0
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[lc quick] {reqs} reqs in {dur_s:.1}s ({rps:.1} rps) | P50 {p50:.1}ms · P95 {p95:.1}ms · P99 {p99:.1}ms | err {err_pct:.2}% | ok {ok_pct:.1}%"
+                );
+            }
+            let status = outcome.descriptor["status"].as_str().unwrap_or("");
+            println!(
+                "{BRAND} L1 · {status} · {}",
+                out.join("execution.json").display()
+            );
+            outcome.exit_code
+        }
+
         Commands::Run {
             plan,
             scenario,
@@ -704,6 +1051,7 @@ where
                 trace_w3c: !no_trace_w3c,
                 runtime_params,
                 server_guard: None,
+                show_progress,
             };
 
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -913,6 +1261,7 @@ where
                 trace_w3c: !no_trace_w3c,
                 runtime_params,
                 server_guard,
+                show_progress,
             };
             let cfg = DiscoverConfig {
                 execution,

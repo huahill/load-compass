@@ -49,7 +49,7 @@ Every HTML report LoadCompass generates is a **single self-contained offline fil
 
 ### 1. Install
 
-Standalone native binaries for **Linux (`x86_64`)**, **macOS (`arm64`)**, and **Windows (`x86_64`)** — zero runtime dependencies.
+Standalone native binaries for **Linux (`x86_64`, `arm64`)**, **macOS (`arm64`, `x86_64`)**, and **Windows (`x86_64`)**, plus official multi-arch container images (`ghcr.io/huahill/load-compass`) — zero runtime dependencies.
 
 ```sh
 # Option A: download the raw binary directly from GitHub Releases
@@ -61,7 +61,10 @@ lc --help
 # Windows (PowerShell):
 .\lc-windows-x86_64.exe --help
 
-# Option B: build & install from source with Cargo (Rust 1.80+)
+# Option B: try a guarded 10-second read-only probe right away (zero spec file needed)
+lc quick --url http://127.0.0.1:8080/health --rate 20 --duration 10 --out /tmp/lc-quick
+
+# Option C: build & install from source with Cargo (Rust 1.80+)
 cargo install --path .
 lc --help               # also installs `loadcompass`
 

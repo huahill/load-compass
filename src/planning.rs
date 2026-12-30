@@ -533,7 +533,10 @@ fn validate_assertion(val: &Value, label: &str) -> Result<Value> {
     let map = as_object(Some(val), label)?;
     check_keys(map, &["kind", "equals", "path"], label)?;
     let kind = non_empty_string(map.get("kind"), &format!("{label}.kind"))?;
-    if !matches!(kind.as_str(), "status" | "json_type" | "json_value") {
+    if !matches!(
+        kind.as_str(),
+        "status" | "json_type" | "json_value" | "body_non_empty" | "body_contains"
+    ) {
         return fail(format!("{label}.kind is unsupported"));
     }
     let eq = map
@@ -548,6 +551,23 @@ fn validate_assertion(val: &Value, label: &str) -> Result<Value> {
             return fail(format!("{label}.equals must be an HTTP status"));
         }
         return Ok(json!({"kind": kind, "equals": code}));
+    }
+    if kind == "body_non_empty" {
+        let want = eq
+            .as_bool()
+            .ok_or_else(|| PlanInputError(format!("{label}.equals must be a boolean")))?;
+        return Ok(json!({"kind": kind, "equals": want}));
+    }
+    if kind == "body_contains" {
+        let needle = non_empty_string(Some(eq), &format!("{label}.equals"))?;
+        if needle.len() > 128 {
+            return fail(format!("{label}.equals is too long"));
+        }
+        let low = needle.to_lowercase();
+        if CREDENTIAL_KEY_PARTS.iter().any(|p| low.contains(p)) {
+            return fail(format!("{label}.equals contains sensitive text"));
+        }
+        return Ok(json!({"kind": kind, "equals": needle}));
     }
     let path = non_empty_string(map.get("path"), &format!("{label}.path"))?;
     assertion_keys(&path)?;

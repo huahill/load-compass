@@ -49,7 +49,7 @@ LoadCompass 生成的所有 HTML 报告均为**单文件离线文档**（零 Jav
 
 ### 1. 安装
 
-提供 **Linux（`x86_64`）**、**macOS（`arm64`）** 与 **Windows（`x86_64`）** 单文件原生裸二进制，下载即用、零运行时依赖。
+提供 **Linux（`x86_64`、`arm64`）**、**macOS（`arm64`、`x86_64`）** 与 **Windows（`x86_64`）** 五平台单文件原生裸二进制，以及官方多架构容器镜像（`ghcr.io/huahill/load-compass`），下载即用、零运行时依赖。
 
 ```sh
 # 方式 A：从 GitHub Releases 直接下载对应平台裸二进制
@@ -61,7 +61,10 @@ lc --help
 # Windows（PowerShell）：
 .\lc-windows-x86_64.exe --help
 
-# 方式 B：使用 Cargo 从源码安装到全局（Rust 1.80+，同时安装 lc 与 loadcompass）
+# 方式 B：一条命令快速体验受护栏保护的只读探测（无需手写 spec.json）
+lc quick --url http://127.0.0.1:8080/health --rate 20 --duration 10 --out /tmp/lc-quick
+
+# 方式 C：使用 Cargo 从源码安装到全局（Rust 1.80+，同时安装 lc 与 loadcompass）
 cargo install --path .
 lc --help
 

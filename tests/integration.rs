@@ -4701,3 +4701,167 @@ fn m2_3_discovery_capacity_curve_and_k8s_sizing_html_report_en_and_zh() {
         2
     );
 }
+
+#[test]
+fn quick_read_only_probe_and_safety_gates_e2e() {
+    let tmp = TempDir::new("quick-probe");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (addr, server_handle) = rt.block_on(spawn_server(move |req| async move {
+        if req.uri().path() == "/products" {
+            json_resp(StatusCode::OK, json!({"status": "ok", "items": [1, 2, 3]}))
+        } else {
+            json_resp(StatusCode::NOT_FOUND, json!({"error": "not_found"}))
+        }
+    }));
+
+    // 1. Default zero-config GET quick probe passes and feeds cleanly into `lc diagnose`
+    let q_dir = tmp.path().join("quick-default");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "--lang",
+            "en",
+            "quick",
+            "--url",
+            &format!("http://{addr}/products?page=1"),
+            "--rate",
+            "15",
+            "--duration",
+            "2",
+            "--out",
+            q_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    assert!(q_dir.join("plan.json").is_file());
+    assert!(q_dir.join("metrics.json").is_file());
+    let q_exec = read_json_file(&q_dir.join("execution.json"));
+    assert_eq!(q_exec["status"], "passed");
+    assert_eq!(q_exec["summary"]["actual_requests"], 30);
+    assert_eq!(q_exec["summary"]["business_ok_requests"], 30);
+
+    let diag_dir = tmp.path().join("quick-diag");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        q_dir.join("execution.json").to_str().unwrap(),
+        "--out",
+        diag_dir.to_str().unwrap(),
+    ]);
+    let diag = read_json_file(&diag_dir.join("diagnosis.json"));
+    assert_eq!(diag["facts"]["business"]["ok_requests"], 30);
+
+    // 2. Explicit --expect-contains passes on match and fails on mismatch
+    let q_ok = tmp.path().join("quick-contains-ok");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "quick",
+            "--url",
+            &format!("http://{addr}/products"),
+            "--rate",
+            "10",
+            "--duration",
+            "1",
+            "--expect-contains",
+            "\"ok\"",
+            "--out",
+            q_ok.to_str().unwrap(),
+        ]),
+        0
+    );
+    let q_bad = tmp.path().join("quick-contains-bad");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "quick",
+            "--url",
+            &format!("http://{addr}/products"),
+            "--rate",
+            "10",
+            "--duration",
+            "1",
+            "--expect-contains",
+            "never-present-marker",
+            "--out",
+            q_bad.to_str().unwrap(),
+        ]),
+        4
+    );
+
+    // 3. Strictly read-only: POST rejected (exit 2)
+    let q_post = tmp.path().join("quick-post");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "quick",
+            "--url",
+            &format!("http://{addr}/products"),
+            "--method",
+            "POST",
+            "--out",
+            q_post.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    // 4. Remote host without --allow-remote-host rejected (exit 2), and prod alias rejected (exit 2)
+    let q_rem_no = tmp.path().join("quick-rem-no");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "quick",
+            "--url",
+            "https://staging-api.example.internal/products",
+            "--out",
+            q_rem_no.to_str().unwrap(),
+        ]),
+        2
+    );
+    let q_rem_prod = tmp.path().join("quick-rem-prod");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "quick",
+            "--url",
+            "https://staging-api.example.internal/products",
+            "--allow-remote-host",
+            "staging-api.example.internal",
+            "--environment",
+            "prod",
+            "--dry-run",
+            "--out",
+            q_rem_prod.to_str().unwrap(),
+        ]),
+        2
+    );
+    let q_rem_ok = tmp.path().join("quick-rem-ok");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "quick",
+            "--url",
+            "https://staging-api.example.internal/products",
+            "--allow-remote-host",
+            "staging-api.example.internal",
+            "--environment",
+            "staging",
+            "--dry-run",
+            "--out",
+            q_rem_ok.to_str().unwrap(),
+        ]),
+        0
+    );
+
+    server_handle.abort();
+}

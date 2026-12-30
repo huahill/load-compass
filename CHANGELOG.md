@@ -6,25 +6,6 @@ This file records notable changes to LoadCompass. It follows
 
 ## [Unreleased]
 
-### Changed
-
-- Upgraded the release pipeline (`.github/workflows/release.yml`) to build all
-  five standalone targets (`linux-x86_64`, `linux-arm64` via `ubuntu-24.04-arm`,
-  `macos-x86_64`, `macos-arm64` via `macos-15-intel` Universal SDK
-  cross-compilation to avoid `macos-latest` arm64 runner queue timeouts, and
-  `windows-x86_64`) with SHA256 checksums and Build Provenance attestations.
-
-### Added
-
-- Added official multi-arch container image builds (`Dockerfile` and
-  `Dockerfile.release`, publishing `ghcr.io/huahill/load-compass` for
-  `linux/amd64` and `linux/arm64` with Build Provenance attestations on tagged
-  releases).
-- Added `cargo-binstall` metadata in `Cargo.toml`, package manager manifest
-  templates (`packaging/homebrew/load-compass.rb.tmpl`,
-  `packaging/krew/lc.yaml.tmpl`, `packaging/scoop/load-compass.json.tmpl`), and
-  pure-Rust `cargo xtask dist check` / `cargo xtask dist render` automation.
-
 ## [0.1.0] - 2026-12-30
 
 ### Changed
@@ -62,9 +43,11 @@ This file records notable changes to LoadCompass. It follows
 
 ### Added
 
-- **Standalone Rust CLI & Built-In Native Async Load Engine**
-  - Single-binary Rust executables (`lc` and `loadcompass`) powered by `tokio` + `hyper` + `native-tls` with zero Python, zero external `k6`, and zero external runtime dependencies (native macOS Security.framework & statically vendored OpenSSL on Linux).
-  - Native constant-arrival-rate load engine (`src/engine.rs`) with HTTP/1.1 Keep-Alive connection pooling (default on, opt-out via `--no-keepalive`), microsecond HTTP phase timing (`blocked`, `connecting`, `tls_handshaking`, `sending`, `waiting` TTFB, `receiving`, total `duration`), smooth-weighted multi-endpoint scheduling, real-time stop guards, and cross-platform CI/Release workflows publishing standalone raw binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`).
+- **Standalone Rust CLI, Built-In Native Async Load Engine & Multi-Arch Distribution**
+  - Single-binary Rust executables (`lc` and `loadcompass`) powered by `tokio` + `hyper` + `native-tls` with zero Python, zero external `k6`, and zero external runtime dependencies.
+  - Native constant-arrival-rate load engine (`src/engine.rs`) with HTTP/1.1 Keep-Alive connection pooling (`--no-keepalive`), microsecond HTTP phase timing (`blocked`, `connecting`, `tls_handshaking`, `sending`, `waiting` TTFB, `receiving`, total `duration`), smooth-weighted multi-endpoint scheduling, real-time stop guards, and live TTY progress output on `stderr` (opt-out via `-q`/`--quiet`).
+  - Zero-spec guarded read-only HTTP probe (`lc quick --url <URL>`) strictly limited to `GET`/`HEAD`, supporting `body_non_empty`, `body_contains`, and `json_type` assertions, enforcing identical loopback/non-prod remote gates, and writing standard `plan.json`, `execution.json`, and `metrics.json` artifacts.
+  - Five-platform release pipeline (`linux-x86_64`, `linux-arm64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`) with `SHA256SUMS.txt` and GitHub Build Provenance attestations, official multi-arch container images (`ghcr.io/huahill/load-compass` for `linux/amd64` + `linux/arm64`), `cargo-binstall` metadata, rendered Homebrew / `kubectl krew` / Scoop manifests, and pure-Rust `cargo xtask dist check` / `render`.
 - **Native Stepped Ceiling Discovery (`lc discover`) & Capacity Sizing Reports (`lc report --discovery`)**
   - Step automatically through ascending arrival rates (`--rates 50,100,160,220`) with client guards plus live server/node backpressure guards (`--max-host-cpu-ratio`, `--max-pod-memory-ratio`) queried via `--telemetry-url` or Kubernetes Service Proxy (`--kubeconfig`), automatically stopping at saturation knees and writing per-tier artifacts, `discovery.json`, `discovery.md`, and zero-JS `report.html`.
   - Zero-JS offline EN/ZH discovery HTML reports (`templates/discovery.html`, also renderable via `lc report --discovery <discovery.json>`) with inline SVG throughput/P95 and host/Pod resource curves, Sweet Spot & Saturation Knee markers, HTTP QPS vs. business TPS mapping, evidence-backed Daily HA and HPA sizing recommendations, and mock-dependency boundary disclosures.

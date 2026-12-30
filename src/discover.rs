@@ -467,6 +467,12 @@ pub async fn run_discovery(cfg: &DiscoverConfig) -> Result<Value, String> {
         let tier_path = cfg.out_dir.join(&tier_dir_name);
         fs::create_dir_all(&tier_path)
             .map_err(|e| format!("failed to create {}: {e}", tier_path.display()))?;
+        if cfg.policy.show_progress {
+            eprintln!(
+                "[lc discover] Tier {tier_num}/{} starting: target {target_rps:.0} rps ({dur}s)...",
+                cfg.rates.len()
+            );
+        }
         let tier_run_id = format!("{}-t{tier_num:02}", &discovery_id[..16]);
         let outcome = run_execution(&tier_exec, &tier_run_id, &cfg.policy, false).await;
 
@@ -576,6 +582,23 @@ pub async fn run_discovery(cfg: &DiscoverConfig) -> Result<Value, String> {
 
         if idx == 0 && health == "healthy" {
             baseline_p95_ms = p95_ms;
+        }
+        if cfg.policy.show_progress {
+            let p95_s = p95_ms
+                .map(|v| format!("{v:.1}ms"))
+                .unwrap_or_else(|| "—".into());
+            let host_s = peak_host_cpu_ratio
+                .map(|v| format!(" | host {:.0}%", v * 100.0))
+                .unwrap_or_default();
+            let reason_s = knee_reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            eprintln!(
+                "[lc discover] Tier {tier_num}/{} done: {achieved_rps:.1} rps | P95 {p95_s} | err {:.1}%{host_s} | {health}{reason_s}",
+                cfg.rates.len(),
+                error_rate * 100.0,
+            );
         }
 
         tiers.push(json!({

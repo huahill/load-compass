@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -683,6 +684,7 @@ pub struct RunPolicy {
     pub trace_w3c: bool,
     pub runtime_params: BTreeMap<String, String>,
     pub server_guard: Option<ServerBackpressureGuard>,
+    pub show_progress: bool,
 }
 
 impl Default for RunPolicy {
@@ -699,6 +701,7 @@ impl Default for RunPolicy {
             trace_w3c: true,
             runtime_params: BTreeMap::new(),
             server_guard: None,
+            show_progress: false,
         }
     }
 }
@@ -1308,6 +1311,22 @@ fn check_assertions(resp: &HttpResponse, assertions: &[Value]) -> bool {
         let kind = a["kind"].as_str().unwrap_or("");
         if kind == "status" {
             if a["equals"].as_i64() != Some(status as i64) {
+                return false;
+            }
+            continue;
+        }
+        if kind == "body_non_empty" {
+            let want = a["equals"].as_bool().unwrap_or(true);
+            let non_empty = !resp.body.is_empty();
+            if non_empty != want {
+                return false;
+            }
+            continue;
+        }
+        if kind == "body_contains" {
+            let needle = a["equals"].as_str().unwrap_or("");
+            let body_str = String::from_utf8_lossy(&resp.body);
+            if !body_str.contains(needle) {
                 return false;
             }
             continue;
@@ -2114,6 +2133,53 @@ impl AggState {
             headroom_samples: BTreeMap::new(),
             server_telemetry_samples: Vec::new(),
         }
+    }
+
+    fn progress_line(&self, planned_dur_secs: u64, active_vus: usize) -> String {
+        let elapsed = self.run_started.elapsed().as_secs_f64().max(0.001);
+        let rps = self.actual_requests as f64 / elapsed;
+        let err_pct = if self.actual_requests > 0 {
+            (self.http_failed_requests as f64 / self.actual_requests as f64) * 100.0
+        } else {
+            0.0
+        };
+        let p95_txt = if !self.recent_latencies.is_empty() {
+            let mut v: Vec<f64> = self.recent_latencies.iter().copied().collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((v.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(v.len() - 1);
+            format!("{:.1}ms", v[idx])
+        } else {
+            "—".into()
+        };
+        let srv_suffix = self
+            .server_telemetry_samples
+            .last()
+            .map(|s| {
+                let mut parts = Vec::new();
+                if let Some(hc) = s.host_cpu_ratio {
+                    parts.push(format!("host {:.0}%", hc * 100.0));
+                }
+                if let Some(pm) = s.pod_memory_ratio {
+                    parts.push(format!("mem {:.0}%", pm * 100.0));
+                }
+                if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | {}", parts.join(" "))
+                }
+            })
+            .unwrap_or_default();
+        format!(
+            "[lc] {:>3.0}s/{}s | {:>6.1} rps | P95 {:>7} | err {:>4.1}% | vus {:>3}{srv_suffix}",
+            elapsed.min(planned_dur_secs as f64),
+            planned_dur_secs,
+            rps,
+            p95_txt,
+            err_pct,
+            active_vus
+        )
     }
 
     fn server_telemetry_summary(&self, source: &ServerTelemetrySource) -> Value {
@@ -3231,15 +3297,18 @@ pub async fn run_execution(
     let (stop_tx, mut stop_rx) = watch::channel::<Option<&'static str>>(None);
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    // Spawn independent guard + headroom sampler task
+    // Spawn independent guard + headroom sampler + optional live stderr progress task
     let guard_agg = Arc::clone(&agg);
     let guard_policy = policy.clone();
     let guard_stop_tx = stop_tx.clone();
     let guard_stop_flag = Arc::clone(&stop_flag);
+    let guard_active_vus = Arc::clone(&active_vus);
+    let guard_dur_secs = dur_secs;
     let guard_handle = tokio::spawn(async move {
         let mut sampler = HeadroomSampler::new();
         let mut last_hr_ts: Option<i64> = None;
         let mut last_srv_poll: Option<Instant> = None;
+        let mut last_prog_print: Option<Instant> = None;
         let poll_dur = Duration::from_secs_f64(guard_policy.poll_interval.clamp(0.05, 5.0));
         let mut ticker = tokio::time::interval(poll_dur);
         loop {
@@ -3294,6 +3363,24 @@ pub async fn run_execution(
                                     }
                                 }
                             }
+                        }
+                    }
+                    if guard_policy.show_progress {
+                        let prog_due = last_prog_print
+                            .map(|t| t.elapsed() >= Duration::from_millis(500))
+                            .unwrap_or(true);
+                        if prog_due {
+                            last_prog_print = Some(Instant::now());
+                            let line = {
+                                let st = guard_agg.lock().unwrap();
+                                st.progress_line(
+                                    guard_dur_secs,
+                                    guard_active_vus.load(Ordering::Relaxed),
+                                )
+                            };
+                            let mut err = std::io::stderr().lock();
+                            let _ = write!(err, "\r\x1b[2K{line}");
+                            let _ = err.flush();
                         }
                     }
                     let breach = {
@@ -3865,6 +3952,11 @@ pub async fn run_execution(
     stop_flag.store(true, Ordering::Relaxed);
     guard_handle.abort();
     let _ = guard_handle.await;
+    if policy.show_progress {
+        let mut err = std::io::stderr().lock();
+        let _ = write!(err, "\r\x1b[2K");
+        let _ = err.flush();
+    }
 
     let ended_wall = unix_secs_f64();
     let actual_dur = (started_mono.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
@@ -4124,5 +4216,34 @@ mod tests {
             .filter_map(|v| v["trace_id"].as_str())
             .collect();
         assert_eq!(unique.len(), traces.len());
+    }
+
+    #[test]
+    fn progress_line_formats_rps_latency_and_server_telemetry() {
+        use super::{AggState, HttpResponse, ServerTelemetrySample};
+        let mut agg = AggState::new(std::time::Instant::now());
+        let resp = HttpResponse {
+            status: Some(200),
+            body: Vec::new(),
+            blocked_ms: 0.0,
+            connecting_ms: 0.0,
+            tls_ms: 0.0,
+            sending_ms: 0.0,
+            waiting_ms: 12.0,
+            receiving_ms: 1.0,
+            duration_ms: 13.5,
+            error: None,
+        };
+        agg.record_http_request(1000, "probe", "GET", &resp, Some(true), None, None, None);
+        agg.server_telemetry_samples.push(ServerTelemetrySample {
+            ts: 1000,
+            host_cpu_ratio: Some(0.62),
+            pod_memory_ratio: Some(0.48),
+            ..Default::default()
+        });
+        let line = agg.progress_line(30, 5);
+        assert!(line.contains("[lc]"));
+        assert!(line.contains("P95  13.5ms"));
+        assert!(line.contains("host 62% mem 48%"));
     }
 }
