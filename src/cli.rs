@@ -11,8 +11,9 @@ use crate::discover::{
 };
 use crate::engine::{
     apply_shard_to_execution, collect_runtime_params, load_execution_plan,
-    load_execution_plan_with_guard_mode, required_env_headers, run_execution,
-    validate_runtime_param, RunPolicy, ServerBackpressureGuard, ServerTelemetrySource,
+    load_execution_plan_for_shard, load_execution_plan_with_guard_mode, required_env_headers,
+    run_execution, validate_runtime_param, RunPolicy, ServerBackpressureGuard,
+    ServerTelemetrySource,
 };
 use crate::i18n::{resolve_lang, Lang};
 use crate::merge::{merge_shards, parse_shard_spec, validate_run_group, ShardSpec};
@@ -1087,11 +1088,12 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
     if args.run_group.is_some() && args.shard.is_none() {
         return cli_err("--run-group requires --shard INDEX/TOTAL");
     }
-    let mut execution = match load_execution_plan(
+    let mut execution = match load_execution_plan_for_shard(
         &args.plan,
         &args.scenario,
         &args.base_url,
         args.allow_remote_host.as_deref(),
+        args.shard,
     ) {
         Ok(v) => v,
         Err(_) => {

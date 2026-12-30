@@ -1199,13 +1199,7 @@ where
         let step = args.step_seconds.unwrap_or(15);
         let end = (now / step) * step;
         let span = ((minutes * 60) / step * step).max(step);
-        let rw = if step <= 10 {
-            "1m"
-        } else if minutes <= 5 {
-            "2m"
-        } else {
-            "3m"
-        };
+        let rw = if minutes <= 5 { "150s" } else { "3m" };
         (end - span, end, step, rw)
     } else {
         let days = args.days.unwrap_or(1);

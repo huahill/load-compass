@@ -14,6 +14,12 @@ This file records notable changes to LoadCompass. It follows
 
 - Switched release artifacts to standard compressed archives (`lc-linux-x86_64.tar.gz`, `lc-linux-arm64.tar.gz`, `lc-macos-x86_64.tar.gz`, `lc-macos-arm64.tar.gz`, `lc-windows-x86_64.zip` bundling `LICENSE` and `README.md`) and changed `[profile.release]` from `opt-level = "z"` to `opt-level = 3` for higher throughput and cleaner antivirus compatibility.
 
+### Fixed
+
+- Used a `150s` jitter-safe minimum PromQL `rate()` window for short-range `lc collect --minutes` and live `lc discover` telemetry queries so clusters with 30–60 s cAdvisor/node scrape intervals no longer return empty or single-tick-gapped CPU/throttling series at `--step-seconds 10..15`.
+- Added baseline `requests_per_sec` and `active_connections` signals to the built-in `nginx-ingress` gateway profile so healthy NGINX Ingress controllers with zero `5xx`/`429` counters are still discovered and summarized in `gateway_engines`.
+- Validated remote authorized rate/concurrency/request caps against each shard's effective slice when running `lc run --shard i/N --allow-remote-host`, while preserving the unsharded remote caps and total hard ceilings.
+
 ### Added
 
 - Progressive de-mocking & shadow-traffic L3 playbook and cross-service retry-storm attribution (`M5.2`): added per-hop timeout (`timeout`/`504`) and backpressure (`backpressure`/`429`/`503`) tracking plus dedicated `CHAIN_RETRY_STORM` diagnosis hypotheses in EN/ZH, along with environment-agnostic synthetic fixtures and playbooks under `examples/l3-progressive-democking/` (`l3-shadow-routing.example.json`, `retry-storm-synthetic/`, `README.md`, `README.zh-CN.md`) and updated `docs/` and `skills/load-compass/references/l2-l3-playbook.md`.

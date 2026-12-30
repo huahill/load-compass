@@ -132,6 +132,41 @@ pub fn load_execution_plan_with_guard_mode(
     allow_remote_host: Option<&str>,
     allow_guarded_discovery_ceiling: bool,
 ) -> Result<Value> {
+    load_execution_plan_with_options(
+        path,
+        scenario_name,
+        base_url,
+        allow_remote_host,
+        allow_guarded_discovery_ceiling,
+        None,
+    )
+}
+
+pub fn load_execution_plan_for_shard(
+    path: &Path,
+    scenario_name: &str,
+    base_url: &str,
+    allow_remote_host: Option<&str>,
+    shard: Option<ShardSpec>,
+) -> Result<Value> {
+    load_execution_plan_with_options(
+        path,
+        scenario_name,
+        base_url,
+        allow_remote_host,
+        false,
+        shard,
+    )
+}
+
+fn load_execution_plan_with_options(
+    path: &Path,
+    scenario_name: &str,
+    base_url: &str,
+    allow_remote_host: Option<&str>,
+    allow_guarded_discovery_ceiling: bool,
+    shard: Option<ShardSpec>,
+) -> Result<Value> {
     let text = fs::read_to_string(path)
         .map_err(|_| ExecutionInputError("unable to read local execution plan".into()))?;
     let document: Value = serde_json::from_str(&text)
@@ -302,7 +337,21 @@ pub fn load_execution_plan_with_guard_mode(
                 REMOTE_MAX_TOTAL_REQUESTS,
             )
         };
-        if ips > r_rate || dur > r_dur || conc > r_conc || max_tot > r_tot || req_cnt > r_tot {
+        let (eff_ips, eff_conc, eff_max_tot, eff_req_cnt) = match shard {
+            Some(s) => (
+                partition_share(ips.max(0) as u64, s) as i64,
+                partition_share(conc.max(0) as u64, s).max(1) as i64,
+                partition_share(max_tot.max(0) as u64, s) as i64,
+                partition_share(req_cnt.max(0) as u64, s) as i64,
+            ),
+            None => (ips, conc, max_tot, req_cnt),
+        };
+        if eff_ips > r_rate
+            || dur > r_dur
+            || eff_conc > r_conc
+            || eff_max_tot > r_tot
+            || eff_req_cnt > r_tot
+        {
             return fail("execution plan exceeds remote authorized hard limit");
         }
     }
@@ -780,7 +829,7 @@ pub async fn poll_server_telemetry(
         .map(|c| format!(",cluster=\"{c}\""))
         .unwrap_or_default();
     let host_expr = format!(
-        "max(1 - avg by(instance)(rate(node_cpu_seconds_total{{mode=\"idle\"{cluster_sel}}}[1m])))"
+        "max(1 - avg by(instance)(rate(node_cpu_seconds_total{{mode=\"idle\"{cluster_sel}}}[150s])))"
     );
 
     let mut pod_labels = Vec::new();
@@ -800,7 +849,7 @@ pub async fn poll_server_telemetry(
     let pod_mem_ratio_expr = format!(
         "max(sum by(pod)(container_memory_working_set_bytes{{{pod_sel}}}) / sum by(pod)(kube_pod_container_resource_limits{{{pod_sel},resource=\"memory\"}}))"
     );
-    let pod_cpu_expr = format!("sum(rate(container_cpu_usage_seconds_total{{{pod_sel}}}[1m]))");
+    let pod_cpu_expr = format!("sum(rate(container_cpu_usage_seconds_total{{{pod_sel}}}[150s]))");
     let pod_mem_mib_expr =
         format!("sum(container_memory_working_set_bytes{{{pod_sel}}}) / 1048576");
 
@@ -4928,5 +4977,75 @@ mod tests {
         assert!(line.contains("[lc]"));
         assert!(line.contains("P95  13.5ms"));
         assert!(line.contains("host 62% mem 48%"));
+    }
+
+    #[test]
+    fn remote_sharded_plan_validates_per_shard_slice_against_remote_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "lc-shard-remote-cap-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = serde_json::json!({
+            "schema": 1,
+            "target": {"service": "api", "environment": "staging-lab", "revision": "v1"},
+            "load": {
+                "iterations_per_second": 120,
+                "duration_seconds": 60,
+                "max_total_requests": 12000,
+                "max_concurrency": 120,
+                "retries": 0,
+                "redirects": 0
+            },
+            "scenarios": [{
+                "name": "read-heavy",
+                "steps": [{
+                    "name": "get-items",
+                    "method": "GET",
+                    "path": "/items",
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "body_non_empty", "equals": true}
+                    ]
+                }]
+            }]
+        });
+        let reviewed = crate::planning::review_plan(&spec).unwrap();
+        assert_eq!(reviewed["status"], "ready");
+        let plan_path = dir.join("plan.json");
+        std::fs::write(&plan_path, serde_json::to_string_pretty(&reviewed).unwrap()).unwrap();
+
+        // Unsharded remote run at 120 rps exceeds REMOTE_MAX_RATE (50).
+        assert!(super::load_execution_plan_for_shard(
+            &plan_path,
+            "read-heavy",
+            "https://staging.example.test",
+            Some("staging.example.test"),
+            None,
+        )
+        .is_err());
+
+        // 3 shards -> 40 rps / 40 conc / 2400 reqs per shard: allowed!
+        assert!(super::load_execution_plan_for_shard(
+            &plan_path,
+            "read-heavy",
+            "https://staging.example.test",
+            Some("staging.example.test"),
+            Some(super::ShardSpec { index: 1, total: 3 }),
+        )
+        .is_ok());
+
+        // 2 shards -> 60 rps per shard > REMOTE_MAX_RATE (50): rejected!
+        assert!(super::load_execution_plan_for_shard(
+            &plan_path,
+            "read-heavy",
+            "https://staging.example.test",
+            Some("staging.example.test"),
+            Some(super::ShardSpec { index: 1, total: 2 }),
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

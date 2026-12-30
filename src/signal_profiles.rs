@@ -568,11 +568,32 @@ pub fn builtin_signal_profiles() -> Vec<SignalProfile> {
             deployment_hints: vec!["nginx".into(), "ingress".into(), "gateway".into()],
             detect_metrics: vec![
                 "nginx_ingress_controller_requests".into(),
+                "nginx_ingress_controller_nginx_process_connections".into(),
                 "nginx_ingress_controller_upstream_response_duration_seconds_sum".into(),
             ],
             advice: "Inspect NGINX Ingress/gateway 5xx upstream errors, 429 rate-limit rejections, keep-alive pools, and upstream timeouts.".into(),
             typical_knobs: "upstream-keepalive-connections, limit-rps/burst, proxy-connect/read-timeout, and gateway worker_connections".into(),
             signals: vec![
+                SignalSpec {
+                    name: "requests_per_sec".into(),
+                    label: "requests/s".into(),
+                    unit: "/s".into(),
+                    promql: "sum(rate(nginx_ingress_controller_requests{{{scope}}}[{{rate_window}}]){{member_filter}})".into(),
+                    required_metrics: vec!["nginx_ingress_controller_requests".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: None,
+                    clamp01: false,
+                },
+                SignalSpec {
+                    name: "active_connections".into(),
+                    label: "active connections".into(),
+                    unit: "conns".into(),
+                    promql: "sum(nginx_ingress_controller_nginx_process_connections{{{scope}},state=\"active\"}{{member_filter}})".into(),
+                    required_metrics: vec!["nginx_ingress_controller_nginx_process_connections".into()],
+                    aggregation: SignalAggregation::Peak,
+                    threshold: None,
+                    clamp01: false,
+                },
                 SignalSpec {
                     name: "upstream_5xx_ratio".into(),
                     label: "5xx error ratio".into(),
@@ -1545,5 +1566,51 @@ mod tests {
         }]);
         let idle_sum = summarize_signal_profiles(Some(&idle_mc), 1000, 15, 1000, 1015);
         assert_eq!(idle_sum[0]["degraded"], false);
+    }
+
+    #[test]
+    fn healthy_nginx_ingress_emits_baseline_signals_without_errors() {
+        let profiles = builtin_signal_profiles();
+        let discovered: HashSet<String> = [
+            "nginx_ingress_controller_requests".to_string(),
+            "nginx_ingress_controller_nginx_process_connections".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let safe_range = |expr: &str| -> Vec<Value> {
+            if expr.contains("status=~\"5..\"") || expr.contains("status=\"429\"") {
+                Vec::new()
+            } else if expr.contains("nginx_ingress_controller_requests") {
+                vec![json!({"values": [[1000, "125.5"], [1010, "130.0"]]})]
+            } else if expr.contains("nginx_ingress_controller_nginx_process_connections") {
+                vec![json!({"values": [[1000, "18"], [1010, "20"]]})]
+            } else {
+                Vec::new()
+            }
+        };
+        let gw = collect_profiles_of_kind(
+            SignalKind::Gateway,
+            &profiles,
+            &safe_range,
+            &discovered,
+            "default",
+            "ingress-nginx-controller",
+            "namespace=\"default\"",
+            "",
+            "2m",
+            1000,
+            1010,
+            10,
+        );
+        assert_eq!(gw.len(), 1);
+        assert_eq!(gw[0]["engine"], "nginx-ingress");
+        let names: Vec<&str> = gw[0]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(names.contains(&"requests_per_sec"));
+        assert!(names.contains(&"active_connections"));
     }
 }
