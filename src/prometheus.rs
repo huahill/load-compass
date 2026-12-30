@@ -175,7 +175,7 @@ where
         .collect()
 }
 
-fn discover<F>(args: &CollectArgs, get: &F) -> Result<String>
+pub fn discover_proxy_base<F>(args: &CollectArgs, get: &F) -> Result<String>
 where
     F: Fn(&CollectArgs, &str, &str) -> Result<Value>,
 {
@@ -256,9 +256,14 @@ where
         "unable to uniquely identify Prometheus HTTP 9090 service; check --prom-namespace and --prom-service",
     )?;
     let chosen = resolved.into_iter().next().unwrap();
-    Ok(format!(
-        "{path}/http:{chosen}:9090/proxy/api/v1/query_range?"
-    ))
+    Ok(format!("{path}/http:{chosen}:9090/proxy/api/v1"))
+}
+
+fn discover<F>(args: &CollectArgs, get: &F) -> Result<String>
+where
+    F: Fn(&CollectArgs, &str, &str) -> Result<Value>,
+{
+    Ok(format!("{}/query_range?", discover_proxy_base(args, get)?))
 }
 
 fn is_non_prometheus_server_service(lower_name: &str) -> bool {

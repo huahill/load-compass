@@ -37,6 +37,12 @@ const L2_REMOTE_MAX_RATE: i64 = 20;
 const L2_REMOTE_MAX_DURATION: i64 = 300;
 const L2_REMOTE_MAX_CONCURRENCY: i64 = 100;
 const L2_REMOTE_MAX_TOTAL_REQUESTS: i64 = 2_000;
+pub const DISCOVER_REMOTE_MAX_RATE: i64 = 500;
+pub const DISCOVER_REMOTE_MAX_CONCURRENCY: i64 = 256;
+pub const DISCOVER_REMOTE_MAX_TOTAL_REQUESTS: i64 = 300_000;
+pub const DISCOVER_L2_REMOTE_MAX_RATE: i64 = 100;
+pub const DISCOVER_L2_REMOTE_MAX_CONCURRENCY: i64 = 200;
+pub const DISCOVER_L2_REMOTE_MAX_TOTAL_REQUESTS: i64 = 60_000;
 const BLOCKED_PROD_TOKENS: [&str; 4] = ["prod", "production", "prd", "live"];
 
 #[derive(Debug, Clone)]
@@ -113,6 +119,16 @@ pub fn load_execution_plan(
     scenario_name: &str,
     base_url: &str,
     allow_remote_host: Option<&str>,
+) -> Result<Value> {
+    load_execution_plan_with_guard_mode(path, scenario_name, base_url, allow_remote_host, false)
+}
+
+pub fn load_execution_plan_with_guard_mode(
+    path: &Path,
+    scenario_name: &str,
+    base_url: &str,
+    allow_remote_host: Option<&str>,
+    allow_guarded_discovery_ceiling: bool,
 ) -> Result<Value> {
     let text = fs::read_to_string(path)
         .map_err(|_| ExecutionInputError("unable to read local execution plan".into()))?;
@@ -245,7 +261,23 @@ pub fn load_execution_plan(
     let (base, scope) = validated_base_url(base_url, allow_remote_host)?;
     if scope == "remote_authorized" {
         ensure_non_prod_env(reviewed["target"]["environment"].as_str().unwrap_or(""))?;
-        let (r_rate, r_dur, r_conc, r_tot) = if is_write_lvl {
+        let (r_rate, r_dur, r_conc, r_tot) = if allow_guarded_discovery_ceiling {
+            if is_write_lvl {
+                (
+                    DISCOVER_L2_REMOTE_MAX_RATE,
+                    L2_REMOTE_MAX_DURATION,
+                    DISCOVER_L2_REMOTE_MAX_CONCURRENCY,
+                    DISCOVER_L2_REMOTE_MAX_TOTAL_REQUESTS,
+                )
+            } else {
+                (
+                    DISCOVER_REMOTE_MAX_RATE,
+                    REMOTE_MAX_DURATION,
+                    DISCOVER_REMOTE_MAX_CONCURRENCY,
+                    DISCOVER_REMOTE_MAX_TOTAL_REQUESTS,
+                )
+            }
+        } else if is_write_lvl {
             (
                 L2_REMOTE_MAX_RATE,
                 L2_REMOTE_MAX_DURATION,
@@ -380,6 +412,239 @@ fn pick_weighted_step(
 }
 
 #[derive(Debug, Clone)]
+pub enum ServerTelemetrySource {
+    DirectPrometheus {
+        base_url: String,
+        namespace: Option<String>,
+        container: Option<String>,
+        cluster: Option<String>,
+        cpu_limit_cores: Option<f64>,
+        memory_limit_mib: Option<f64>,
+        replicas: Option<i64>,
+    },
+    KubePrometheus {
+        args: Box<crate::cluster::CollectArgs>,
+        proxy_base: String,
+        container: String,
+        cpu_limit_cores: Option<f64>,
+        memory_limit_mib: Option<f64>,
+        replicas: Option<i64>,
+    },
+}
+
+impl ServerTelemetrySource {
+    pub fn source_label(&self) -> &'static str {
+        match self {
+            Self::DirectPrometheus { .. } => "prometheus-direct",
+            Self::KubePrometheus { .. } => "prometheus-kube-proxy",
+        }
+    }
+
+    pub fn metadata_json(&self) -> Value {
+        let (cpu_lim, mem_lim, reps) = match self {
+            Self::DirectPrometheus {
+                cpu_limit_cores,
+                memory_limit_mib,
+                replicas,
+                ..
+            }
+            | Self::KubePrometheus {
+                cpu_limit_cores,
+                memory_limit_mib,
+                replicas,
+                ..
+            } => (*cpu_limit_cores, *memory_limit_mib, *replicas),
+        };
+        json!({
+            "source": self.source_label(),
+            "replicas": reps,
+            "limits_per_replica": {
+                "cpu": cpu_lim,
+                "memory": mem_lim,
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerTelemetrySample {
+    pub ts: i64,
+    pub host_cpu_ratio: Option<f64>,
+    pub pod_cpu_cores: Option<f64>,
+    pub pod_cpu_ratio: Option<f64>,
+    pub pod_memory_mib: Option<f64>,
+    pub pod_memory_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerBackpressureGuard {
+    pub max_host_cpu_ratio: Option<f64>,
+    pub max_pod_memory_ratio: Option<f64>,
+    pub poll_interval_seconds: f64,
+    pub source: ServerTelemetrySource,
+}
+
+fn parse_prom_instant_max(body: &Value) -> Option<f64> {
+    if body.get("status").and_then(|v| v.as_str()) != Some("success") {
+        return None;
+    }
+    let results = body
+        .get("data")
+        .and_then(|d| d.get("result"))
+        .and_then(|v| v.as_array())?;
+    let mut max_val: Option<f64> = None;
+    for item in results {
+        let raw = item
+            .get("value")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.get(1));
+        let parsed = raw.and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        });
+        if let Some(n) = parsed {
+            if n.is_finite() {
+                max_val = Some(max_val.map_or(n, |cur| cur.max(n)));
+            }
+        }
+    }
+    max_val
+}
+
+async fn query_prom_instant_scalar(source: &ServerTelemetrySource, expr: &str) -> Option<f64> {
+    let qs = form_urlencoded::Serializer::new(String::new())
+        .append_pair("query", expr)
+        .finish();
+    match source {
+        ServerTelemetrySource::DirectPrometheus { base_url, .. } => {
+            let url = format!("{}/api/v1/query?{qs}", base_url.trim_end_matches('/'));
+            let resp = send_timed_http("GET", &url, &[], None, Duration::from_secs(5)).await;
+            if resp.status != Some(200) {
+                return None;
+            }
+            let body: Value = serde_json::from_slice(&resp.body).ok()?;
+            parse_prom_instant_max(&body)
+        }
+        ServerTelemetrySource::KubePrometheus {
+            args, proxy_base, ..
+        } => {
+            let args_cl = (**args).clone();
+            let path = format!("{proxy_base}/query?{qs}");
+            let body = tokio::task::spawn_blocking(move || {
+                crate::cluster::kubectl_get_raw(&args_cl, &path, "Prometheus instant guard")
+            })
+            .await
+            .ok()?
+            .ok()?;
+            parse_prom_instant_max(&body)
+        }
+    }
+}
+
+pub async fn poll_server_telemetry(
+    source: &ServerTelemetrySource,
+) -> Option<ServerTelemetrySample> {
+    let (ns, ctr, cluster, cpu_lim, mem_lim, replicas) = match source {
+        ServerTelemetrySource::DirectPrometheus {
+            namespace,
+            container,
+            cluster,
+            cpu_limit_cores,
+            memory_limit_mib,
+            replicas,
+            ..
+        } => (
+            namespace.as_deref(),
+            container.as_deref(),
+            cluster.as_deref(),
+            *cpu_limit_cores,
+            *memory_limit_mib,
+            *replicas,
+        ),
+        ServerTelemetrySource::KubePrometheus {
+            args,
+            container,
+            cpu_limit_cores,
+            memory_limit_mib,
+            replicas,
+            ..
+        } => (
+            Some(args.namespace.as_str()),
+            Some(container.as_str()),
+            args.cluster.as_deref(),
+            *cpu_limit_cores,
+            *memory_limit_mib,
+            *replicas,
+        ),
+    };
+
+    let cluster_sel = cluster
+        .map(|c| format!(",cluster=\"{c}\""))
+        .unwrap_or_default();
+    let host_expr = format!(
+        "max(1 - avg by(instance)(rate(node_cpu_seconds_total{{mode=\"idle\"{cluster_sel}}}[1m])))"
+    );
+
+    let mut pod_labels = Vec::new();
+    if let Some(n) = ns {
+        pod_labels.push(format!("namespace=\"{n}\""));
+    }
+    if let Some(c) = ctr {
+        pod_labels.push(format!("container=\"{c}\""));
+    } else {
+        pod_labels.push("container!=\"\",container!=\"POD\"".into());
+    }
+    if let Some(cl) = cluster {
+        pod_labels.push(format!("cluster=\"{cl}\""));
+    }
+    let pod_sel = pod_labels.join(",");
+
+    let pod_mem_ratio_expr = format!(
+        "max(sum by(pod)(container_memory_working_set_bytes{{{pod_sel}}}) / sum by(pod)(kube_pod_container_resource_limits{{{pod_sel},resource=\"memory\"}}))"
+    );
+    let pod_cpu_expr = format!("sum(rate(container_cpu_usage_seconds_total{{{pod_sel}}}[1m]))");
+    let pod_mem_mib_expr =
+        format!("sum(container_memory_working_set_bytes{{{pod_sel}}}) / 1048576");
+
+    let (host_cpu_ratio, mut pod_memory_ratio, pod_cpu_cores, pod_memory_mib) = tokio::join!(
+        query_prom_instant_scalar(source, &host_expr),
+        query_prom_instant_scalar(source, &pod_mem_ratio_expr),
+        query_prom_instant_scalar(source, &pod_cpu_expr),
+        query_prom_instant_scalar(source, &pod_mem_mib_expr),
+    );
+
+    let rep_count = replicas.unwrap_or(1).max(1) as f64;
+    if pod_memory_ratio.is_none() {
+        if let (Some(mib), Some(lim_mib)) = (pod_memory_mib, mem_lim) {
+            if lim_mib > 0.0 {
+                pod_memory_ratio = Some((mib / (lim_mib * rep_count)).clamp(0.0, 2.0));
+            }
+        }
+    }
+    let pod_cpu_ratio = match (pod_cpu_cores, cpu_lim) {
+        (Some(cores), Some(lim)) if lim > 0.0 => Some((cores / (lim * rep_count)).clamp(0.0, 4.0)),
+        _ => None,
+    };
+
+    if host_cpu_ratio.is_none()
+        && pod_memory_ratio.is_none()
+        && pod_cpu_cores.is_none()
+        && pod_memory_mib.is_none()
+    {
+        return None;
+    }
+
+    Some(ServerTelemetrySample {
+        ts: unix_secs_i64(),
+        host_cpu_ratio: host_cpu_ratio.map(|v| (v.clamp(0.0, 1.0) * 10000.0).round() / 10000.0),
+        pod_cpu_cores: pod_cpu_cores.map(|v| (v.max(0.0) * 10000.0).round() / 10000.0),
+        pod_cpu_ratio: pod_cpu_ratio.map(|v| (v * 10000.0).round() / 10000.0),
+        pod_memory_mib: pod_memory_mib.map(|v| (v.max(0.0) * 100.0).round() / 100.0),
+        pod_memory_ratio: pod_memory_ratio.map(|v| (v.max(0.0) * 10000.0).round() / 10000.0),
+    })
+}
+
+#[derive(Debug, Clone)]
 pub struct RunPolicy {
     pub max_error_rate: Option<f64>,
     pub max_stale_seconds: Option<f64>,
@@ -391,6 +656,7 @@ pub struct RunPolicy {
     pub keep_alive: bool,
     pub trace_w3c: bool,
     pub runtime_params: BTreeMap<String, String>,
+    pub server_guard: Option<ServerBackpressureGuard>,
 }
 
 impl Default for RunPolicy {
@@ -406,6 +672,7 @@ impl Default for RunPolicy {
             keep_alive: true,
             trace_w3c: true,
             runtime_params: BTreeMap::new(),
+            server_guard: None,
         }
     }
 }
@@ -1755,6 +2022,7 @@ struct AggState {
     last_http_event: Instant,
     headroom_source: String,
     headroom_samples: BTreeMap<i64, Value>,
+    server_telemetry_samples: Vec<ServerTelemetrySample>,
 }
 
 impl AggState {
@@ -1793,7 +2061,25 @@ impl AggState {
             last_http_event: now,
             headroom_source: "unavailable".into(),
             headroom_samples: BTreeMap::new(),
+            server_telemetry_samples: Vec::new(),
         }
+    }
+
+    fn server_telemetry_summary(&self, source: &ServerTelemetrySource) -> Value {
+        let max_opt = |f: fn(&ServerTelemetrySample) -> Option<f64>| -> Option<f64> {
+            self.server_telemetry_samples
+                .iter()
+                .filter_map(f)
+                .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.max(x))))
+        };
+        let mut out = source.metadata_json();
+        out["samples_count"] = json!(self.server_telemetry_samples.len());
+        out["peak_host_cpu_ratio"] = json!(max_opt(|s| s.host_cpu_ratio));
+        out["peak_pod_cpu_cores"] = json!(max_opt(|s| s.pod_cpu_cores));
+        out["peak_pod_cpu_ratio"] = json!(max_opt(|s| s.pod_cpu_ratio));
+        out["peak_pod_memory_mib"] = json!(max_opt(|s| s.pod_memory_mib));
+        out["peak_pod_memory_ratio"] = json!(max_opt(|s| s.pod_memory_ratio));
+        out
     }
 
     fn record_vu(&mut self, ts: i64, vus: usize) {
@@ -2578,7 +2864,7 @@ pub async fn run_execution(
     if !policy.runtime_params.is_empty() {
         descriptor["runtime_params"] = json!(policy.runtime_params);
     }
-    descriptor["monitoring"] = json!({
+    let mut monitoring = json!({
         "max_error_rate": policy.max_error_rate,
         "max_stale_seconds": policy.max_stale_seconds,
         "max_p95_latency_ms": policy.max_p95_latency_ms,
@@ -2586,6 +2872,12 @@ pub async fn run_execution(
         "stop_file": policy.stop_file.is_some(),
         "poll_interval": policy.poll_interval,
     });
+    if let Some(ref sg) = policy.server_guard {
+        monitoring["max_host_cpu_ratio"] = json!(sg.max_host_cpu_ratio);
+        monitoring["max_pod_memory_ratio"] = json!(sg.max_pod_memory_ratio);
+        monitoring["telemetry_source"] = json!(sg.source.source_label());
+    }
+    descriptor["monitoring"] = monitoring;
     descriptor["window"] = Value::Null;
     descriptor["metrics_file"] = Value::Null;
     descriptor["summary"] = Value::Null;
@@ -2729,6 +3021,7 @@ pub async fn run_execution(
     let guard_handle = tokio::spawn(async move {
         let mut sampler = HeadroomSampler::new();
         let mut last_hr_ts: Option<i64> = None;
+        let mut last_srv_poll: Option<Instant> = None;
         let poll_dur = Duration::from_secs_f64(guard_policy.poll_interval.clamp(0.05, 5.0));
         let mut ticker = tokio::time::interval(poll_dur);
         loop {
@@ -2750,6 +3043,39 @@ pub async fn run_execution(
                         if sf.exists() {
                             let _ = guard_stop_tx.send(Some("stop_file"));
                             break;
+                        }
+                    }
+                    if let Some(ref sg) = guard_policy.server_guard {
+                        let srv_interval = Duration::from_secs_f64(
+                            sg.poll_interval_seconds.clamp(0.15, 15.0),
+                        );
+                        let due = last_srv_poll
+                            .map(|t| t.elapsed() >= srv_interval)
+                            .unwrap_or(true);
+                        if due {
+                            last_srv_poll = Some(Instant::now());
+                            if let Some(sample) = poll_server_telemetry(&sg.source).await {
+                                {
+                                    let mut st = guard_agg.lock().unwrap();
+                                    st.server_telemetry_samples.push(sample.clone());
+                                }
+                                if let (Some(max_host), Some(obs)) =
+                                    (sg.max_host_cpu_ratio, sample.host_cpu_ratio)
+                                {
+                                    if obs >= max_host {
+                                        let _ = guard_stop_tx.send(Some("host_cpu_guard"));
+                                        break;
+                                    }
+                                }
+                                if let (Some(max_mem), Some(obs)) =
+                                    (sg.max_pod_memory_ratio, sample.pod_memory_ratio)
+                                {
+                                    if obs >= max_mem {
+                                        let _ = guard_stop_tx.send(Some("pod_memory_guard"));
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     let breach = {
@@ -2917,10 +3243,18 @@ pub async fn run_execution(
             .map(|d| d.to_rfc3339())
             .unwrap_or_default();
 
-    let (summary, buckets, headroom) = {
+    let (summary, buckets, headroom, server_telemetry) = {
         let st = agg.lock().unwrap();
-        st.snapshot()
+        let (s, b, h) = st.snapshot();
+        let srv = policy
+            .server_guard
+            .as_ref()
+            .map(|sg| st.server_telemetry_summary(&sg.source));
+        (s, b, h, srv)
     };
+    if let Some(srv_doc) = server_telemetry {
+        descriptor["server_telemetry"] = srv_doc;
+    }
 
     // L3 trace collection (after drain, before cleanup!)
     if is_l3 {

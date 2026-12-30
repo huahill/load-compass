@@ -493,6 +493,34 @@ pub fn collect(args: &CollectArgs) -> Result<(Value, RawData)> {
     collect_with(args, kubectl_get_raw)
 }
 
+#[derive(Debug, Clone)]
+pub struct WorkloadMetadata {
+    pub deployment: String,
+    pub container: String,
+    pub replicas: i64,
+    pub cpu_limit_cores: Option<f64>,
+    pub memory_limit_mib: Option<f64>,
+}
+
+pub fn resolve_workload_metadata_with<F>(args: &CollectArgs, get: F) -> Result<WorkloadMetadata>
+where
+    F: Fn(&CollectArgs, &str, &str) -> Result<Value>,
+{
+    preflight(args)?;
+    let (cfg, current, _dep) = workload(args, &get)?;
+    Ok(WorkloadMetadata {
+        deployment: cfg["service"].as_str().unwrap_or("").to_string(),
+        container: cfg["container"].as_str().unwrap_or("").to_string(),
+        replicas: current["desired"].as_i64().unwrap_or(1).max(1),
+        cpu_limit_cores: current["limits"]["cpu"].as_f64(),
+        memory_limit_mib: current["limits"]["memory"].as_f64(),
+    })
+}
+
+pub fn resolve_workload_metadata(args: &CollectArgs) -> Result<WorkloadMetadata> {
+    resolve_workload_metadata_with(args, kubectl_get_raw)
+}
+
 pub(crate) fn is_known_sidecar_container(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(

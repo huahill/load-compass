@@ -5,9 +5,14 @@ use crate::diagnosis::{
     diagnose_run_with_options, diagnosis_markdown_lang, parse_dep_service_spec, DepServiceSpec,
     DiagnoseOptions,
 };
+use crate::discover::{
+    discovery_markdown_lang, parse_rates_csv, run_discovery, validate_discover_limits,
+    validate_telemetry_url, DiscoverConfig,
+};
 use crate::engine::{
-    collect_runtime_params, load_execution_plan, required_env_headers, run_execution,
-    validate_runtime_param, RunPolicy,
+    collect_runtime_params, load_execution_plan, load_execution_plan_with_guard_mode,
+    required_env_headers, run_execution, validate_runtime_param, RunPolicy,
+    ServerBackpressureGuard, ServerTelemetrySource,
 };
 use crate::i18n::{resolve_lang, Lang};
 use crate::observations::{
@@ -176,6 +181,99 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Execute stepped ceiling discovery with client + live server/node backpressure guards
+    Discover {
+        /// Reviewed L1/L2/L3 plan.json
+        #[arg(long)]
+        plan: PathBuf,
+        /// Scenario name to step
+        #[arg(long)]
+        scenario: String,
+        /// Target origin URL (loopback only by default)
+        #[arg(long = "base-url")]
+        base_url: String,
+        /// Explicitly authorized non-production host (must exactly match --base-url host; requires stop guards)
+        #[arg(long = "allow-remote-host")]
+        allow_remote_host: Option<String>,
+        /// Comma-separated strictly ascending arrival rates in iterations/sec (e.g. 50,100,160,220)
+        #[arg(long)]
+        rates: String,
+        /// Optional per-tier duration override in seconds (1-600)
+        #[arg(long = "step-duration")]
+        step_duration: Option<i64>,
+        /// Optional per-tier max concurrency override (1-1000)
+        #[arg(long = "max-concurrency")]
+        max_concurrency: Option<i64>,
+        /// Cooldown duration between tiers in seconds (default: 2.0)
+        #[arg(long = "cooldown-seconds", default_value_t = 2.0, value_parser = parse_non_negative_seconds)]
+        cooldown_seconds: f64,
+        /// Validate stepped schedule and guards without sending traffic
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Stop early when cumulative HTTP failure ratio exceeds this threshold (0..1)
+        #[arg(long = "max-error-rate", value_parser = parse_guard_rate)]
+        max_error_rate: Option<f64>,
+        /// Stop early when no HTTP metrics arrive for this many seconds
+        #[arg(long = "max-stale-seconds", value_parser = parse_guard_seconds)]
+        max_stale_seconds: Option<f64>,
+        /// Stop early when recent P95 latency (min 20 samples) exceeds this millisecond threshold
+        #[arg(long = "max-p95-latency-ms", value_parser = parse_guard_seconds)]
+        max_p95_latency_ms: Option<f64>,
+        /// Stop early when L2/L3 async terminal failure ratio exceeds this threshold (0..1)
+        #[arg(long = "max-terminal-failure-rate", value_parser = parse_guard_rate)]
+        max_terminal_failure_rate: Option<f64>,
+        /// Live server backpressure guard: stop early when host node CPU utilization reaches this ratio (0..1, e.g. 0.85)
+        #[arg(long = "max-host-cpu-ratio", value_parser = parse_guard_rate)]
+        max_host_cpu_ratio: Option<f64>,
+        /// Live server backpressure guard: stop early when target Pod memory ratio reaches this ratio (0..1, e.g. 0.80)
+        #[arg(long = "max-pod-memory-ratio", value_parser = parse_guard_rate)]
+        max_pod_memory_ratio: Option<f64>,
+        /// Direct Prometheus HTTP/HTTPS origin for live backpressure telemetry (alternative to --kubeconfig)
+        #[arg(long = "telemetry-url", value_parser = validate_telemetry_url)]
+        telemetry_url: Option<String>,
+        /// Trusted kubeconfig file path for read-only Prometheus live backpressure telemetry via K8s Service Proxy
+        #[arg(long)]
+        kubeconfig: Option<PathBuf>,
+        /// Optional kubeconfig context name
+        #[arg(long)]
+        context: Option<String>,
+        /// Target Kubernetes namespace (for live Pod/node telemetry)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Target Deployment name (optional if unique in namespace)
+        #[arg(long)]
+        deployment: Option<String>,
+        /// Target container name (optional if auto-filterable)
+        #[arg(long)]
+        container: Option<String>,
+        /// Namespace hosting Prometheus Service
+        #[arg(long = "prom-namespace")]
+        prom_namespace: Option<String>,
+        /// Explicit Prometheus Service name
+        #[arg(long = "prom-service")]
+        prom_service: Option<String>,
+        /// Cluster label filter for multi-cluster Prometheus
+        #[arg(long)]
+        cluster: Option<String>,
+        /// Stop early when this local file exists
+        #[arg(long = "stop-file")]
+        stop_file: Option<PathBuf>,
+        /// Guard polling interval in seconds (default: 1.0)
+        #[arg(long = "poll-interval", default_value_t = 1.0, value_parser = parse_guard_seconds)]
+        poll_interval: f64,
+        /// Disable HTTP/1.1 Keep-Alive connection pooling
+        #[arg(long = "no-keepalive")]
+        no_keepalive: bool,
+        /// Disable automatic W3C traceparent header injection
+        #[arg(long = "no-trace-w3c")]
+        no_trace_w3c: bool,
+        /// Optional sanitized experiment parameters (repeatable KEY=VALUE)
+        #[arg(long = "param", value_parser = validate_runtime_param)]
+        params: Vec<(String, String)>,
+        /// New output directory (refuses existing paths)
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Read-only distributed trace collection from Tempo, Jaeger, or Zipkin for slow requests
     Traces {
         /// Execution artifact execution.json containing W3C slow_traces
@@ -290,6 +388,16 @@ fn parse_guard_seconds(s: &str) -> Result<f64, String> {
         .map_err(|_| "duration/latency value must be a positive number".to_string())?;
     if !v.is_finite() || v <= 0.0 {
         return Err("duration/latency value must be positive".into());
+    }
+    Ok(v)
+}
+
+fn parse_non_negative_seconds(s: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .parse()
+        .map_err(|_| "cooldown duration must be a non-negative number".to_string())?;
+    if !v.is_finite() || v < 0.0 || v > 300.0 {
+        return Err("cooldown duration must be between 0 and 300 seconds".into());
     }
     Ok(v)
 }
@@ -590,6 +698,7 @@ where
                 keep_alive: !no_keepalive,
                 trace_w3c: !no_trace_w3c,
                 runtime_params,
+                server_guard: None,
             };
 
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -616,6 +725,229 @@ where
                 out.join("execution.json").display()
             );
             outcome.exit_code
+        }
+
+        Commands::Discover {
+            plan,
+            scenario,
+            base_url,
+            allow_remote_host,
+            rates,
+            step_duration,
+            max_concurrency,
+            cooldown_seconds,
+            dry_run,
+            max_error_rate,
+            max_stale_seconds,
+            max_p95_latency_ms,
+            max_terminal_failure_rate,
+            max_host_cpu_ratio,
+            max_pod_memory_ratio,
+            telemetry_url,
+            kubeconfig,
+            context,
+            namespace,
+            deployment,
+            container,
+            prom_namespace,
+            prom_service,
+            cluster,
+            stop_file,
+            poll_interval,
+            no_keepalive,
+            no_trace_w3c,
+            params,
+            out,
+        } => {
+            if let Err(m) = ensure_new_out_dir(&out) {
+                return cli_err(m);
+            }
+            let rates = match parse_rates_csv(&rates) {
+                Ok(r) => r,
+                Err(e) => return cli_err(&e),
+            };
+            let runtime_params = match collect_runtime_params(&params) {
+                Ok(m) => m,
+                Err(e) => return cli_err(&e),
+            };
+            let wants_server_guard = max_host_cpu_ratio.is_some() || max_pod_memory_ratio.is_some();
+            if wants_server_guard && telemetry_url.is_none() && kubeconfig.is_none() {
+                return cli_err(
+                    "--max-host-cpu-ratio and --max-pod-memory-ratio require --telemetry-url or --kubeconfig with --namespace",
+                );
+            }
+            if telemetry_url.is_some() && kubeconfig.is_some() {
+                return cli_err("specify either --telemetry-url or --kubeconfig, not both");
+            }
+            let execution = match load_execution_plan_with_guard_mode(
+                &plan,
+                &scenario,
+                &base_url,
+                allow_remote_host.as_deref(),
+                wants_server_guard,
+            ) {
+                Ok(v) => v,
+                Err(e) => return cli_err(&e.to_string()),
+            };
+            if execution["target_scope"].as_str() == Some("remote_authorized")
+                && !dry_run
+                && (max_error_rate.is_none() || max_stale_seconds.is_none())
+            {
+                return cli_err(
+                    "remote authorized discovery requires both --max-error-rate and --max-stale-seconds",
+                );
+            }
+            if !dry_run {
+                let missing: Vec<String> = required_env_headers(&execution)
+                    .into_iter()
+                    .filter(|name| env::var(name).map(|v| v.is_empty()).unwrap_or(true))
+                    .collect();
+                if !missing.is_empty() {
+                    return cli_err(&format!(
+                        "missing runtime auth header environment variable(s) (values are never written to disk): {}",
+                        missing.join(", ")
+                    ));
+                }
+            }
+
+            let server_guard = if let Some(t_url) = telemetry_url {
+                Some(ServerBackpressureGuard {
+                    max_host_cpu_ratio,
+                    max_pod_memory_ratio,
+                    poll_interval_seconds: poll_interval,
+                    source: ServerTelemetrySource::DirectPrometheus {
+                        base_url: t_url,
+                        namespace,
+                        container,
+                        cluster,
+                        cpu_limit_cores: None,
+                        memory_limit_mib: None,
+                        replicas: Some(1),
+                    },
+                })
+            } else if let Some(kc) = kubeconfig {
+                let Some(ns) = namespace else {
+                    return cli_err("--kubeconfig live telemetry requires --namespace");
+                };
+                let env_alias = execution["target"]["environment"]
+                    .as_str()
+                    .unwrap_or("lab")
+                    .to_string();
+                let cargs = CollectArgs {
+                    kubeconfig: kc,
+                    context,
+                    environment: env_alias,
+                    namespace: ns,
+                    deployment,
+                    container,
+                    days: None,
+                    minutes: Some(2),
+                    step_seconds: Some(10),
+                    diagnostics: false,
+                    prom_namespace,
+                    prom_service,
+                    cluster,
+                    service: None,
+                    qps_counter: None,
+                    backlog_gauge: None,
+                };
+                let (proxy_base, meta_ctr, cpu_lim, mem_lim, reps) = if dry_run {
+                    (
+                        "/dry-run".to_string(),
+                        cargs.container.clone().unwrap_or_else(|| "app".to_string()),
+                        None,
+                        None,
+                        Some(1),
+                    )
+                } else {
+                    let meta = match cluster::resolve_workload_metadata(&cargs) {
+                        Ok(m) => m,
+                        Err(e) => return cli_err(&e.to_string()),
+                    };
+                    let pbase = match crate::prometheus::discover_proxy_base(
+                        &cargs,
+                        &cluster::kubectl_get_raw,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => return cli_err(&e.to_string()),
+                    };
+                    (
+                        pbase,
+                        meta.container,
+                        meta.cpu_limit_cores,
+                        meta.memory_limit_mib,
+                        Some(meta.replicas),
+                    )
+                };
+                Some(ServerBackpressureGuard {
+                    max_host_cpu_ratio,
+                    max_pod_memory_ratio,
+                    poll_interval_seconds: poll_interval.max(1.0),
+                    source: ServerTelemetrySource::KubePrometheus {
+                        args: Box::new(cargs),
+                        proxy_base,
+                        container: meta_ctr,
+                        cpu_limit_cores: cpu_lim,
+                        memory_limit_mib: mem_lim,
+                        replicas: reps,
+                    },
+                })
+            } else {
+                None
+            };
+
+            let policy = RunPolicy {
+                max_error_rate,
+                max_stale_seconds,
+                max_p95_latency_ms,
+                max_terminal_failure_rate,
+                stop_file,
+                poll_interval,
+                min_latency_samples: 20,
+                keep_alive: !no_keepalive,
+                trace_w3c: !no_trace_w3c,
+                runtime_params,
+                server_guard,
+            };
+            let cfg = DiscoverConfig {
+                execution,
+                rates,
+                step_duration,
+                max_concurrency,
+                cooldown_seconds,
+                policy,
+                dry_run,
+                out_dir: out.clone(),
+            };
+            if let Err(m) = validate_discover_limits(&cfg) {
+                return cli_err(&m);
+            }
+            if let Err(m) = create_out_dir(&out) {
+                return cli_err(m);
+            }
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(_) => return cli_err("failed to initialize async runtime"),
+            };
+            let doc = match rt.block_on(run_discovery(&cfg)) {
+                Ok(d) => d,
+                Err(e) => return cli_err(&e),
+            };
+            let md = format!("{}\n", discovery_markdown_lang(&doc, lang));
+            if let Err(m) = write_json_file(&out.join("discovery.json"), &doc)
+                .and_then(|_| write_text_file(&out.join("discovery.md"), &md))
+            {
+                return cli_err(m);
+            }
+            let status = doc["status"].as_str().unwrap_or("");
+            println!(
+                "{BRAND} DISCOVER · {status} · {}",
+                out.join("discovery.md").display()
+            );
+            0
         }
 
         Commands::Traces {

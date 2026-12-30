@@ -3805,3 +3805,235 @@ fn collect_auto_filters_sidecars_headless_prometheus_and_short_window_sampling()
         "coarse 30s step with only 2 samples must still trigger SERVICE_COARSE_SAMPLING"
     );
 }
+
+#[test]
+fn discover_stepped_ceiling_stops_on_live_host_cpu_guard_and_enforces_remote_gate() {
+    let tmp = TempDir::new("m2-1-discover");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let total_reqs = Arc::new(AtomicUsize::new(0));
+    let reqs_for_app = Arc::clone(&total_reqs);
+
+    // Target loopback HTTP server
+    let (app_addr, app_handle) = rt.block_on(spawn_server(move |req| {
+        let reqs = Arc::clone(&reqs_for_app);
+        async move {
+            if req.uri().path().starts_with("/products") {
+                reqs.fetch_add(1, Ordering::SeqCst);
+                json_resp(StatusCode::OK, json!({"items": [{"id": 1}]}))
+            } else {
+                json_resp(StatusCode::NOT_FOUND, json!({"error": "not_found"}))
+            }
+        }
+    }));
+
+    // Mock Prometheus instant-query server whose synthetic host CPU escalates with cumulative load:
+    // Tier 1 (10 RPS * 2s = 20 reqs) -> host CPU 0.45
+    // Tier 2 (25 RPS * 2s = 50 reqs, cum ~70) -> host CPU 0.68
+    // Tier 3 (45 RPS * 2s, cum > 75) -> host CPU 0.91 (>= 0.85 guard!)
+    let reqs_for_prom = Arc::clone(&total_reqs);
+    let (prom_addr, prom_handle) = rt.block_on(spawn_server(move |req| {
+        let reqs = Arc::clone(&reqs_for_prom);
+        async move {
+            let full = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or("")
+                .to_string();
+            let count = reqs.load(Ordering::SeqCst);
+            let (host_cpu, pod_cpu, pod_mem_ratio, pod_mem_mib) = if count <= 25 {
+                ("0.45", "0.30", "0.40", "409.6")
+            } else if count <= 75 {
+                ("0.68", "0.65", "0.52", "532.5")
+            } else {
+                ("0.91", "1.20", "0.64", "655.4")
+            };
+            let value = if full.contains("node_cpu_seconds_total") {
+                host_cpu
+            } else if full.contains("kube_pod_container_resource_limits") {
+                pod_mem_ratio
+            } else if full.contains("container_cpu_usage_seconds_total") {
+                pod_cpu
+            } else if full.contains("container_memory_working_set_bytes") {
+                pod_mem_mib
+            } else {
+                "0.0"
+            };
+            json_resp(
+                StatusCode::OK,
+                json!({
+                    "status": "success",
+                    "data": {
+                        "resultType": "vector",
+                        "result": [{
+                            "metric": {"instance": "node-1"},
+                            "value": [1735689600, value]
+                        }]
+                    }
+                }),
+            )
+        }
+    }));
+
+    // Use the ready L1 plan for `browse` (/products)
+    let plan_json = repo_root().join("examples/l1.2-ready-plan.json");
+
+    // 1. Live stepped discovery stops cleanly on Tier 3 when host CPU >= 0.85, skipping Tier 4.
+    let disc_dir = tmp.path().join("discover-live");
+    let code = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "discover",
+        "--plan",
+        plan_json.to_str().unwrap(),
+        "--scenario",
+        "browse",
+        "--base-url",
+        &format!("http://{app_addr}"),
+        "--rates",
+        "10,25,45,70",
+        "--step-duration",
+        "2",
+        "--cooldown-seconds",
+        "0",
+        "--poll-interval",
+        "0.2",
+        "--max-error-rate",
+        "0.05",
+        "--max-stale-seconds",
+        "5",
+        "--max-host-cpu-ratio",
+        "0.85",
+        "--max-pod-memory-ratio",
+        "0.80",
+        "--telemetry-url",
+        &format!("http://{prom_addr}"),
+        "--out",
+        disc_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+
+    let doc = read_json_file(&disc_dir.join("discovery.json"));
+    assert_eq!(doc["status"], "knee_detected");
+    assert_eq!(doc["stop_reason"], "host_cpu_guard");
+    let tiers = doc["tiers"].as_array().unwrap();
+    assert_eq!(
+        tiers.len(),
+        3,
+        "tier 4 (70 RPS) must not run after tier 3 trips host_cpu_guard"
+    );
+    assert_eq!(tiers[0]["health"], "healthy");
+    assert_eq!(tiers[1]["health"], "healthy");
+    assert_eq!(tiers[2]["health"], "breached");
+    assert_eq!(tiers[2]["knee_reason"], "host_cpu_guard");
+    assert_eq!(doc["sweet_spot"]["tier"], 2);
+    assert_eq!(doc["saturation_knee"]["tier"], 3);
+    assert!(doc["sizing_basis"]["single_replica_sweet_spot_rps"]
+        .as_f64()
+        .is_some_and(|v| v > 15.0));
+    assert!(disc_dir.join("tier-01/execution.json").is_file());
+    assert!(disc_dir.join("tier-02/execution.json").is_file());
+    assert!(disc_dir.join("tier-03/execution.json").is_file());
+    assert!(!disc_dir.join("tier-04").exists());
+    let md_en = fs::read_to_string(disc_dir.join("discovery.md")).unwrap();
+    assert!(md_en.contains("Sweet Spot"));
+    assert!(md_en.contains("Saturation Knee"));
+    assert!(md_en.contains("host CPU backpressure guard tripped"));
+
+    // 2. Remote discovery > 50 RPS without a live server guard MUST be rejected.
+    let remote_refused = tmp.path().join("discover-remote-refused");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "discover",
+            "--plan",
+            plan_json.to_str().unwrap(),
+            "--scenario",
+            "browse",
+            "--base-url",
+            "https://staging-api.example.internal",
+            "--allow-remote-host",
+            "staging-api.example.internal",
+            "--rates",
+            "40,80",
+            "--step-duration",
+            "2",
+            "--max-error-rate",
+            "0.05",
+            "--max-stale-seconds",
+            "5",
+            "--dry-run",
+            "--out",
+            remote_refused.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    // 3. Remote discovery > 50 RPS WITH live host CPU guard + telemetry URL passes dry-run in ZH.
+    let remote_ok = tmp.path().join("discover-remote-ok");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "zh",
+            "discover",
+            "--plan",
+            plan_json.to_str().unwrap(),
+            "--scenario",
+            "browse",
+            "--base-url",
+            "https://staging-api.example.internal",
+            "--allow-remote-host",
+            "staging-api.example.internal",
+            "--rates",
+            "40,80,120",
+            "--step-duration",
+            "2",
+            "--max-error-rate",
+            "0.05",
+            "--max-stale-seconds",
+            "5",
+            "--max-host-cpu-ratio",
+            "0.85",
+            "--telemetry-url",
+            &format!("http://{prom_addr}"),
+            "--dry-run",
+            "--out",
+            remote_ok.to_str().unwrap(),
+        ]),
+        0
+    );
+    let md_zh = fs::read_to_string(remote_ok.join("discovery.md")).unwrap();
+    assert!(md_zh.contains("阶梯摸顶压测报告"));
+
+    // 4. Specifying --max-host-cpu-ratio without --telemetry-url or --kubeconfig is rejected.
+    let no_tel = tmp.path().join("discover-no-tel");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "discover",
+            "--plan",
+            plan_json.to_str().unwrap(),
+            "--scenario",
+            "browse",
+            "--base-url",
+            &format!("http://{app_addr}"),
+            "--rates",
+            "10,20",
+            "--max-host-cpu-ratio",
+            "0.85",
+            "--out",
+            no_tel.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    app_handle.abort();
+    prom_handle.abort();
+}

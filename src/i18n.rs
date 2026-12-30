@@ -3678,3 +3678,239 @@ pub fn traces_markdown(doc: &Value, lang: Lang) -> String {
 
     lines.join("\n")
 }
+
+pub fn discover_reason_label(code: &str, lang: Lang) -> &'static str {
+    match code {
+        "completed_all_tiers" => lang.t("completed all planned tiers", "已完成全部阶梯"),
+        "dry_run" => lang.t("dry-run validation only", "仅预演校验"),
+        "host_cpu_guard" => lang.t(
+            "host CPU backpressure guard tripped",
+            "触发宿主机 CPU 反压熔断",
+        ),
+        "pod_memory_guard" => lang.t(
+            "Pod memory backpressure guard tripped",
+            "触发 Pod 内存反压熔断",
+        ),
+        "error_rate" => lang.t("HTTP error rate guard tripped", "触发 HTTP 错误率熔断"),
+        "latency_p95" => lang.t("P95 latency guard tripped", "触发 P95 延迟熔断"),
+        "terminal_failure_rate" => lang.t(
+            "async terminal failure guard tripped",
+            "触发异步终态失败率熔断",
+        ),
+        "throughput_shortfall" => lang.t(
+            "achieved throughput fell behind target",
+            "实测吞吐低于目标速率（达到饱和）",
+        ),
+        "latency_knee" => lang.t(
+            "P95 latency spiked past knee threshold",
+            "P95 延迟跨越拐点阈值",
+        ),
+        "stop_file" => lang.t("stopped via stop file", "通过停测文件停止"),
+        "user_cancelled" => lang.t("cancelled by user", "用户主动取消"),
+        "metrics_stale" => lang.t("metrics went stale", "指标长时间无更新"),
+        _ => lang.t("stopped by safety guard", "触发安全停测"),
+    }
+}
+
+pub fn discover_tier_health_label(health: &str, lang: Lang) -> &'static str {
+    match health {
+        "healthy" => lang.t("Healthy", "健康"),
+        "degraded" => lang.t("Degraded (Knee)", "退化（拐点）"),
+        "breached" => lang.t("Breached (Stopped)", "熔断（已停测）"),
+        "planned" => lang.t("Planned (Dry-Run)", "已规划（预演）"),
+        _ => lang.t("Unknown", "未知"),
+    }
+}
+
+pub fn discovery_markdown_lang(doc: &Value, lang: Lang) -> String {
+    let target = &doc["target"];
+    let service = target["service"].as_str().unwrap_or("unknown");
+    let env = target["environment"].as_str().unwrap_or("unknown");
+    let rev = target["revision"].as_str().unwrap_or("unknown");
+    let scenario = doc["scenario"].as_str().unwrap_or("unknown");
+    let level = doc["level"].as_str().unwrap_or("L1");
+    let status = doc["status"].as_str().unwrap_or("unknown");
+    let stop_reason = doc["stop_reason"].as_str().unwrap_or("completed_all_tiers");
+
+    let mut lines = vec![
+        lang.t(
+            "# LoadCompass Stepped Ceiling Discovery",
+            "# LoadCompass 阶梯摸顶压测报告",
+        )
+        .to_string(),
+        String::new(),
+        match lang {
+            Lang::En => format!(
+                "- Target: `{service}` (`{env}`, `{rev}`) · Level: `{level}` · Scenario: `{scenario}`"
+            ),
+            Lang::Zh => format!(
+                "- 目标：`{service}`（环境 `{env}`，版本 `{rev}`）· 分级：`{level}` · 场景：`{scenario}`"
+            ),
+        },
+        match lang {
+            Lang::En => format!(
+                "- Status: **{status}** ({})",
+                discover_reason_label(stop_reason, lang)
+            ),
+            Lang::Zh => format!(
+                "- 状态：**{status}**（{}）",
+                discover_reason_label(stop_reason, lang)
+            ),
+        },
+    ];
+
+    if let Some(ss) = doc.get("sweet_spot").filter(|v| v.is_object()) {
+        let rate = ss["target_rps"].as_f64().unwrap_or(0.0);
+        let ach = ss["achieved_rps"].as_f64().unwrap_or(0.0);
+        let p95 = ss["p95_ms"].as_f64().unwrap_or(0.0);
+        lines.push(match lang {
+            Lang::En => format!(
+                "- **Sweet Spot**: tier `{}` · target `{rate:.1}` req/s · achieved `{ach:.1}` req/s · P95 `{p95:.1}` ms",
+                ss["tier"].as_u64().unwrap_or(0)
+            ),
+            Lang::Zh => format!(
+                "- **甜蜜点（推荐安全容量）**：第 `{}` 阶梯 · 目标 `{rate:.1}` req/s · 实测 `{ach:.1}` req/s · P95 `{p95:.1}` ms",
+                ss["tier"].as_u64().unwrap_or(0)
+            ),
+        });
+    }
+    if let Some(kn) = doc.get("saturation_knee").filter(|v| v.is_object()) {
+        let rate = kn["target_rps"].as_f64().unwrap_or(0.0);
+        let ach = kn["achieved_rps"].as_f64().unwrap_or(0.0);
+        let reason = kn["knee_reason"].as_str().unwrap_or("unknown");
+        lines.push(match lang {
+            Lang::En => format!(
+                "- **Saturation Knee**: tier `{}` · target `{rate:.1}` req/s · achieved `{ach:.1}` req/s · reason: {}",
+                kn["tier"].as_u64().unwrap_or(0),
+                discover_reason_label(reason, lang)
+            ),
+            Lang::Zh => format!(
+                "- **饱和拐点**：第 `{}` 阶梯 · 目标 `{rate:.1}` req/s · 实测 `{ach:.1}` req/s · 原因：{}",
+                kn["tier"].as_u64().unwrap_or(0),
+                discover_reason_label(reason, lang)
+            ),
+        });
+    }
+
+    lines.push(String::new());
+    lines.push(lang.t("## Stepped Tiers", "## 阶梯压测明细").to_string());
+    lines.push(String::new());
+    lines.push(
+        lang.t(
+            "| Tier | Target RPS | Achieved RPS | Error % | P50 (ms) | P95 (ms) | Host CPU | Pod Mem | Health | Reason |",
+            "| 阶梯 | 目标 RPS | 实测 RPS | 错误率 | P50 (ms) | P95 (ms) | 宿主机 CPU | Pod 内存 | 状态 | 原因 |",
+        )
+        .to_string(),
+    );
+    lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |".into());
+    for t in doc["tiers"].as_array().into_iter().flatten() {
+        let tier = t["tier"].as_u64().unwrap_or(0);
+        let target_rps = t["target_rps"].as_f64().unwrap_or(0.0);
+        let achieved_rps = t["achieved_rps"]
+            .as_f64()
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "—".into());
+        let err_pct = t["error_rate"]
+            .as_f64()
+            .map(|v| format!("{:.2}%", v * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let p50 = t["p50_ms"]
+            .as_f64()
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "—".into());
+        let p95 = t["p95_ms"]
+            .as_f64()
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "—".into());
+        let host_cpu = t["peak_host_cpu_ratio"]
+            .as_f64()
+            .map(|v| format!("{:.1}%", v * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let pod_mem = t["peak_pod_memory_ratio"]
+            .as_f64()
+            .map(|v| format!("{:.1}%", v * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let health = discover_tier_health_label(t["health"].as_str().unwrap_or("unknown"), lang);
+        let reason = t["knee_reason"]
+            .as_str()
+            .map(|r| discover_reason_label(r, lang))
+            .unwrap_or("—");
+        lines.push(format!(
+            "| {tier} | {target_rps:.1} | {achieved_rps} | {err_pct} | {p50} | {p95} | {host_cpu} | {pod_mem} | {health} | {reason} |"
+        ));
+    }
+
+    if let Some(sizing) = doc.get("sizing_basis").filter(|v| v.is_object()) {
+        lines.push(String::new());
+        lines.push(
+            lang.t(
+                "## Capacity & Kubernetes Sizing Basis",
+                "## 容量换算与 Kubernetes 资源配置建议",
+            )
+            .to_string(),
+        );
+        lines.push(String::new());
+        if let Some(sr) = sizing["single_replica_sweet_spot_rps"].as_f64() {
+            lines.push(match lang {
+                Lang::En => format!("- Single-replica verified sweet spot: **{sr:.1} req/s**"),
+                Lang::Zh => format!("- 单副本实测甜蜜点容量：**{sr:.1} req/s**"),
+            });
+        }
+        if let Some(ha) = sizing
+            .get("recommended_ha_baseline")
+            .filter(|v| v.is_object())
+        {
+            lines.push(match lang {
+                Lang::En => format!(
+                    "- Recommended HA Daily Baseline: **{} replicas** · requests `{}` CPU / `{}` MiB · limits `{}` CPU / `{}` MiB",
+                    ha["replicas"].as_i64().unwrap_or(2),
+                    ha["cpu_request_cores"].as_f64().unwrap_or(0.5),
+                    ha["memory_request_mib"].as_i64().unwrap_or(512),
+                    ha["cpu_limit_cores"].as_f64().unwrap_or(2.0),
+                    ha["memory_limit_mib"].as_i64().unwrap_or(1024),
+                ),
+                Lang::Zh => format!(
+                    "- 推荐日常高可用基线：**{} 副本** · requests `{}` 核 / `{}` MiB · limits `{}` 核 / `{}` MiB",
+                    ha["replicas"].as_i64().unwrap_or(2),
+                    ha["cpu_request_cores"].as_f64().unwrap_or(0.5),
+                    ha["memory_request_mib"].as_i64().unwrap_or(512),
+                    ha["cpu_limit_cores"].as_f64().unwrap_or(2.0),
+                    ha["memory_limit_mib"].as_i64().unwrap_or(1024),
+                ),
+            });
+        }
+        if let Some(hpa) = sizing.get("recommended_hpa_peak").filter(|v| v.is_object()) {
+            lines.push(match lang {
+                Lang::En => format!(
+                    "- Recommended HPA Peak Envelope: **{}–{} replicas** (CPU target `{}%`)",
+                    hpa["min_replicas"].as_i64().unwrap_or(2),
+                    hpa["max_replicas"].as_i64().unwrap_or(4),
+                    hpa["target_cpu_utilization_pct"].as_i64().unwrap_or(65),
+                ),
+                Lang::Zh => format!(
+                    "- 推荐高峰期弹性包络（HPA）：**{}–{} 副本**（CPU 目标利用率 `{}%`）",
+                    hpa["min_replicas"].as_i64().unwrap_or(2),
+                    hpa["max_replicas"].as_i64().unwrap_or(4),
+                    hpa["target_cpu_utilization_pct"].as_i64().unwrap_or(65),
+                ),
+            });
+        }
+        if let Some(mocked) = sizing["mocked_dependencies"].as_array() {
+            if !mocked.is_empty() {
+                let names: Vec<&str> = mocked.iter().filter_map(|v| v.as_str()).collect();
+                lines.push(match lang {
+                    Lang::En => format!(
+                        "- **Boundary Disclosure**: mocked dependencies in this run ({}) cannot be extrapolated to unverified production downstream capacity.",
+                        names.join(", ")
+                    ),
+                    Lang::Zh => format!(
+                        "- **边界披露**：本次压测包含 Mock 依赖（{}），严禁将其结果外推为真实生产下游容量。",
+                        names.join("、")
+                    ),
+                });
+            }
+        }
+    }
+
+    lines.join("\n")
+}
