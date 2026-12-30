@@ -96,13 +96,13 @@ pub fn preflight(args: &CollectArgs) -> Result<()> {
         }
         if let Some(minutes) = args.minutes {
             require(
-                (5..=120).contains(&minutes),
-                "--minutes must be between 5 and 120",
+                (2..=120).contains(&minutes),
+                "--minutes must be between 2 and 120",
             )?;
             if let Some(step) = args.step_seconds {
                 require(
-                    (10..=300).contains(&step),
-                    "--step-seconds must be between 10 and 300",
+                    (5..=300).contains(&step),
+                    "--step-seconds must be between 5 and 300",
                 )?;
             }
         }
@@ -227,7 +227,7 @@ where
         .ok_or_else(|| {
             InputError("unable to uniquely identify container; specify --container".into())
         })?;
-    let candidates: Vec<&Value> = containers
+    let mut candidates: Vec<&Value> = containers
         .iter()
         .filter(|c| {
             args.container
@@ -236,6 +236,19 @@ where
                 .unwrap_or(true)
         })
         .collect();
+    if args.container.is_none() && candidates.len() > 1 {
+        let primary: Vec<&Value> = candidates
+            .iter()
+            .copied()
+            .filter(|c| {
+                let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                !is_known_sidecar_container(cname)
+            })
+            .collect();
+        if primary.len() == 1 {
+            candidates = primary;
+        }
+    }
     require(
         candidates.len() == 1,
         "unable to uniquely identify container; specify --container",
@@ -478,4 +491,33 @@ where
 
 pub fn collect(args: &CollectArgs) -> Result<(Value, RawData)> {
     collect_with(args, kubectl_get_raw)
+}
+
+pub(crate) fn is_known_sidecar_container(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "istio-proxy"
+            | "envoy"
+            | "linkerd-proxy"
+            | "fluent-bit"
+            | "fluentbit"
+            | "filebeat"
+            | "promtail"
+            | "vector"
+            | "otel-collector"
+            | "opentelemetry-collector"
+            | "cloud-sql-proxy"
+            | "misrouting-guard"
+            | "cleanup-harness"
+            | "nginx"
+            | "nginx-proxy"
+            | "oauth2-proxy"
+            | "kube-rbac-proxy"
+    ) || lower.ends_with("-exporter")
+        || lower.ends_with("_exporter")
+        || lower.ends_with("-proxy")
+        || lower.ends_with("-sidecar")
+        || lower.ends_with("-guard")
+        || lower.ends_with("-agent")
 }

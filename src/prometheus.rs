@@ -190,6 +190,7 @@ where
             .unwrap_or_default()
     };
     let mut matches: BTreeSet<String> = BTreeSet::new();
+    let mut non_headless: BTreeSet<String> = BTreeSet::new();
     for svc in services {
         let meta = &svc["metadata"];
         let spec = &svc["spec"];
@@ -210,6 +211,10 @@ where
                 continue;
             }
         } else {
+            let lower = name.to_ascii_lowercase();
+            if is_non_prometheus_server_service(&lower) {
+                continue;
+            }
             let app_k8s = labels
                 .and_then(|l| l.get("app.kubernetes.io/name"))
                 .and_then(|v| v.as_str());
@@ -223,6 +228,9 @@ where
                 continue;
             }
         }
+        let is_headless = spec.get("clusterIP").and_then(|v| v.as_str()) == Some("None")
+            || name.to_ascii_lowercase().ends_with("-operated")
+            || name.to_ascii_lowercase().ends_with("-headless");
         for port in spec["ports"].as_array().into_iter().flatten() {
             if port["port"].as_i64() == Some(9090)
                 && port
@@ -232,17 +240,34 @@ where
                     == "TCP"
             {
                 matches.insert(name.clone());
+                if !is_headless {
+                    non_headless.insert(name.clone());
+                }
             }
         }
     }
+    let resolved = if args.prom_service.is_none() && matches.len() > 1 && non_headless.len() == 1 {
+        non_headless
+    } else {
+        matches
+    };
     require(
-        matches.len() == 1,
+        resolved.len() == 1,
         "unable to uniquely identify Prometheus HTTP 9090 service; check --prom-namespace and --prom-service",
     )?;
-    let chosen = matches.into_iter().next().unwrap();
+    let chosen = resolved.into_iter().next().unwrap();
     Ok(format!(
         "{path}/http:{chosen}:9090/proxy/api/v1/query_range?"
     ))
+}
+
+fn is_non_prometheus_server_service(lower_name: &str) -> bool {
+    lower_name.contains("alertmanager")
+        || lower_name.contains("exporter")
+        || lower_name.contains("operator")
+        || lower_name.contains("adapter")
+        || lower_name.contains("thanos-discovery")
+        || lower_name.contains("kube-state-metrics")
 }
 
 fn membership_queries(service: &str, scope: &str) -> (String, String) {
@@ -1062,7 +1087,14 @@ where
         let step = args.step_seconds.unwrap_or(15);
         let end = (now / step) * step;
         let span = ((minutes * 60) / step * step).max(step);
-        (end - span, end, step, "3m")
+        let rw = if step <= 10 {
+            "1m"
+        } else if minutes <= 5 {
+            "2m"
+        } else {
+            "3m"
+        };
+        (end - span, end, step, rw)
     } else {
         let days = args.days.unwrap_or(1);
         let step = if days <= 7 { 300 } else { 900 };

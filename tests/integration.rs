@@ -3458,3 +3458,350 @@ fn db_engine_diagnostics_detects_mysql_and_postgres_bottlenecks_with_sql_trace_c
     assert_safe_html(&html_ok_en);
     assert!(html_ok_en.contains("✓ DB engine"));
 }
+
+#[test]
+fn collect_auto_filters_sidecars_headless_prometheus_and_short_window_sampling() {
+    use loadcompass::cluster::{collect_with, CollectArgs};
+    let tmp = TempDir::new("m2-4-collect-filter");
+    let kubeconfig = tmp.path().join("kube.yml");
+    fs::write(&kubeconfig, "apiVersion: v1\nkind: Config\n").unwrap();
+
+    let deployment = json!({
+        "kind": "Deployment",
+        "metadata": {
+            "name": "order-api",
+            "namespace": "staging",
+            "uid": "dep-uid-1",
+            "annotations": {"deployment.kubernetes.io/revision": "7"}
+        },
+        "spec": {
+            "replicas": 2,
+            "selector": {"matchLabels": {"app": "order-api"}},
+            "template": {
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "order-api",
+                            "resources": {
+                                "requests": {"cpu": "500m", "memory": "512Mi"},
+                                "limits": {"cpu": "2", "memory": "2Gi"}
+                            }
+                        },
+                        {"name": "misrouting-guard"},
+                        {"name": "cleanup-harness"},
+                        {"name": "istio-proxy"}
+                    ]
+                }
+            }
+        },
+        "status": {"readyReplicas": 2, "availableReplicas": 2}
+    });
+
+    let prom_services = json!({
+        "items": [
+            {
+                "metadata": {
+                    "name": "kube-prometheus-stack-alertmanager",
+                    "namespace": "monitoring",
+                    "labels": {"app.kubernetes.io/name": "prometheus"}
+                },
+                "spec": {
+                    "type": "ClusterIP",
+                    "clusterIP": "10.96.0.10",
+                    "selector": {"app": "alertmanager"},
+                    "ports": [{"port": 9090, "protocol": "TCP"}]
+                }
+            },
+            {
+                "metadata": {
+                    "name": "prometheus-operated",
+                    "namespace": "monitoring",
+                    "labels": {"app.kubernetes.io/name": "prometheus"}
+                },
+                "spec": {
+                    "type": "ClusterIP",
+                    "clusterIP": "None",
+                    "selector": {"app": "prometheus"},
+                    "ports": [{"port": 9090, "protocol": "TCP"}]
+                }
+            },
+            {
+                "metadata": {
+                    "name": "kube-prometheus-stack-prometheus",
+                    "namespace": "monitoring",
+                    "labels": {"app.kubernetes.io/name": "prometheus"}
+                },
+                "spec": {
+                    "type": "ClusterIP",
+                    "clusterIP": "10.96.0.20",
+                    "selector": {"app": "prometheus"},
+                    "ports": [{"port": 9090, "protocol": "TCP"}]
+                }
+            }
+        ]
+    });
+
+    let now = chrono::Utc::now().timestamp();
+    let step = 10_i64;
+    let end = (now / step) * step;
+    let start = end - 120;
+
+    let mock_get = |_args: &CollectArgs,
+                    path: &str,
+                    _label: &str|
+     -> loadcompass::observations::Result<Value> {
+        if path.ends_with("/deployments") {
+            return Ok(json!({"items": [deployment.clone()]}));
+        }
+        if path.ends_with("/deployments/order-api") {
+            return Ok(deployment.clone());
+        }
+        if path == "/api/v1/namespaces/monitoring/services" {
+            return Ok(prom_services.clone());
+        }
+        if path.contains("http:kube-prometheus-stack-prometheus:9090/proxy/api/v1/query_range?") {
+            let qs = path.split('?').nth(1).unwrap_or("");
+            let (mut s, mut e, mut st) = (start, end, step);
+            for pair in qs.split('&') {
+                let mut kv = pair.splitn(2, '=');
+                match (kv.next(), kv.next()) {
+                    (Some("start"), Some(v)) => s = v.parse().unwrap_or(s),
+                    (Some("end"), Some(v)) => e = v.parse().unwrap_or(e),
+                    (Some("step"), Some(v)) => st = v.parse().unwrap_or(st),
+                    _ => {}
+                }
+            }
+            let count = ((e - s) / st + 1).max(1) as usize;
+            let vals = |v: &str| -> Vec<Value> {
+                (0..count).map(|i| json!([s + i as i64 * st, v])).collect()
+            };
+            if path.contains("container_cpu_usage_seconds_total") {
+                return Ok(json!({
+                    "status": "success",
+                    "data": {"resultType": "matrix", "result": [{
+                        "metric": {"namespace": "staging", "pod": "order-api-abc", "container": "order-api"},
+                        "values": vals("0.45")
+                    }]}
+                }));
+            }
+            if path.contains("container_memory_working_set_bytes") {
+                return Ok(json!({
+                    "status": "success",
+                    "data": {"resultType": "matrix", "result": [{
+                        "metric": {"namespace": "staging", "pod": "order-api-abc", "container": "order-api"},
+                        "values": vals("536870912")
+                    }]}
+                }));
+            }
+            if path.contains("kube_deployment_spec_replicas") {
+                return Ok(json!({
+                    "status": "success",
+                    "data": {"resultType": "matrix", "result": [{
+                        "metric": {"namespace": "staging"},
+                        "values": vals("2")
+                    }]}
+                }));
+            }
+            if path.contains("kube_pod_owner") {
+                return Ok(json!({
+                    "status": "success",
+                    "data": {"resultType": "matrix", "result": [{
+                        "metric": {"namespace": "staging", "pod": "order-api-abc"},
+                        "values": vals("1")
+                    }]}
+                }));
+            }
+            return Ok(
+                json!({"status": "success", "data": {"resultType": "matrix", "result": []}}),
+            );
+        }
+        Err(loadcompass::observations::InputError(format!(
+            "unexpected path: {path}"
+        )))
+    };
+
+    // 1. Auto-filters known sidecars + headless prometheus-operated + alertmanager, and supports --minutes 2 --step-seconds 10.
+    let args = CollectArgs {
+        kubeconfig: kubeconfig.clone(),
+        context: None,
+        environment: "staging".into(),
+        namespace: "staging".into(),
+        deployment: None,
+        container: None,
+        days: None,
+        minutes: Some(2),
+        step_seconds: Some(10),
+        diagnostics: false,
+        prom_namespace: Some("monitoring".into()),
+        prom_service: None,
+        cluster: None,
+        service: None,
+        qps_counter: None,
+        backlog_gauge: None,
+    };
+    let (cfg, raw) = collect_with(&args, mock_get).expect("auto-filtered collect succeeds");
+    assert_eq!(cfg["container"], "order-api");
+    assert_eq!(cfg["range"]["step_seconds"], 10);
+    assert_eq!(raw.source, "prometheus-live");
+
+    // 2. Multi-app Pod (two non-sidecar containers) still refuses without --container.
+    let two_app_dep = json!({
+        "kind": "Deployment",
+        "metadata": {"name": "dual-app", "namespace": "staging", "uid": "dep-uid-2"},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "spec": {
+                    "containers": [
+                        {"name": "api"},
+                        {"name": "worker"},
+                        {"name": "istio-proxy"}
+                    ]
+                }
+            }
+        }
+    });
+    let err = match collect_with(&args, |_a, path, _l| {
+        if path.ends_with("/deployments") {
+            Ok(json!({"items": [two_app_dep.clone()]}))
+        } else {
+            Err(loadcompass::observations::InputError("unused".into()))
+        }
+    }) {
+        Err(e) => e,
+        Ok(_) => panic!("expected ambiguity error for multi-app Pod"),
+    };
+    assert!(err
+        .to_string()
+        .contains("unable to uniquely identify container"));
+
+    // 3. Healthy 60s steady window with step=15s (4/4 complete resource samples) does not falsely trigger SERVICE_COARSE_SAMPLING,
+    // while genuinely coarse step=30s (only 2 samples in load window) still triggers SERVICE_COARSE_SAMPLING.
+    let base_dir = repo_root().join("examples/l1.4-synthetic");
+    let run_dir = tmp.path().join("run-60s");
+    fs::create_dir_all(&run_dir).unwrap();
+    let mut exec_doc = read_json_file(&base_dir.join("execution.json"));
+    let mut metrics_doc = read_json_file(&base_dir.join("metrics.json"));
+    let start_ts = exec_doc["window"]["started_unix"].as_i64().unwrap();
+    let end_ts = start_ts + 60;
+    exec_doc["load"]["duration_seconds"] = json!(60);
+    exec_doc["window"]["started_at"] =
+        json!(chrono::DateTime::<chrono::Utc>::from_timestamp(start_ts, 0)
+            .unwrap()
+            .to_rfc3339());
+    exec_doc["window"]["ended_at"] =
+        json!(chrono::DateTime::<chrono::Utc>::from_timestamp(end_ts, 0)
+            .unwrap()
+            .to_rfc3339());
+    exec_doc["window"]["ended_unix"] = json!(end_ts);
+    exec_doc["window"]["actual_duration_seconds"] = json!(60.0);
+    metrics_doc["ended_unix"] = json!(end_ts);
+    if let Some(first_bucket) = metrics_doc["buckets"]
+        .as_array()
+        .and_then(|a| a.first())
+        .cloned()
+    {
+        let buckets: Vec<Value> = (0..60)
+            .map(|i| {
+                let mut b = first_bucket.clone();
+                b["ts"] = json!(start_ts + i);
+                b
+            })
+            .collect();
+        metrics_doc["buckets"] = json!(buckets);
+    }
+    let exec_path = run_dir.join("execution.json");
+    write_json_file(&exec_path, &exec_doc);
+    write_json_file(&run_dir.join("metrics.json"), &metrics_doc);
+
+    // Offset start by -10s so step=15s lands on [start+5, start+20, start+35, start+50] -> exactly 4/4 points in 60s window.
+    let svc_15s = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "55555555555555555555555555555555",
+        "source": "prometheus-live",
+        "target": exec_doc["target"],
+        "range": {"start": start_ts - 10, "end": end_ts + 20, "step_seconds": 15},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 2.0, "memory": 1024.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.1, 0.5, 0.55, 0.52, 0.50, 0.12, 0.1]},
+            "memory": {"values": [300.0, 340.0, 345.0, 342.0, 340.0, 310.0, 305.0]}
+        },
+        "diagnostics": {
+            "cpu_throttling": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "restarts_delta": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        }
+    });
+    let svc_15s_path = tmp.path().join("svc-15s.json");
+    write_json_file(&svc_15s_path, &svc_15s);
+    let diag_15s_dir = tmp.path().join("diag-15s");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        exec_path.to_str().unwrap(),
+        "--service",
+        svc_15s_path.to_str().unwrap(),
+        "--out",
+        diag_15s_dir.to_str().unwrap(),
+    ]);
+    let diag_15s = read_json_file(&diag_15s_dir.join("diagnosis.json"));
+    assert_eq!(
+        diag_15s["facts"]["service"]["metrics"]["cpu"]["observed"],
+        4
+    );
+    assert!(
+        !diag_15s["counterexamples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["code"] == "SERVICE_COARSE_SAMPLING"),
+        "healthy 60s window at 15s step (4/4 samples) should not falsely trigger SERVICE_COARSE_SAMPLING: {}",
+        diag_15s["counterexamples"]
+    );
+
+    // Coarse step=30s with only 2 samples inside 60s window must still trigger SERVICE_COARSE_SAMPLING.
+    let svc_30s = json!({
+        "schema": 1,
+        "level": "L0",
+        "run": "66666666666666666666666666666666",
+        "source": "prometheus-live",
+        "target": exec_doc["target"],
+        "range": {"start": start_ts - 15, "end": end_ts + 15, "step_seconds": 30},
+        "units": {"cpu": "cores", "memory": "MiB"},
+        "limits_per_replica": {"cpu": 2.0, "memory": 1024.0},
+        "replicas": [{"id": "P01"}],
+        "service": {
+            "cpu": {"values": [0.1, 0.5, 0.52, 0.1]},
+            "memory": {"values": [300.0, 340.0, 342.0, 305.0]}
+        }
+    });
+    let svc_30s_path = tmp.path().join("svc-30s.json");
+    write_json_file(&svc_30s_path, &svc_30s);
+    let diag_30s_dir = tmp.path().join("diag-30s");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        exec_path.to_str().unwrap(),
+        "--service",
+        svc_30s_path.to_str().unwrap(),
+        "--out",
+        diag_30s_dir.to_str().unwrap(),
+    ]);
+    let diag_30s = read_json_file(&diag_30s_dir.join("diagnosis.json"));
+    assert!(
+        diag_30s["counterexamples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["code"] == "SERVICE_COARSE_SAMPLING"),
+        "coarse 30s step with only 2 samples must still trigger SERVICE_COARSE_SAMPLING"
+    );
+}

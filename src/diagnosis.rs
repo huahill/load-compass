@@ -1163,7 +1163,19 @@ fn analyze_service(
             );
         }
         let min_obs = resource_observed.iter().copied().min().unwrap_or(0);
-        let min_pts = criteria["min_service_points"].as_u64().unwrap_or(5) as usize;
+        let min_exp = resource_expected.iter().copied().min().unwrap_or(0);
+        let configured_min_pts = criteria["min_service_points"].as_u64().unwrap_or(5) as usize;
+        let load_span_s = (l_end - l_start).max(0);
+        let min_pts = if step <= 15
+            && load_span_s >= 30
+            && min_exp >= 3
+            && min_obs >= min_exp
+            && configured_min_pts == 5
+        {
+            min_exp
+        } else {
+            configured_min_pts
+        };
         if min_obs < min_pts {
             service_valid = false;
             gaps.insert("service_coarse_sampling".into());

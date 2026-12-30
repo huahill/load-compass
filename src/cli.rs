@@ -88,10 +88,10 @@ enum Commands {
         /// Historical range in days (1-30)
         #[arg(long)]
         days: Option<i64>,
-        /// Short-window historical range in minutes (5-120)
+        /// Short-window historical range in minutes (2-120)
         #[arg(long)]
         minutes: Option<i64>,
-        /// Step interval in seconds for short-window history (10-300; requires --minutes)
+        /// Step interval in seconds for short-window history (5-300; requires --minutes)
         #[arg(long = "step-seconds")]
         step_seconds: Option<i64>,
         /// Collect backend diagnostic series (CFS throttling, packet drops, host CPU, JVM/HikariCP, HTTP endpoint shares)
