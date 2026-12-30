@@ -4037,3 +4037,488 @@ fn discover_stepped_ceiling_stops_on_live_host_cpu_guard_and_enforces_remote_gat
     app_handle.abort();
     prom_handle.abort();
 }
+
+#[test]
+fn m2_2_concurrent_mixed_l1_l2_workloads_and_stateful_multiphase_id_handoff() {
+    let tmp = TempDir::new("m2-2-mixed-phased");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Shared stateful mock server supporting:
+    // - L1 reads: GET /items, GET /items/detail
+    // - L2 async orders: POST /orders -> GET /orders/{id} (DONE)
+    // - L2 stateful env lifecycle: POST /envs -> POST /envs/{id}/stop -> DELETE /envs/{id} + GET /envs/{id}/status
+    // - Misrouting probe (requires X-LoadCompass-Run header), cleanup, and residue check
+    #[derive(Default)]
+    struct ServerState {
+        next_id: usize,
+        orders: HashMap<String, String>,
+        envs: HashMap<String, String>,
+        stopped_envs: usize,
+        deleted_envs: usize,
+    }
+    let state = Arc::new(Mutex::new(ServerState::default()));
+    let state_c = Arc::clone(&state);
+
+    let (addr, server_handle) = rt.block_on(spawn_server(move |req| {
+        let st = Arc::clone(&state_c);
+        async move {
+            let method = req.method().as_str().to_string();
+            let path = req.uri().path().to_string();
+            let has_marker = req
+                .headers()
+                .get("x-loadcompass-run")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| !s.is_empty());
+
+            // Read endpoints
+            if method == "GET" && path == "/items" {
+                return json_resp(StatusCode::OK, json!({"items": [{"id": 1}, {"id": 2}]}));
+            }
+            if method == "GET" && path == "/items/detail" {
+                return json_resp(StatusCode::OK, json!({"id": 1, "status": "ok"}));
+            }
+
+            // Misrouting guard on all write endpoints
+            if matches!(method.as_str(), "POST" | "DELETE") && !has_marker {
+                return json_resp(StatusCode::FORBIDDEN, json!({"error": "missing_marker"}));
+            }
+
+            // Cleanup & residue endpoints
+            if method == "DELETE" && path.starts_with("/test-cleanup/") {
+                let mut g = st.lock().unwrap();
+                g.orders.clear();
+                g.envs.retain(|_, v| v != "DELETED");
+                g.envs.clear();
+                return json_resp(StatusCode::OK, json!({"cleaned": true}));
+            }
+            if method == "GET" && path.starts_with("/test-residue/") {
+                let g = st.lock().unwrap();
+                let remaining =
+                    g.orders.len() + g.envs.values().filter(|s| *s != "DELETED").count();
+                return json_resp(StatusCode::OK, json!({"remaining": remaining}));
+            }
+
+            // Mixed workload async order creation
+            if method == "POST" && path == "/orders" {
+                let mut g = st.lock().unwrap();
+                g.next_id += 1;
+                let id = format!("ord-{}", g.next_id);
+                g.orders.insert(id.clone(), "DONE".into());
+                return json_resp(
+                    StatusCode::ACCEPTED,
+                    json!({"job_id": id, "accepted": true}),
+                );
+            }
+            if method == "GET" && path.starts_with("/orders/") {
+                let id = path.trim_start_matches("/orders/");
+                let g = st.lock().unwrap();
+                if let Some(status) = g.orders.get(id) {
+                    return json_resp(StatusCode::OK, json!({"id": id, "status": status}));
+                }
+                return json_resp(StatusCode::NOT_FOUND, json!({"error": "unknown_order"}));
+            }
+
+            // Stateful lifecycle endpoints: CREATE -> STOP -> DELETE
+            if method == "POST" && path == "/envs" {
+                let mut g = st.lock().unwrap();
+                g.next_id += 1;
+                let id = format!("env-{}", g.next_id);
+                g.envs.insert(id.clone(), "READY".into());
+                return json_resp(
+                    StatusCode::ACCEPTED,
+                    json!({"env_id": id, "accepted": true}),
+                );
+            }
+            if method == "POST" && path.starts_with("/envs/") && path.ends_with("/stop") {
+                let id = path.trim_start_matches("/envs/").trim_end_matches("/stop");
+                let mut g = st.lock().unwrap();
+                if g.envs.get(id).map(String::as_str) == Some("READY") {
+                    g.envs.insert(id.to_string(), "STOPPED".into());
+                    g.stopped_envs += 1;
+                    return json_resp(
+                        StatusCode::ACCEPTED,
+                        json!({"env_id": id, "action": "stop"}),
+                    );
+                }
+                return json_resp(
+                    StatusCode::CONFLICT,
+                    json!({"error": "invalid_state_for_stop"}),
+                );
+            }
+            if method == "DELETE" && path.starts_with("/envs/") {
+                let id = path.trim_start_matches("/envs/");
+                let mut g = st.lock().unwrap();
+                if g.envs.get(id).map(String::as_str) == Some("STOPPED") {
+                    g.envs.insert(id.to_string(), "DELETED".into());
+                    g.deleted_envs += 1;
+                    return json_resp(
+                        StatusCode::ACCEPTED,
+                        json!({"env_id": id, "action": "delete"}),
+                    );
+                }
+                return json_resp(
+                    StatusCode::CONFLICT,
+                    json!({"error": "invalid_state_for_delete"}),
+                );
+            }
+            if method == "GET" && path.starts_with("/envs/") && path.ends_with("/status") {
+                let id = path
+                    .trim_start_matches("/envs/")
+                    .trim_end_matches("/status");
+                let g = st.lock().unwrap();
+                if let Some(status) = g.envs.get(id) {
+                    return json_resp(StatusCode::OK, json!({"env_id": id, "status": status}));
+                }
+                return json_resp(StatusCode::NOT_FOUND, json!({"error": "unknown_env"}));
+            }
+
+            json_resp(StatusCode::NOT_FOUND, json!({"error": "not_found"}))
+        }
+    }));
+
+    let isolation = json!({
+        "marker_header": "X-LoadCompass-Run",
+        "dependencies": {
+            "credentials": "isolated",
+            "database": "isolated",
+            "cache": "isolated",
+            "queue": "mock",
+            "scheduler": "isolated",
+            "external_calls": "mock"
+        },
+        "misrouting_probe": {
+            "method": "POST",
+            "path": "/orders",
+            "body": {"item": "probe"},
+            "expect_status": [403]
+        },
+        "cleanup": {
+            "method": "DELETE",
+            "path": "/test-cleanup/{{run_id}}",
+            "expect_status": [200]
+        },
+        "residue_check": {
+            "method": "GET",
+            "path": "/test-residue/{{run_id}}",
+            "expect_status": 200,
+            "expect_zero_path": "$.remaining"
+        }
+    });
+
+    // Part 1: Concurrent mixed L1 read + L2 async write workloads in one scenario
+    let mixed_spec = json!({
+        "schema": 1,
+        "level": "L2",
+        "target": {"service": "order-svc", "environment": "lab", "revision": "v2"},
+        "load": {
+            "iterations_per_second": 20,
+            "duration_seconds": 2,
+            "max_total_requests": 500,
+            "max_concurrency": 32,
+            "retries": 0,
+            "redirects": 0,
+            "drain_timeout_seconds": 15
+        },
+        "isolation": isolation,
+        "scenarios": [{
+            "name": "mixed_rw",
+            "workloads": [
+                {
+                    "name": "read_mix",
+                    "iterations_per_second": 15,
+                    "duration_seconds": 2,
+                    "selection": "weighted",
+                    "steps": [
+                        {
+                            "name": "list-items",
+                            "method": "GET",
+                            "path": "/items",
+                            "effect": "read",
+                            "weight": 70,
+                            "assertions": [
+                                {"kind": "status", "equals": 200},
+                                {"kind": "json_type", "path": "$.items", "equals": "array"}
+                            ]
+                        },
+                        {
+                            "name": "item-detail",
+                            "method": "GET",
+                            "path": "/items/detail",
+                            "effect": "read",
+                            "weight": 30,
+                            "assertions": [
+                                {"kind": "status", "equals": 200},
+                                {"kind": "json_value", "path": "$.status", "equals": "ok"}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "name": "async_create",
+                    "iterations_per_second": 5,
+                    "duration_seconds": 2,
+                    "steps": [{
+                        "name": "create-order",
+                        "method": "POST",
+                        "path": "/orders",
+                        "effect": "async",
+                        "body": {"run": "{{run_id}}", "seq": "{{iter}}"},
+                        "assertions": [
+                            {"kind": "status", "equals": 202},
+                            {"kind": "json_value", "path": "$.accepted", "equals": true}
+                        ],
+                        "extract": {"job_id": "$.job_id"},
+                        "poll": {
+                            "path": "/orders/{{extracted.job_id}}",
+                            "interval_ms": 50,
+                            "timeout_ms": 3000,
+                            "status_path": "$.status",
+                            "done_values": ["DONE"],
+                            "failed_values": ["FAILED"]
+                        }
+                    }]
+                }
+            ]
+        }]
+    });
+    let mixed_spec_path = tmp.path().join("mixed-spec.json");
+    write_json_file(&mixed_spec_path, &mixed_spec);
+    let mixed_plan_dir = tmp.path().join("mixed-plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "plan",
+            "--spec",
+            mixed_spec_path.to_str().unwrap(),
+            "--out",
+            mixed_plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let mixed_run_dir = tmp.path().join("mixed-run");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "run",
+            "--plan",
+            mixed_plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "mixed_rw",
+            "--base-url",
+            &format!("http://{addr}"),
+            "--max-error-rate",
+            "0.05",
+            "--max-stale-seconds",
+            "5",
+            "--out",
+            mixed_run_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let mixed_exec = read_json_file(&mixed_run_dir.join("execution.json"));
+    assert_eq!(mixed_exec["status"], "passed");
+    assert_eq!(mixed_exec["l2_lifecycle"]["residue_check"]["remaining"], 0);
+    let by_wl = mixed_exec["summary"]["by_workload"].as_array().unwrap();
+    assert_eq!(by_wl.len(), 2);
+    assert_eq!(by_wl[0]["name"], "read_mix");
+    assert_eq!(by_wl[0]["completed_iterations"], 30);
+    assert_eq!(by_wl[1]["name"], "async_create");
+    assert_eq!(by_wl[1]["completed_iterations"], 10);
+    assert_eq!(mixed_exec["summary"]["l2_metrics"]["terminal_ok"], 10);
+    assert_eq!(mixed_exec["summary"]["l2_metrics"]["terminal_failed"], 0);
+
+    // Diagnose accepts mixed workload execution cleanly and preserves facts.by_workload
+    let mixed_diag_dir = tmp.path().join("mixed-diag");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        mixed_run_dir.join("execution.json").to_str().unwrap(),
+        "--out",
+        mixed_diag_dir.to_str().unwrap(),
+    ]);
+    let mixed_diag = read_json_file(&mixed_diag_dir.join("diagnosis.json"));
+    assert_eq!(
+        mixed_diag["facts"]["by_workload"].as_array().unwrap().len(),
+        2
+    );
+
+    // Part 2: Stateful multi-phase CREATE -> STOP -> DELETE with ID pool handoff & zero residue
+    let phased_spec = json!({
+        "schema": 1,
+        "level": "L2",
+        "target": {"service": "env-svc", "environment": "lab", "revision": "v2"},
+        "load": {
+            "iterations_per_second": 10,
+            "duration_seconds": 2,
+            "max_total_requests": 200,
+            "max_concurrency": 16,
+            "retries": 0,
+            "redirects": 0,
+            "drain_timeout_seconds": 15
+        },
+        "isolation": isolation,
+        "scenarios": [{
+            "name": "env_lifecycle",
+            "phases": [
+                {
+                    "name": "create",
+                    "iterations_per_second": 10,
+                    "count": 6,
+                    "export_pool": {"pool": "env_ids", "from_extract": "env_id"},
+                    "steps": [{
+                        "name": "create-env",
+                        "method": "POST",
+                        "path": "/envs",
+                        "effect": "async",
+                        "body": {"run": "{{run_id}}", "idx": "{{iter}}"},
+                        "assertions": [
+                            {"kind": "status", "equals": 202},
+                            {"kind": "json_value", "path": "$.accepted", "equals": true}
+                        ],
+                        "extract": {"env_id": "$.env_id"},
+                        "poll": {
+                            "path": "/envs/{{extracted.env_id}}/status",
+                            "interval_ms": 50,
+                            "timeout_ms": 3000,
+                            "status_path": "$.status",
+                            "done_values": ["READY"],
+                            "failed_values": ["FAILED"]
+                        }
+                    }]
+                },
+                {
+                    "name": "stop",
+                    "iterations_per_second": 10,
+                    "from_pool": "env_ids",
+                    "steps": [{
+                        "name": "stop-env",
+                        "method": "POST",
+                        "path": "/envs/{{pool.env_ids}}/stop",
+                        "effect": "async",
+                        "assertions": [
+                            {"kind": "status", "equals": 202},
+                            {"kind": "json_value", "path": "$.action", "equals": "stop"}
+                        ],
+                        "poll": {
+                            "path": "/envs/{{pool.env_ids}}/status",
+                            "interval_ms": 50,
+                            "timeout_ms": 3000,
+                            "status_path": "$.status",
+                            "done_values": ["STOPPED"],
+                            "failed_values": ["FAILED"]
+                        }
+                    }]
+                },
+                {
+                    "name": "delete",
+                    "iterations_per_second": 10,
+                    "from_pool": "env_ids",
+                    "steps": [{
+                        "name": "delete-env",
+                        "method": "DELETE",
+                        "path": "/envs/{{pool.env_ids}}",
+                        "effect": "async",
+                        "assertions": [
+                            {"kind": "status", "equals": 202},
+                            {"kind": "json_value", "path": "$.action", "equals": "delete"}
+                        ],
+                        "poll": {
+                            "path": "/envs/{{pool.env_ids}}/status",
+                            "interval_ms": 50,
+                            "timeout_ms": 3000,
+                            "status_path": "$.status",
+                            "done_values": ["DELETED"],
+                            "failed_values": ["FAILED"]
+                        }
+                    }]
+                }
+            ]
+        }]
+    });
+    let phased_spec_path = tmp.path().join("phased-spec.json");
+    write_json_file(&phased_spec_path, &phased_spec);
+    let phased_plan_dir = tmp.path().join("phased-plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "plan",
+            "--spec",
+            phased_spec_path.to_str().unwrap(),
+            "--out",
+            phased_plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let phased_run_dir = tmp.path().join("phased-run");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "run",
+            "--plan",
+            phased_plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "env_lifecycle",
+            "--base-url",
+            &format!("http://{addr}"),
+            "--max-error-rate",
+            "0.05",
+            "--max-stale-seconds",
+            "5",
+            "--out",
+            phased_run_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let phased_exec = read_json_file(&phased_run_dir.join("execution.json"));
+    assert_eq!(phased_exec["status"], "passed");
+    assert_eq!(phased_exec["l2_lifecycle"]["residue_check"]["remaining"], 0);
+    let by_ph = phased_exec["summary"]["by_phase"].as_array().unwrap();
+    assert_eq!(by_ph.len(), 3);
+    assert_eq!(by_ph[0]["name"], "create");
+    assert_eq!(by_ph[0]["exported_count"], 6);
+    assert_eq!(by_ph[1]["name"], "stop");
+    assert_eq!(by_ph[1]["consumed_count"], 6);
+    assert_eq!(by_ph[2]["name"], "delete");
+    assert_eq!(by_ph[2]["consumed_count"], 6);
+    assert_eq!(phased_exec["summary"]["l2_metrics"]["terminal_ok"], 18);
+    assert_eq!(phased_exec["summary"]["l2_metrics"]["terminal_failed"], 0);
+    {
+        let g = state.lock().unwrap();
+        assert_eq!(g.stopped_envs, 6);
+        assert_eq!(g.deleted_envs, 6);
+    }
+
+    // Diagnose accepts stateful phased execution cleanly and preserves facts.by_phase
+    let phased_diag_dir = tmp.path().join("phased-diag");
+    let _ = run_from_args([
+        "lc",
+        "--lang",
+        "en",
+        "diagnose",
+        "--execution",
+        phased_run_dir.join("execution.json").to_str().unwrap(),
+        "--out",
+        phased_diag_dir.to_str().unwrap(),
+    ]);
+    let phased_diag = read_json_file(&phased_diag_dir.join("diagnosis.json"));
+    assert_eq!(
+        phased_diag["facts"]["by_phase"].as_array().unwrap().len(),
+        3
+    );
+
+    server_handle.abort();
+}

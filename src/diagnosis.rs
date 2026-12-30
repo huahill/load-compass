@@ -4501,6 +4501,20 @@ pub fn diagnose_run_with_options(
     );
     facts.insert("timing_shares".into(), timing_shares);
     facts.insert("by_step".into(), Value::Array(by_step));
+    if let Some(by_wl) = summary
+        .and_then(|s| s.get("by_workload"))
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        facts.insert("by_workload".into(), Value::Array(by_wl.clone()));
+    }
+    if let Some(by_ph) = summary
+        .and_then(|s| s.get("by_phase"))
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        facts.insert("by_phase".into(), Value::Array(by_ph.clone()));
+    }
     facts.insert(
         "generator".into(),
         json!({

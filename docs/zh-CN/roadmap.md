@@ -30,7 +30,7 @@ LoadCompass 将性能观测与容量验证划分为四个显式等级，避免�
 | 编号 | 目标版本 | 演进项 | 主要涉及模块 | 离线验收门禁 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | `M2.1` | `v0.2.0` | `lc discover` 安全阶梯摸高 + 宿主机/Pod 实时背压熔断 | `src/cli.rs`, `src/planning.rs`, `src/engine.rs`, `src/prometheus.rs` | 合成 K8s/Prom 阶梯测试在宿主机 CPU 触阈时自动安全停阶并输出拐点 | `[x]` |
-| `M2.2` | `v0.2.0` | 原生读写混合并发（L1 + L2）与多阶段状态 ID 传递 | `src/planning.rs`, `src/engine.rs`, `src/diagnosis.rs` | 本机回环读写并发与 `CREATE -> STOP -> DELETE` 状态串联且残留归零 | `[ ]` |
+| `M2.2` | `v0.2.0` | 原生读写混合并发（L1 + L2）与多阶段状态 ID 传递 | `src/planning.rs`, `src/engine.rs`, `src/diagnosis.rs` | 本机回环读写并发与 `CREATE -> STOP -> DELETE` 状态串联且残留归零 | `[x]` |
 | `M2.3` | `v0.2.0` | 阶梯容量曲线与 K8s 资源核定建议卡（HTML 报告） | `src/diagnosis.rs`, `src/report.rs`, `templates/`, `src/i18n.rs` | 离线中英文报告零 JS 渲染甜点上限、拐点及日常/高峰资源配置表 | `[ ]` |
 | `M2.4` | `v0.2.0` | `lc collect` 自动过滤 sidecar/非 Prom 服务与短窗口采样优化 | `src/prometheus.rs`, `src/diagnosis.rs` | 多容器 Pod 与多服务监控模拟用例无歧义采集，避免健康短窗误报 `inconclusive` | `[x]` |
 | `M3.1` | `v0.3.0` | Redis 与消息队列（Kafka / RabbitMQ / RocketMQ）引擎诊断 | `src/prometheus.rs`, `src/diagnosis.rs`, `src/report.rs` | 合成 Exporter 夹具准确检出缓存命中/驱逐或 MQ 积压主瓶颈 | `[ ]` |

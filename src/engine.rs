@@ -166,8 +166,16 @@ pub fn load_execution_plan_with_guard_mode(
         if name == scenario_name {
             selected = Some(sc);
         }
-        let mut c =
-            json!({"name": name, "steps": smap.get("steps").cloned().unwrap_or(Value::Null)});
+        let mut c = json!({"name": name});
+        if let Some(st) = smap.get("steps").filter(|v| !v.is_null()) {
+            c["steps"] = st.clone();
+        }
+        if let Some(wl) = smap.get("workloads").filter(|v| !v.is_null()) {
+            c["workloads"] = wl.clone();
+        }
+        if let Some(ph) = smap.get("phases").filter(|v| !v.is_null()) {
+            c["phases"] = ph.clone();
+        }
         if let Some(sel) = smap.get("selection") {
             c["selection"] = sel.clone();
         }
@@ -318,8 +326,18 @@ pub fn load_execution_plan_with_guard_mode(
         "target_scope": scope,
         "base_url": base,
         "load": load_out,
-        "steps": rev_sc["steps"],
     });
+    if let Some(st) = rev_sc.get("steps").filter(|v| !v.is_null()) {
+        out["steps"] = st.clone();
+    } else {
+        out["steps"] = json!([]);
+    }
+    if let Some(wl) = rev_sc.get("workloads").filter(|v| !v.is_null()) {
+        out["workloads"] = wl.clone();
+    }
+    if let Some(ph) = rev_sc.get("phases").filter(|v| !v.is_null()) {
+        out["phases"] = ph.clone();
+    }
     if is_write_lvl {
         out["level"] = json!(level);
         out["isolation"] = reviewed["isolation"].clone();
@@ -338,19 +356,27 @@ pub fn load_execution_plan_with_guard_mode(
 
 pub fn required_env_headers(execution: &Value) -> Vec<String> {
     let mut names = BTreeSet::new();
-    if let Some(h) = execution
-        .get("headers_from_env")
-        .and_then(|v| v.as_object())
-    {
-        for v in h.values().filter_map(|x| x.as_str()) {
-            names.insert(v.to_string());
+    let collect_hdrs = |v: &Value, set: &mut BTreeSet<String>| {
+        if let Some(h) = v.get("headers_from_env").and_then(|x| x.as_object()) {
+            for val in h.values().filter_map(|x| x.as_str()) {
+                set.insert(val.to_string());
+            }
+        }
+    };
+    collect_hdrs(execution, &mut names);
+    for st in execution["steps"].as_array().into_iter().flatten() {
+        collect_hdrs(st, &mut names);
+    }
+    for wl in execution["workloads"].as_array().into_iter().flatten() {
+        collect_hdrs(wl, &mut names);
+        for st in wl["steps"].as_array().into_iter().flatten() {
+            collect_hdrs(st, &mut names);
         }
     }
-    for st in execution["steps"].as_array().into_iter().flatten() {
-        if let Some(h) = st.get("headers_from_env").and_then(|v| v.as_object()) {
-            for v in h.values().filter_map(|x| x.as_str()) {
-                names.insert(v.to_string());
-            }
+    for ph in execution["phases"].as_array().into_iter().flatten() {
+        collect_hdrs(ph, &mut names);
+        for st in ph["steps"].as_array().into_iter().flatten() {
+            collect_hdrs(st, &mut names);
         }
     }
     names.into_iter().collect()
@@ -1214,6 +1240,7 @@ fn fill_template_str(
                 let key = &tok["extracted.".len()..];
                 extracted.get(key).cloned().unwrap_or_default()
             }
+            _ if tok.starts_with("pool.") => extracted.get(tok).cloned().unwrap_or_default(),
             _ => String::new(),
         }
     })
@@ -1988,10 +2015,30 @@ fn compute_async_fairness(samples: &[AsyncTaskSample]) -> Option<Value> {
     best.map(|(_, _, _, _, val)| val)
 }
 
+#[derive(Default)]
+struct ScopeStats {
+    planned_iterations: u64,
+    completed_iterations: u64,
+    dropped_iterations: u64,
+    requests: u64,
+    http_failed: u64,
+    business_ok_requests: u64,
+    business_failed_requests: u64,
+    latencies: Vec<f64>,
+    ttfb_latencies: Vec<f64>,
+    exported_count: u64,
+    consumed_count: u64,
+    duration_seconds: Option<f64>,
+}
+
 struct AggState {
     buckets: BTreeMap<i64, Bucket>,
     steps_order: Vec<String>,
     steps: HashMap<String, StepStats>,
+    workloads_order: Vec<String>,
+    workloads: HashMap<String, ScopeStats>,
+    phases_order: Vec<String>,
+    phases: HashMap<String, ScopeStats>,
     latencies: Vec<f64>,
     recent_latencies: VecDeque<f64>,
     blocked: Vec<f64>,
@@ -2031,6 +2078,10 @@ impl AggState {
             buckets: BTreeMap::new(),
             steps_order: Vec::new(),
             steps: HashMap::new(),
+            workloads_order: Vec::new(),
+            workloads: HashMap::new(),
+            phases_order: Vec::new(),
+            phases: HashMap::new(),
             latencies: Vec::new(),
             recent_latencies: VecDeque::with_capacity(200),
             blocked: Vec::new(),
@@ -2093,6 +2144,7 @@ impl AggState {
         self.buckets.entry(ts).or_default().dropped_iterations += 1;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_http_request(
         &mut self,
         ts: i64,
@@ -2101,6 +2153,8 @@ impl AggState {
         resp: &HttpResponse,
         biz_ok: Option<bool>,
         trace_id: Option<&str>,
+        workload_name: Option<&str>,
+        phase_name: Option<&str>,
     ) {
         self.last_http_event = Instant::now();
         let failed = resp.error.is_some() || resp.status.map(|s| s >= 400).unwrap_or(true);
@@ -2181,6 +2235,112 @@ impl AggState {
                 st.business_failed_requests += 1;
             }
         }
+        if let Some(wname) = workload_name {
+            if !self.workloads.contains_key(wname) {
+                self.workloads_order.push(wname.to_string());
+            }
+            let ws = self.workloads.entry(wname.to_string()).or_default();
+            ws.requests += 1;
+            if failed {
+                ws.http_failed += 1;
+            }
+            ws.latencies.push(resp.duration_ms);
+            ws.ttfb_latencies.push(resp.waiting_ms);
+            if let Some(ok) = biz_ok {
+                if ok {
+                    ws.business_ok_requests += 1;
+                } else {
+                    ws.business_failed_requests += 1;
+                }
+            }
+        }
+        if let Some(pname) = phase_name {
+            if !self.phases.contains_key(pname) {
+                self.phases_order.push(pname.to_string());
+            }
+            let ps = self.phases.entry(pname.to_string()).or_default();
+            ps.requests += 1;
+            if failed {
+                ps.http_failed += 1;
+            }
+            ps.latencies.push(resp.duration_ms);
+            ps.ttfb_latencies.push(resp.waiting_ms);
+            if let Some(ok) = biz_ok {
+                if ok {
+                    ps.business_ok_requests += 1;
+                } else {
+                    ps.business_failed_requests += 1;
+                }
+            }
+        }
+    }
+
+    fn record_workload_planned(&mut self, name: &str, planned: u64) {
+        if !self.workloads.contains_key(name) {
+            self.workloads_order.push(name.to_string());
+        }
+        self.workloads
+            .entry(name.to_string())
+            .or_default()
+            .planned_iterations = planned;
+    }
+
+    fn record_workload_iter(&mut self, name: &str) {
+        if !self.workloads.contains_key(name) {
+            self.workloads_order.push(name.to_string());
+        }
+        self.workloads
+            .entry(name.to_string())
+            .or_default()
+            .completed_iterations += 1;
+    }
+
+    fn record_workload_dropped(&mut self, name: &str) {
+        if !self.workloads.contains_key(name) {
+            self.workloads_order.push(name.to_string());
+        }
+        self.workloads
+            .entry(name.to_string())
+            .or_default()
+            .dropped_iterations += 1;
+    }
+
+    fn record_phase_meta(
+        &mut self,
+        name: &str,
+        planned: u64,
+        consumed: u64,
+        exported: u64,
+        duration_s: f64,
+    ) {
+        if !self.phases.contains_key(name) {
+            self.phases_order.push(name.to_string());
+        }
+        let ps = self.phases.entry(name.to_string()).or_default();
+        ps.planned_iterations = planned;
+        ps.consumed_count = consumed;
+        ps.exported_count = exported;
+        ps.duration_seconds = Some((duration_s * 1000.0).round() / 1000.0);
+    }
+
+    fn record_phase_iter(&mut self, name: &str) {
+        if !self.phases.contains_key(name) {
+            self.phases_order.push(name.to_string());
+        }
+        self.phases
+            .entry(name.to_string())
+            .or_default()
+            .completed_iterations += 1;
+    }
+
+    fn record_phase_dropped(&mut self, name: &str) {
+        if !self.phases.contains_key(name) {
+            self.phases_order.push(name.to_string());
+        }
+        self.phases
+            .entry(name.to_string())
+            .or_default()
+            .dropped_iterations += 1;
     }
 
     fn record_iteration(&mut self, ts: i64, ok: bool) {
@@ -2367,6 +2527,60 @@ impl AggState {
                 })
                 .collect();
             summary["by_step"] = Value::Array(by_step);
+        }
+        if !self.workloads_order.is_empty() {
+            let by_wl: Vec<Value> = self
+                .workloads_order
+                .iter()
+                .filter_map(|name| {
+                    let ws = self.workloads.get(name)?;
+                    let biz_tot = ws.business_ok_requests + ws.business_failed_requests;
+                    Some(json!({
+                        "name": name,
+                        "planned_iterations": ws.planned_iterations,
+                        "completed_iterations": ws.completed_iterations,
+                        "dropped_iterations": ws.dropped_iterations,
+                        "requests": ws.requests,
+                        "request_share": if self.actual_requests > 0 { Some((ws.requests as f64 / self.actual_requests as f64 * 10000.0).round() / 10000.0) } else { None },
+                        "http_failed": ws.http_failed,
+                        "http_error_rate": if ws.requests > 0 { Some((ws.http_failed as f64 / ws.requests as f64 * 10000.0).round() / 10000.0) } else { None },
+                        "business_ok_requests": ws.business_ok_requests,
+                        "business_failed_requests": ws.business_failed_requests,
+                        "business_request_success_rate": if biz_tot > 0 { Some((ws.business_ok_requests as f64 / biz_tot as f64 * 10000.0).round() / 10000.0) } else { None },
+                        "latency_ms": latency_summary(&ws.latencies),
+                        "ttfb_ms": latency_summary(&ws.ttfb_latencies),
+                    }))
+                })
+                .collect();
+            summary["by_workload"] = Value::Array(by_wl);
+        }
+        if !self.phases_order.is_empty() {
+            let by_ph: Vec<Value> = self
+                .phases_order
+                .iter()
+                .filter_map(|name| {
+                    let ps = self.phases.get(name)?;
+                    let biz_tot = ps.business_ok_requests + ps.business_failed_requests;
+                    Some(json!({
+                        "name": name,
+                        "planned_iterations": ps.planned_iterations,
+                        "completed_iterations": ps.completed_iterations,
+                        "dropped_iterations": ps.dropped_iterations,
+                        "consumed_count": ps.consumed_count,
+                        "exported_count": ps.exported_count,
+                        "duration_seconds": ps.duration_seconds,
+                        "requests": ps.requests,
+                        "http_failed": ps.http_failed,
+                        "http_error_rate": if ps.requests > 0 { Some((ps.http_failed as f64 / ps.requests as f64 * 10000.0).round() / 10000.0) } else { None },
+                        "business_ok_requests": ps.business_ok_requests,
+                        "business_failed_requests": ps.business_failed_requests,
+                        "business_request_success_rate": if biz_tot > 0 { Some((ps.business_ok_requests as f64 / biz_tot as f64 * 10000.0).round() / 10000.0) } else { None },
+                        "latency_ms": latency_summary(&ps.latencies),
+                        "ttfb_ms": latency_summary(&ps.ttfb_latencies),
+                    }))
+                })
+                .collect();
+            summary["by_phase"] = Value::Array(by_ph);
         }
         if !self.slow_traces.is_empty() || !self.slow_async_traces.is_empty() {
             let mut async_slow: Vec<SlowTraceSample> = self
@@ -2598,6 +2812,8 @@ async fn execute_step(
     corr_header: Option<&str>,
     pool: Option<&HttpConnPool>,
     trace_w3c: bool,
+    workload_name: Option<&str>,
+    phase_name: Option<&str>,
 ) -> bool {
     let step_name = step["name"].as_str().unwrap_or("step");
     let method_str = step["method"].as_str().unwrap_or("GET");
@@ -2677,6 +2893,8 @@ async fn execute_step(
             &resp,
             Some(ok),
             w3c_trace_id.as_deref(),
+            workload_name,
+            phase_name,
         );
     }
 
@@ -3105,13 +3323,9 @@ pub async fn run_execution(
         }
     });
 
-    // Arrival-rate scheduler loop
-    let mut join_set: JoinSet<()> = JoinSet::new();
+    // Arrival-rate scheduler (supports classic single-stream, concurrent `workloads`, and stateful `phases`)
     let exec_arc = Arc::new(execution.clone());
     let run_id_arc = Arc::new(run_id.to_string());
-    let steps_arc = Arc::new(steps);
-    let schedule_arc = Arc::new(schedule);
-    let cum_arc = Arc::new(cumulative);
     let marker_arc = Arc::new(marker_header);
     let corr_arc = Arc::new(corr_header);
     let pool_opt = if policy.keep_alive {
@@ -3122,109 +3336,531 @@ pub async fn run_execution(
     } else {
         None
     };
-    let weighted = selection == "weighted";
-
-    let tick_ns = 1_000_000_000_u64 / rate;
-    let mut interval = tokio::time::interval(Duration::from_nanos(tick_ns.max(1)));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
 
     let mut stop_reason: Option<&'static str> = None;
-    for iter in 0..total_iters {
-        tokio::select! {
-            biased;
-            _ = stop_rx.changed() => {
-                stop_reason = *stop_rx.borrow();
+    let drained_cleanly: bool;
+
+    if let Some(workloads_arr) = execution
+        .get("workloads")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        let mut wl_drivers: JoinSet<Option<&'static str>> = JoinSet::new();
+        for wl in workloads_arr {
+            let wname = wl["name"].as_str().unwrap_or("workload").to_string();
+            let w_rate = wl["iterations_per_second"].as_u64().unwrap_or(1).max(1);
+            let w_dur = wl["duration_seconds"].as_u64().unwrap_or(dur_secs).max(1);
+            let w_iters = w_rate.saturating_mul(w_dur);
+            let w_conc = wl["max_concurrency"]
+                .as_u64()
+                .map(|c| c as usize)
+                .unwrap_or(max_conc)
+                .max(1);
+            let w_sel = wl
+                .get("selection")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sequence");
+            let w_weighted = w_sel == "weighted";
+            let w_steps = wl["steps"].as_array().cloned().unwrap_or_default();
+            let w_weights: Vec<u64> = w_steps
+                .iter()
+                .map(|s| s.get("weight").and_then(|v| v.as_u64()).unwrap_or(1))
+                .collect();
+            let w_sched = if w_weighted {
+                smooth_weighted_schedule(&w_weights, 200)
+            } else {
+                None
+            };
+            let mut w_cum = Vec::with_capacity(w_weights.len());
+            let mut w_wsum = 0_u64;
+            for w in &w_weights {
+                w_wsum += *w;
+                w_cum.push(w_wsum);
+            }
+            {
+                let mut st = agg.lock().unwrap();
+                st.record_workload_planned(&wname, w_iters);
+            }
+            let mut wl_exec = execution.clone();
+            if let Some(wh) = wl.get("headers_from_env").and_then(|v| v.as_object()) {
+                let mut merged = wl_exec
+                    .get("headers_from_env")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for (k, v) in wh {
+                    merged.insert(k.clone(), v.clone());
+                }
+                wl_exec["headers_from_env"] = Value::Object(merged);
+            }
+            let wl_exec_arc = Arc::new(wl_exec);
+            let rid = Arc::clone(&run_id_arc);
+            let mh = Arc::clone(&marker_arc);
+            let ch = Arc::clone(&corr_arc);
+            let ag = Arc::clone(&agg);
+            let av = Arc::clone(&active_vus);
+            let p_opt = pool_opt.clone();
+            let trace_w3c = policy.trace_w3c;
+            let mut local_stop_rx = stop_rx.clone();
+            let w_steps_arc = Arc::new(w_steps);
+            let w_sched_arc = Arc::new(w_sched);
+            let w_cum_arc = Arc::new(w_cum);
+            let wname_arc = Arc::new(wname);
+
+            wl_drivers.spawn(async move {
+                let w_sem = Arc::new(Semaphore::new(w_conc));
+                let mut local_join: JoinSet<()> = JoinSet::new();
+                let tick_ns = 1_000_000_000_u64 / w_rate;
+                let mut interval = tokio::time::interval(Duration::from_nanos(tick_ns.max(1)));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+                let mut local_reason: Option<&'static str> = None;
+
+                for iter in 0..w_iters {
+                    tokio::select! {
+                        biased;
+                        _ = local_stop_rx.changed() => {
+                            local_reason = *local_stop_rx.borrow();
+                            break;
+                        }
+                        _ = interval.tick() => {
+                            if let Some(r) = *local_stop_rx.borrow() {
+                                local_reason = Some(r);
+                                break;
+                            }
+                            match Arc::clone(&w_sem).try_acquire_owned() {
+                                Ok(permit) => {
+                                    let vu_now = av.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let ts = unix_secs_i64();
+                                    {
+                                        let mut st = ag.lock().unwrap();
+                                        st.record_vu(ts, vu_now);
+                                    }
+                                    let ex = Arc::clone(&wl_exec_arc);
+                                    let rid_c = Arc::clone(&rid);
+                                    let stps = Arc::clone(&w_steps_arc);
+                                    let sch = Arc::clone(&w_sched_arc);
+                                    let cum = Arc::clone(&w_cum_arc);
+                                    let mh_c = Arc::clone(&mh);
+                                    let ch_c = Arc::clone(&ch);
+                                    let ag_c = Arc::clone(&ag);
+                                    let av_c = Arc::clone(&av);
+                                    let task_pool = p_opt.clone();
+                                    let wn = Arc::clone(&wname_arc);
+                                    local_join.spawn(async move {
+                                        let trace_id = format!("{}-{}-{iter}", rid_c.as_str(), wn.as_str());
+                                        let mut extracted = HashMap::new();
+                                        let iter_ok = if w_weighted {
+                                            let idx = pick_weighted_step(iter, &sch, &cum, w_wsum);
+                                            execute_step(
+                                                &ex, &stps[idx], &rid_c, iter, vu_now, &trace_id,
+                                                &mut extracted, &ag_c, is_l2, mh_c.as_deref(), ch_c.as_deref(),
+                                                task_pool.as_ref(), trace_w3c, Some(wn.as_str()), None,
+                                            ).await
+                                        } else {
+                                            let mut all_ok = true;
+                                            for step in stps.iter() {
+                                                let ok = execute_step(
+                                                    &ex, step, &rid_c, iter, vu_now, &trace_id,
+                                                    &mut extracted, &ag_c, is_l2, mh_c.as_deref(), ch_c.as_deref(),
+                                                    task_pool.as_ref(), trace_w3c, Some(wn.as_str()), None,
+                                                ).await;
+                                                if !ok {
+                                                    all_ok = false;
+                                                }
+                                            }
+                                            all_ok
+                                        };
+                                        let end_ts = unix_secs_i64();
+                                        {
+                                            let mut st = ag_c.lock().unwrap();
+                                            st.record_iteration(end_ts, iter_ok);
+                                            st.record_workload_iter(wn.as_str());
+                                        }
+                                        av_c.fetch_sub(1, Ordering::SeqCst);
+                                        drop(permit);
+                                    });
+                                }
+                                Err(_) => {
+                                    let ts = unix_secs_i64();
+                                    let mut st = ag.lock().unwrap();
+                                    st.record_vu(ts, av.load(Ordering::SeqCst).max(w_conc));
+                                    st.record_dropped(ts);
+                                    st.record_workload_dropped(wname_arc.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+                if local_reason.is_some() && !is_l2 {
+                    local_join.abort_all();
+                    while local_join.join_next().await.is_some() {}
+                } else {
+                    let _ = tokio::time::timeout(Duration::from_secs(drain_secs), async {
+                        while local_join.join_next().await.is_some() {}
+                    })
+                    .await;
+                    local_join.abort_all();
+                    while local_join.join_next().await.is_some() {}
+                }
+                local_reason
+            });
+        }
+        let drain_res =
+            tokio::time::timeout(Duration::from_secs(dur_secs + drain_secs + 30), async {
+                while let Some(res) = wl_drivers.join_next().await {
+                    if let Ok(Some(r)) = res {
+                        if stop_reason.is_none() {
+                            stop_reason = Some(r);
+                        }
+                    }
+                }
+            })
+            .await;
+        if drain_res.is_err() {
+            wl_drivers.abort_all();
+            while wl_drivers.join_next().await.is_some() {}
+            drained_cleanly = false;
+        } else {
+            drained_cleanly = true;
+        }
+    } else if let Some(phases_arr) = execution
+        .get("phases")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        let mut pools: HashMap<String, Vec<String>> = HashMap::new();
+        let mut all_drained = true;
+
+        for ph in phases_arr {
+            if let Some(r) = *stop_rx.borrow() {
+                stop_reason = Some(r);
                 break;
             }
-            _ = interval.tick() => {
-                if let Some(r) = *stop_rx.borrow() {
-                    stop_reason = Some(r);
-                    break;
-                }
-                if started_mono.elapsed().as_secs() > dur_secs && iter >= total_iters {
-                    break;
-                }
-                match Arc::clone(&sem).try_acquire_owned() {
-                    Ok(permit) => {
-                        let vu_now = active_vus.fetch_add(1, Ordering::SeqCst) + 1;
-                        let ts = unix_secs_i64();
-                        {
-                            let mut st = agg.lock().unwrap();
-                            st.record_vu(ts, vu_now);
-                        }
-                        let ex = Arc::clone(&exec_arc);
-                        let rid = Arc::clone(&run_id_arc);
-                        let stps = Arc::clone(&steps_arc);
-                        let sch = Arc::clone(&schedule_arc);
-                        let cum = Arc::clone(&cum_arc);
-                        let mh = Arc::clone(&marker_arc);
-                        let ch = Arc::clone(&corr_arc);
-                        let ag = Arc::clone(&agg);
-                        let av = Arc::clone(&active_vus);
-                        let task_pool = pool_opt.clone();
-                        let trace_w3c = policy.trace_w3c;
-                        join_set.spawn(async move {
-                            let trace_id = format!("{}-{iter}", rid.as_str());
-                            let mut extracted = HashMap::new();
-                            let iter_ok = if weighted {
-                                let idx = pick_weighted_step(iter, &sch, &cum, w_sum);
-                                execute_step(
-                                    &ex, &stps[idx], &rid, iter, vu_now, &trace_id,
-                                    &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
-                                    task_pool.as_ref(), trace_w3c,
-                                ).await
-                            } else {
-                                let mut all_ok = true;
-                                for step in stps.iter() {
-                                    let ok = execute_step(
-                                        &ex, step, &rid, iter, vu_now, &trace_id,
-                                        &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
-                                        task_pool.as_ref(), trace_w3c,
-                                    ).await;
-                                    if !ok {
-                                        all_ok = false;
-                                    }
-                                }
-                                all_ok
-                            };
-                            let end_ts = unix_secs_i64();
-                            {
-                                let mut st = ag.lock().unwrap();
-                                st.record_iteration(end_ts, iter_ok);
-                            }
-                            av.fetch_sub(1, Ordering::SeqCst);
-                            drop(permit);
-                        });
+            let pname = ph["name"].as_str().unwrap_or("phase").to_string();
+            let p_rate = ph["iterations_per_second"].as_u64().unwrap_or(rate).max(1);
+            let p_dur = ph["duration_seconds"].as_u64().unwrap_or(dur_secs).max(1);
+            let p_conc = ph["max_concurrency"]
+                .as_u64()
+                .map(|c| c as usize)
+                .unwrap_or(max_conc)
+                .max(1);
+            let p_sel = ph
+                .get("selection")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sequence");
+            let p_weighted = p_sel == "weighted";
+            let p_steps = ph["steps"].as_array().cloned().unwrap_or_default();
+            let p_weights: Vec<u64> = p_steps
+                .iter()
+                .map(|s| s.get("weight").and_then(|v| v.as_u64()).unwrap_or(1))
+                .collect();
+            let p_sched = if p_weighted {
+                smooth_weighted_schedule(&p_weights, 200)
+            } else {
+                None
+            };
+            let mut p_cum = Vec::with_capacity(p_weights.len());
+            let mut p_wsum = 0_u64;
+            for w in &p_weights {
+                p_wsum += *w;
+                p_cum.push(p_wsum);
+            }
+
+            let from_pool_name = ph
+                .get("from_pool")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let pool_items: Vec<String> = match &from_pool_name {
+                Some(fp) => {
+                    let mut items = pools.get(fp).cloned().unwrap_or_default();
+                    if let Some(limit) = ph.get("count").and_then(|v| v.as_u64()) {
+                        items.truncate(limit as usize);
                     }
-                    Err(_) => {
-                        let ts = unix_secs_i64();
-                        let mut st = agg.lock().unwrap();
-                        st.record_vu(ts, max_conc);
-                        st.record_dropped(ts);
+                    items
+                }
+                None => Vec::new(),
+            };
+            let consumed_count = pool_items.len() as u64;
+            let p_iters = if from_pool_name.is_some() {
+                consumed_count
+            } else if let Some(c) = ph.get("count").and_then(|v| v.as_u64()) {
+                c
+            } else {
+                p_rate.saturating_mul(p_dur)
+            };
+
+            let export_spec = ph
+                .get("export_pool")
+                .and_then(|v| v.as_object())
+                .and_then(|m| {
+                    Some((
+                        m.get("pool")?.as_str()?.to_string(),
+                        m.get("from_extract")?.as_str()?.to_string(),
+                    ))
+                });
+            let exported_buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+            let mut ph_exec = execution.clone();
+            if let Some(ph_h) = ph.get("headers_from_env").and_then(|v| v.as_object()) {
+                let mut merged = ph_exec
+                    .get("headers_from_env")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for (k, v) in ph_h {
+                    merged.insert(k.clone(), v.clone());
+                }
+                ph_exec["headers_from_env"] = Value::Object(merged);
+            }
+            let ph_exec_arc = Arc::new(ph_exec);
+            let p_steps_arc = Arc::new(p_steps);
+            let p_sched_arc = Arc::new(p_sched);
+            let p_cum_arc = Arc::new(p_cum);
+            let pname_arc = Arc::new(pname.clone());
+            let p_sem = Arc::new(Semaphore::new(p_conc));
+            let mut ph_join: JoinSet<()> = JoinSet::new();
+            let ph_started = Instant::now();
+
+            let tick_ns = 1_000_000_000_u64 / p_rate;
+            let mut interval = tokio::time::interval(Duration::from_nanos(tick_ns.max(1)));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+
+            for iter in 0..p_iters {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        stop_reason = *stop_rx.borrow();
+                        break;
+                    }
+                    _ = interval.tick() => {
+                        if let Some(r) = *stop_rx.borrow() {
+                            stop_reason = Some(r);
+                            break;
+                        }
+                        let pool_item = if let Some(ref fp) = from_pool_name {
+                            pool_items.get(iter as usize).map(|v| (fp.clone(), v.clone()))
+                        } else {
+                            None
+                        };
+                        match Arc::clone(&p_sem).try_acquire_owned() {
+                            Ok(permit) => {
+                                let vu_now = active_vus.fetch_add(1, Ordering::SeqCst) + 1;
+                                let ts = unix_secs_i64();
+                                {
+                                    let mut st = agg.lock().unwrap();
+                                    st.record_vu(ts, vu_now);
+                                }
+                                let ex = Arc::clone(&ph_exec_arc);
+                                let rid = Arc::clone(&run_id_arc);
+                                let stps = Arc::clone(&p_steps_arc);
+                                let sch = Arc::clone(&p_sched_arc);
+                                let cum = Arc::clone(&p_cum_arc);
+                                let mh = Arc::clone(&marker_arc);
+                                let ch = Arc::clone(&corr_arc);
+                                let ag = Arc::clone(&agg);
+                                let av = Arc::clone(&active_vus);
+                                let task_pool = pool_opt.clone();
+                                let trace_w3c = policy.trace_w3c;
+                                let pn = Arc::clone(&pname_arc);
+                                let exp_key = export_spec.as_ref().map(|(_, k)| k.clone());
+                                let exp_buf = Arc::clone(&exported_buf);
+
+                                ph_join.spawn(async move {
+                                    let trace_id = format!("{}-{}-{iter}", rid.as_str(), pn.as_str());
+                                    let mut extracted = HashMap::new();
+                                    if let Some((fp, val)) = pool_item {
+                                        extracted.insert(format!("pool.{fp}"), val);
+                                    }
+                                    let iter_ok = if p_weighted {
+                                        let idx = pick_weighted_step(iter, &sch, &cum, p_wsum);
+                                        execute_step(
+                                            &ex, &stps[idx], &rid, iter, vu_now, &trace_id,
+                                            &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
+                                            task_pool.as_ref(), trace_w3c, None, Some(pn.as_str()),
+                                        ).await
+                                    } else {
+                                        let mut all_ok = true;
+                                        for step in stps.iter() {
+                                            let ok = execute_step(
+                                                &ex, step, &rid, iter, vu_now, &trace_id,
+                                                &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
+                                                task_pool.as_ref(), trace_w3c, None, Some(pn.as_str()),
+                                            ).await;
+                                            if !ok {
+                                                all_ok = false;
+                                            }
+                                        }
+                                        all_ok
+                                    };
+                                    if iter_ok {
+                                        if let Some(ref ek) = exp_key {
+                                            if let Some(val) = extracted.get(ek) {
+                                                exp_buf.lock().unwrap().push(val.clone());
+                                            }
+                                        }
+                                    }
+                                    let end_ts = unix_secs_i64();
+                                    {
+                                        let mut st = ag.lock().unwrap();
+                                        st.record_iteration(end_ts, iter_ok);
+                                        st.record_phase_iter(pn.as_str());
+                                    }
+                                    av.fetch_sub(1, Ordering::SeqCst);
+                                    drop(permit);
+                                });
+                            }
+                            Err(_) => {
+                                let ts = unix_secs_i64();
+                                let mut st = agg.lock().unwrap();
+                                st.record_vu(ts, p_conc);
+                                st.record_dropped(ts);
+                                st.record_phase_dropped(pname_arc.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ph_drain = tokio::time::timeout(Duration::from_secs(drain_secs), async {
+                while ph_join.join_next().await.is_some() {}
+            })
+            .await;
+            if ph_drain.is_err() {
+                ph_join.abort_all();
+                while ph_join.join_next().await.is_some() {}
+                all_drained = false;
+            }
+            let exported_count = if let Some((pool_name, _)) = export_spec {
+                let items = exported_buf.lock().unwrap().clone();
+                let n = items.len() as u64;
+                pools.insert(pool_name, items);
+                n
+            } else {
+                0
+            };
+            {
+                let mut st = agg.lock().unwrap();
+                st.record_phase_meta(
+                    &pname,
+                    p_iters,
+                    consumed_count,
+                    exported_count,
+                    ph_started.elapsed().as_secs_f64(),
+                );
+            }
+            if stop_reason.is_some() || !all_drained {
+                break;
+            }
+        }
+        drained_cleanly = all_drained;
+    } else {
+        let mut join_set: JoinSet<()> = JoinSet::new();
+        let steps_arc = Arc::new(steps);
+        let schedule_arc = Arc::new(schedule);
+        let cum_arc = Arc::new(cumulative);
+        let weighted = selection == "weighted";
+
+        let tick_ns = 1_000_000_000_u64 / rate;
+        let mut interval = tokio::time::interval(Duration::from_nanos(tick_ns.max(1)));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+
+        for iter in 0..total_iters {
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {
+                    stop_reason = *stop_rx.borrow();
+                    break;
+                }
+                _ = interval.tick() => {
+                    if let Some(r) = *stop_rx.borrow() {
+                        stop_reason = Some(r);
+                        break;
+                    }
+                    if started_mono.elapsed().as_secs() > dur_secs && iter >= total_iters {
+                        break;
+                    }
+                    match Arc::clone(&sem).try_acquire_owned() {
+                        Ok(permit) => {
+                            let vu_now = active_vus.fetch_add(1, Ordering::SeqCst) + 1;
+                            let ts = unix_secs_i64();
+                            {
+                                let mut st = agg.lock().unwrap();
+                                st.record_vu(ts, vu_now);
+                            }
+                            let ex = Arc::clone(&exec_arc);
+                            let rid = Arc::clone(&run_id_arc);
+                            let stps = Arc::clone(&steps_arc);
+                            let sch = Arc::clone(&schedule_arc);
+                            let cum = Arc::clone(&cum_arc);
+                            let mh = Arc::clone(&marker_arc);
+                            let ch = Arc::clone(&corr_arc);
+                            let ag = Arc::clone(&agg);
+                            let av = Arc::clone(&active_vus);
+                            let task_pool = pool_opt.clone();
+                            let trace_w3c = policy.trace_w3c;
+                            join_set.spawn(async move {
+                                let trace_id = format!("{}-{iter}", rid.as_str());
+                                let mut extracted = HashMap::new();
+                                let iter_ok = if weighted {
+                                    let idx = pick_weighted_step(iter, &sch, &cum, w_sum);
+                                    execute_step(
+                                        &ex, &stps[idx], &rid, iter, vu_now, &trace_id,
+                                        &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
+                                        task_pool.as_ref(), trace_w3c, None, None,
+                                    ).await
+                                } else {
+                                    let mut all_ok = true;
+                                    for step in stps.iter() {
+                                        let ok = execute_step(
+                                            &ex, step, &rid, iter, vu_now, &trace_id,
+                                            &mut extracted, &ag, is_l2, mh.as_deref(), ch.as_deref(),
+                                            task_pool.as_ref(), trace_w3c, None, None,
+                                        ).await;
+                                        if !ok {
+                                            all_ok = false;
+                                        }
+                                    }
+                                    all_ok
+                                };
+                                let end_ts = unix_secs_i64();
+                                {
+                                    let mut st = ag.lock().unwrap();
+                                    st.record_iteration(end_ts, iter_ok);
+                                }
+                                av.fetch_sub(1, Ordering::SeqCst);
+                                drop(permit);
+                            });
+                        }
+                        Err(_) => {
+                            let ts = unix_secs_i64();
+                            let mut st = agg.lock().unwrap();
+                            st.record_vu(ts, max_conc);
+                            st.record_dropped(ts);
+                        }
                     }
                 }
             }
         }
-    }
 
-    // Drain in-flight tasks (or abort immediately on hard guard stop for L1)
-    let drained_cleanly = if stop_reason.is_some() && !is_l2 {
-        join_set.abort_all();
-        while join_set.join_next().await.is_some() {}
-        true
-    } else {
-        let drain_res = tokio::time::timeout(Duration::from_secs(drain_secs), async {
-            while join_set.join_next().await.is_some() {}
-        })
-        .await;
-        if drain_res.is_err() {
+        // Drain in-flight tasks (or abort immediately on hard guard stop for L1)
+        drained_cleanly = if stop_reason.is_some() && !is_l2 {
             join_set.abort_all();
             while join_set.join_next().await.is_some() {}
-            false
-        } else {
             true
-        }
-    };
+        } else {
+            let drain_res = tokio::time::timeout(Duration::from_secs(drain_secs), async {
+                while join_set.join_next().await.is_some() {}
+            })
+            .await;
+            if drain_res.is_err() {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                false
+            } else {
+                true
+            }
+        };
+    }
 
     stop_flag.store(true, Ordering::Relaxed);
     guard_handle.abort();
@@ -3444,6 +4080,8 @@ mod tests {
                 &resp,
                 Some(true),
                 Some(&tid),
+                None,
+                None,
             );
             let (term_ok, timed_out, comp_ms) = if i == 0 {
                 (false, true, 30_000.0)

@@ -3,7 +3,7 @@
 use crate::i18n::{self, Lang};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -341,6 +341,12 @@ fn validate_placeholders(
         if let Some(var) = tok.strip_prefix("extracted.") {
             if allow_extracted && extract_var_ok(var) {
                 refs.insert(var.to_string());
+                continue;
+            }
+        }
+        if let Some(pool_var) = tok.strip_prefix("pool.") {
+            if allow_extracted && extract_var_ok(pool_var) {
+                refs.insert(format!("pool.{pool_var}"));
                 continue;
             }
         }
@@ -1382,58 +1388,405 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
         let smap = as_object(Some(sv), &slbl)?;
         check_keys(
             smap,
-            &["name", "steps", "selection", "headers_from_env"],
+            &[
+                "name",
+                "steps",
+                "workloads",
+                "phases",
+                "selection",
+                "headers_from_env",
+            ],
             &slbl,
         )?;
         let sname = safe_label(smap.get("name"), &format!("{slbl}.name"))?;
-        let selection = match smap.get("selection") {
-            Some(v) => v
-                .as_str()
-                .ok_or_else(|| PlanInputError(format!("{slbl}.selection is unsupported")))?,
-            None => "sequence",
-        };
-        if !matches!(selection, "sequence" | "weighted") {
-            return fail(format!("{slbl}.selection is unsupported"));
-        }
         let shdrs = match smap.get("headers_from_env").filter(|v| !v.is_null()) {
             Some(v) => validate_headers_from_env(v, &format!("{slbl}.headers_from_env"))?,
             None => BTreeMap::new(),
         };
-        let raw_steps = smap
-            .get("steps")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| PlanInputError(format!("{slbl}.steps must be a non-empty array")))?;
-        if raw_steps.is_empty() {
-            return fail(format!("{slbl}.steps must be a non-empty array"));
+        let has_steps = smap.get("steps").filter(|v| !v.is_null()).is_some();
+        let has_workloads = smap.get("workloads").filter(|v| !v.is_null()).is_some();
+        let has_phases = smap.get("phases").filter(|v| !v.is_null()).is_some();
+        let mode_count =
+            usize::from(has_steps) + usize::from(has_workloads) + usize::from(has_phases);
+        if mode_count != 1 {
+            return fail(format!(
+                "{slbl} must specify exactly one of steps, workloads, or phases"
+            ));
         }
-        let mut steps = Vec::with_capacity(raw_steps.len());
-        let mut step_names = HashSet::new();
-        for (i, st) in raw_steps.iter().enumerate() {
-            let norm = validate_step(st, &format!("{slbl}.steps[{i}]"), selection, level)?;
-            if selection == "weighted" {
-                let n = norm["name"].as_str().unwrap_or("").to_string();
-                if !step_names.insert(n) {
-                    return fail(format!(
-                        "{slbl}.steps must have unique names in weighted mode"
-                    ));
-                }
-            }
-            steps.push(norm);
-        }
-        let mut sobj = json!({"name": sname, "steps": steps});
-        if selection != "sequence" {
-            sobj["selection"] = json!(selection);
-        }
+
+        let mut sobj = json!({"name": sname});
         if !shdrs.is_empty() {
             sobj["headers_from_env"] = json!(shdrs);
+        }
+
+        if has_steps {
+            let selection = match smap.get("selection") {
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| PlanInputError(format!("{slbl}.selection is unsupported")))?,
+                None => "sequence",
+            };
+            if !matches!(selection, "sequence" | "weighted") {
+                return fail(format!("{slbl}.selection is unsupported"));
+            }
+            let raw_steps = smap
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| PlanInputError(format!("{slbl}.steps must be a non-empty array")))?;
+            if raw_steps.is_empty() {
+                return fail(format!("{slbl}.steps must be a non-empty array"));
+            }
+            let mut steps = Vec::with_capacity(raw_steps.len());
+            let mut step_names = HashSet::new();
+            for (i, st) in raw_steps.iter().enumerate() {
+                let norm = validate_step(st, &format!("{slbl}.steps[{i}]"), selection, level)?;
+                if selection == "weighted" {
+                    let n = norm["name"].as_str().unwrap_or("").to_string();
+                    if !step_names.insert(n) {
+                        return fail(format!(
+                            "{slbl}.steps must have unique names in weighted mode"
+                        ));
+                    }
+                }
+                steps.push(norm);
+            }
+            sobj["steps"] = json!(steps);
+            if selection != "sequence" {
+                sobj["selection"] = json!(selection);
+            }
+        } else if has_workloads {
+            if smap.get("selection").filter(|v| !v.is_null()).is_some() {
+                return fail(format!(
+                    "{slbl}.selection must be declared on each workload when using workloads"
+                ));
+            }
+            let raw_wls = smap
+                .get("workloads")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    PlanInputError(format!("{slbl}.workloads must be a non-empty array"))
+                })?;
+            if raw_wls.is_empty() || raw_wls.len() > 16 {
+                return fail(format!(
+                    "{slbl}.workloads must contain between 1 and 16 workloads"
+                ));
+            }
+            let mut wl_names = HashSet::new();
+            let mut workloads = Vec::with_capacity(raw_wls.len());
+            for (wi, wv) in raw_wls.iter().enumerate() {
+                let wlbl = format!("{slbl}.workloads[{wi}]");
+                let wmap = as_object(Some(wv), &wlbl)?;
+                check_keys(
+                    wmap,
+                    &[
+                        "name",
+                        "iterations_per_second",
+                        "duration_seconds",
+                        "max_concurrency",
+                        "selection",
+                        "headers_from_env",
+                        "steps",
+                    ],
+                    &wlbl,
+                )?;
+                let wname = safe_label(wmap.get("name"), &format!("{wlbl}.name"))?;
+                if !wl_names.insert(wname.clone()) {
+                    return fail(format!(
+                        "{slbl}.workloads contains duplicate workload names"
+                    ));
+                }
+                let w_ips = positive_int(
+                    wmap.get("iterations_per_second"),
+                    &format!("{wlbl}.iterations_per_second"),
+                    None,
+                )?;
+                let w_dur = match wmap.get("duration_seconds").filter(|v| !v.is_null()) {
+                    Some(v) => positive_int(Some(v), &format!("{wlbl}.duration_seconds"), None)?,
+                    None => dur,
+                };
+                let w_conc = match wmap.get("max_concurrency").filter(|v| !v.is_null()) {
+                    Some(v) => Some(positive_int(
+                        Some(v),
+                        &format!("{wlbl}.max_concurrency"),
+                        Some(MAX_CONCURRENCY),
+                    )?),
+                    None => None,
+                };
+                let w_sel = match wmap.get("selection") {
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        PlanInputError(format!("{wlbl}.selection is unsupported"))
+                    })?,
+                    None => "sequence",
+                };
+                if !matches!(w_sel, "sequence" | "weighted") {
+                    return fail(format!("{wlbl}.selection is unsupported"));
+                }
+                let w_hdrs = match wmap.get("headers_from_env").filter(|v| !v.is_null()) {
+                    Some(v) => validate_headers_from_env(v, &format!("{wlbl}.headers_from_env"))?,
+                    None => BTreeMap::new(),
+                };
+                let raw_steps = wmap
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        PlanInputError(format!("{wlbl}.steps must be a non-empty array"))
+                    })?;
+                if raw_steps.is_empty() {
+                    return fail(format!("{wlbl}.steps must be a non-empty array"));
+                }
+                let mut w_steps = Vec::with_capacity(raw_steps.len());
+                let mut w_step_names = HashSet::new();
+                for (i, st) in raw_steps.iter().enumerate() {
+                    let norm = validate_step(st, &format!("{wlbl}.steps[{i}]"), w_sel, level)?;
+                    if w_sel == "weighted" {
+                        let n = norm["name"].as_str().unwrap_or("").to_string();
+                        if !w_step_names.insert(n) {
+                            return fail(format!(
+                                "{wlbl}.steps must have unique names in weighted mode"
+                            ));
+                        }
+                    }
+                    w_steps.push(norm);
+                }
+                let mut wobj = json!({
+                    "name": wname,
+                    "iterations_per_second": w_ips,
+                    "duration_seconds": w_dur,
+                    "steps": w_steps,
+                });
+                if let Some(c) = w_conc {
+                    wobj["max_concurrency"] = json!(c);
+                }
+                if w_sel != "sequence" {
+                    wobj["selection"] = json!(w_sel);
+                }
+                if !w_hdrs.is_empty() {
+                    wobj["headers_from_env"] = json!(w_hdrs);
+                }
+                workloads.push(wobj);
+            }
+            sobj["workloads"] = json!(workloads);
+        } else {
+            if !is_write_lvl {
+                return fail(format!("{slbl}.phases is only supported in L2/L3 plans"));
+            }
+            if smap.get("selection").filter(|v| !v.is_null()).is_some() {
+                return fail(format!(
+                    "{slbl}.selection must be declared on each phase when using phases"
+                ));
+            }
+            let raw_phases = smap
+                .get("phases")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    PlanInputError(format!("{slbl}.phases must be a non-empty array"))
+                })?;
+            if raw_phases.is_empty() || raw_phases.len() > 16 {
+                return fail(format!(
+                    "{slbl}.phases must contain between 1 and 16 phases"
+                ));
+            }
+            let mut phase_names = HashSet::new();
+            let mut exported_pools: HashSet<String> = HashSet::new();
+            let mut phases = Vec::with_capacity(raw_phases.len());
+            for (pi, pv) in raw_phases.iter().enumerate() {
+                let plbl = format!("{slbl}.phases[{pi}]");
+                let pmap = as_object(Some(pv), &plbl)?;
+                check_keys(
+                    pmap,
+                    &[
+                        "name",
+                        "iterations_per_second",
+                        "duration_seconds",
+                        "count",
+                        "max_concurrency",
+                        "selection",
+                        "headers_from_env",
+                        "steps",
+                        "export_pool",
+                        "from_pool",
+                    ],
+                    &plbl,
+                )?;
+                let pname = safe_label(pmap.get("name"), &format!("{plbl}.name"))?;
+                if !phase_names.insert(pname.clone()) {
+                    return fail(format!("{slbl}.phases contains duplicate phase names"));
+                }
+                let p_ips = match pmap.get("iterations_per_second").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        positive_int(Some(v), &format!("{plbl}.iterations_per_second"), None)?
+                    }
+                    None => ips,
+                };
+                let p_dur = match pmap.get("duration_seconds").filter(|v| !v.is_null()) {
+                    Some(v) => Some(positive_int(
+                        Some(v),
+                        &format!("{plbl}.duration_seconds"),
+                        None,
+                    )?),
+                    None => None,
+                };
+                let p_count = match pmap.get("count").filter(|v| !v.is_null()) {
+                    Some(v) => Some(positive_int(Some(v), &format!("{plbl}.count"), None)?),
+                    None => None,
+                };
+                let p_conc = match pmap.get("max_concurrency").filter(|v| !v.is_null()) {
+                    Some(v) => Some(positive_int(
+                        Some(v),
+                        &format!("{plbl}.max_concurrency"),
+                        Some(MAX_CONCURRENCY),
+                    )?),
+                    None => None,
+                };
+                let p_sel = match pmap.get("selection") {
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        PlanInputError(format!("{plbl}.selection is unsupported"))
+                    })?,
+                    None => "sequence",
+                };
+                if !matches!(p_sel, "sequence" | "weighted") {
+                    return fail(format!("{plbl}.selection is unsupported"));
+                }
+                let p_hdrs = match pmap.get("headers_from_env").filter(|v| !v.is_null()) {
+                    Some(v) => validate_headers_from_env(v, &format!("{plbl}.headers_from_env"))?,
+                    None => BTreeMap::new(),
+                };
+                let from_pool = match pmap.get("from_pool").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let pool_name = safe_label(Some(v), &format!("{plbl}.from_pool"))?;
+                        if !extract_var_ok(&pool_name) || !exported_pools.contains(&pool_name) {
+                            return fail(format!(
+                                "{plbl}.from_pool must reference a pool exported by an earlier phase"
+                            ));
+                        }
+                        Some(pool_name)
+                    }
+                    None => None,
+                };
+                let raw_steps = pmap
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        PlanInputError(format!("{plbl}.steps must be a non-empty array"))
+                    })?;
+                if raw_steps.is_empty() {
+                    return fail(format!("{plbl}.steps must be a non-empty array"));
+                }
+                let mut p_steps = Vec::with_capacity(raw_steps.len());
+                let mut p_step_names = HashSet::new();
+                let mut phase_extracts = HashSet::new();
+                for (i, st) in raw_steps.iter().enumerate() {
+                    let norm = validate_step(st, &format!("{plbl}.steps[{i}]"), p_sel, level)?;
+                    if p_sel == "weighted" {
+                        let n = norm["name"].as_str().unwrap_or("").to_string();
+                        if !p_step_names.insert(n) {
+                            return fail(format!(
+                                "{plbl}.steps must have unique names in weighted mode"
+                            ));
+                        }
+                    }
+                    if let Some(ext) = norm.get("extract").and_then(|v| v.as_object()) {
+                        for k in ext.keys() {
+                            phase_extracts.insert(k.clone());
+                        }
+                    }
+                    // Verify any {{pool.X}} references in path/poll.path match from_pool
+                    let path_refs = validate_placeholders(
+                        norm["path"].as_str().unwrap_or(""),
+                        &format!("{plbl}.steps[{i}].path"),
+                        true,
+                        true,
+                    )?;
+                    for r in path_refs {
+                        if let Some(pname_ref) = r.strip_prefix("pool.") {
+                            if from_pool.as_deref() != Some(pname_ref) {
+                                return fail(format!(
+                                    "{plbl}.steps[{i}] references {{{{pool.{pname_ref}}}}} without matching from_pool"
+                                ));
+                            }
+                        }
+                    }
+                    p_steps.push(norm);
+                }
+                let export_pool = match pmap.get("export_pool").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let emap = as_object(Some(v), &format!("{plbl}.export_pool"))?;
+                        check_keys(
+                            emap,
+                            &["pool", "from_extract"],
+                            &format!("{plbl}.export_pool"),
+                        )?;
+                        let pool_name =
+                            safe_label(emap.get("pool"), &format!("{plbl}.export_pool.pool"))?;
+                        let from_ext = safe_label(
+                            emap.get("from_extract"),
+                            &format!("{plbl}.export_pool.from_extract"),
+                        )?;
+                        if !extract_var_ok(&pool_name) || !extract_var_ok(&from_ext) {
+                            return fail(format!(
+                                "{plbl}.export_pool names must be valid identifiers"
+                            ));
+                        }
+                        if !phase_extracts.contains(&from_ext) {
+                            return fail(format!(
+                                "{plbl}.export_pool.from_extract must match a step extract key in the same phase"
+                            ));
+                        }
+                        exported_pools.insert(pool_name.clone());
+                        Some(json!({"pool": pool_name, "from_extract": from_ext}))
+                    }
+                    None => None,
+                };
+
+                let mut pobj = json!({
+                    "name": pname,
+                    "iterations_per_second": p_ips,
+                    "steps": p_steps,
+                });
+                if let Some(d) = p_dur {
+                    pobj["duration_seconds"] = json!(d);
+                }
+                if let Some(c) = p_count {
+                    pobj["count"] = json!(c);
+                }
+                if let Some(c) = p_conc {
+                    pobj["max_concurrency"] = json!(c);
+                }
+                if p_sel != "sequence" {
+                    pobj["selection"] = json!(p_sel);
+                }
+                if !p_hdrs.is_empty() {
+                    pobj["headers_from_env"] = json!(p_hdrs);
+                }
+                if let Some(fp) = from_pool {
+                    pobj["from_pool"] = json!(fp);
+                }
+                if let Some(ep) = export_pool {
+                    pobj["export_pool"] = ep;
+                }
+                phases.push(pobj);
+            }
+            sobj["phases"] = json!(phases);
         }
         scenarios.push(sobj);
     }
 
     let max_poll_timeout_ms: i64 = scenarios
         .iter()
-        .filter_map(|sc| sc["steps"].as_array())
-        .flatten()
+        .flat_map(|sc| {
+            let direct = sc["steps"].as_array().into_iter().flatten();
+            let wls = sc["workloads"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|w| w["steps"].as_array().into_iter().flatten());
+            let phs = sc["phases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|p| p["steps"].as_array().into_iter().flatten());
+            direct.chain(wls).chain(phs)
+        })
         .filter_map(|st| st.pointer("/poll/timeout_ms").and_then(|v| v.as_i64()))
         .max()
         .unwrap_or(0);
@@ -1622,19 +1975,16 @@ pub fn review_plan(spec: &Value) -> Result<Value> {
         all_findings.insert(f.clone());
     }
 
-    let mut out_scenarios = Vec::new();
-    for sc in doc["scenarios"].as_array().unwrap() {
-        let mut findings: BTreeSet<String> = iso_notices.iter().cloned().collect();
-        let mut blocking: BTreeSet<String> = BTreeSet::new();
-        for f in target_findings
-            .iter()
-            .chain(&control_findings)
-            .chain(&iso_blocking)
-        {
-            blocking.insert(f.clone());
-        }
-        let steps = sc["steps"].as_array().unwrap();
+    let review_steps = |steps: &[Value],
+                        from_pool: Option<&str>,
+                        blocking: &mut BTreeSet<String>,
+                        findings: &mut BTreeSet<String>|
+     -> Result<i64> {
         let mut avail_extracts: HashSet<String> = HashSet::new();
+        if let Some(fp) = from_pool {
+            avail_extracts.insert(format!("pool.{fp}"));
+        }
+        let mut max_poll_ms = 0_i64;
         for st in steps {
             let method = st["method"].as_str().unwrap_or("");
             let method_ok = if is_write_lvl {
@@ -1683,21 +2033,122 @@ pub fn review_plan(spec: &Value) -> Result<Value> {
                             if !needed.is_subset(&avail_extracts) {
                                 blocking.insert("ASYNC_TERMINAL_CONTRACT_MISSING".into());
                             }
+                            max_poll_ms = max_poll_ms
+                                .max(poll.get("timeout_ms").and_then(|v| v.as_i64()).unwrap_or(0));
                         }
                     }
                 }
             }
         }
-        let selection = sc
-            .get("selection")
-            .and_then(|v| v.as_str())
-            .unwrap_or("sequence");
-        let rpi = if selection == "weighted" {
-            1_i64
+        Ok(max_poll_ms)
+    };
+
+    let mut out_scenarios = Vec::new();
+    for sc in doc["scenarios"].as_array().unwrap() {
+        let mut findings: BTreeSet<String> = iso_notices.iter().cloned().collect();
+        let mut blocking: BTreeSet<String> = BTreeSet::new();
+        for f in target_findings
+            .iter()
+            .chain(&control_findings)
+            .chain(&iso_blocking)
+        {
+            blocking.insert(f.clone());
+        }
+
+        let (sc_iterations, rpi, req_count, sc_poll_ms, selection) = if let Some(steps) =
+            sc.get("steps").and_then(|v| v.as_array())
+        {
+            let sc_poll_ms = review_steps(steps, None, &mut blocking, &mut findings)?;
+            let selection = sc
+                .get("selection")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sequence");
+            let rpi = if selection == "weighted" {
+                1_i64
+            } else {
+                steps.len() as i64
+            };
+            (
+                iterations,
+                rpi,
+                iterations * rpi,
+                sc_poll_ms,
+                Some(selection),
+            )
+        } else if let Some(wls) = sc.get("workloads").and_then(|v| v.as_array()) {
+            let mut tot_iters = 0_i64;
+            let mut tot_reqs = 0_i64;
+            let mut max_poll = 0_i64;
+            for wl in wls {
+                let steps = wl["steps"].as_array().unwrap();
+                max_poll = max_poll.max(review_steps(steps, None, &mut blocking, &mut findings)?);
+                let w_ips = wl["iterations_per_second"].as_i64().unwrap_or(1);
+                let w_dur = wl["duration_seconds"].as_i64().unwrap_or(dur);
+                let w_sel = wl
+                    .get("selection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sequence");
+                let w_rpi = if w_sel == "weighted" {
+                    1_i64
+                } else {
+                    steps.len() as i64
+                };
+                let w_iters = w_ips.saturating_mul(w_dur);
+                tot_iters = tot_iters.saturating_add(w_iters);
+                tot_reqs = tot_reqs.saturating_add(w_iters.saturating_mul(w_rpi));
+            }
+            let eff_rpi = if tot_iters > 0 {
+                (tot_reqs / tot_iters).max(1)
+            } else {
+                1
+            };
+            (tot_iters, eff_rpi, tot_reqs, max_poll, None)
         } else {
-            steps.len() as i64
+            let phases = sc["phases"].as_array().unwrap();
+            let mut tot_iters = 0_i64;
+            let mut tot_reqs = 0_i64;
+            let mut max_poll = 0_i64;
+            let mut pool_counts: HashMap<String, i64> = HashMap::new();
+            for ph in phases {
+                let steps = ph["steps"].as_array().unwrap();
+                let fp = ph.get("from_pool").and_then(|v| v.as_str());
+                max_poll = max_poll.max(review_steps(steps, fp, &mut blocking, &mut findings)?);
+                let p_ips = ph["iterations_per_second"].as_i64().unwrap_or(ips);
+                let p_dur = ph["duration_seconds"].as_i64().unwrap_or(dur);
+                let p_iters = if let Some(c) = ph.get("count").and_then(|v| v.as_i64()) {
+                    c
+                } else if let Some(pool_name) = fp {
+                    *pool_counts.get(pool_name).unwrap_or(&(p_ips * p_dur))
+                } else {
+                    p_ips.saturating_mul(p_dur)
+                };
+                if let Some(ep_name) = ph
+                    .get("export_pool")
+                    .and_then(|v| v.get("pool"))
+                    .and_then(|v| v.as_str())
+                {
+                    pool_counts.insert(ep_name.to_string(), p_iters);
+                }
+                let p_sel = ph
+                    .get("selection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sequence");
+                let p_rpi = if p_sel == "weighted" {
+                    1_i64
+                } else {
+                    steps.len() as i64
+                };
+                tot_iters = tot_iters.saturating_add(p_iters);
+                tot_reqs = tot_reqs.saturating_add(p_iters.saturating_mul(p_rpi));
+            }
+            let eff_rpi = if tot_iters > 0 {
+                (tot_reqs / tot_iters).max(1)
+            } else {
+                1
+            };
+            (tot_iters, eff_rpi, tot_reqs, max_poll, None)
         };
-        let req_count = iterations * rpi;
+
         if req_count > max_tot {
             blocking.insert("REQUEST_BUDGET_EXCEEDED".into());
         }
@@ -1706,11 +2157,6 @@ pub fn review_plan(spec: &Value) -> Result<Value> {
             .get("max_concurrency_auto")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let sc_poll_ms = steps
-            .iter()
-            .filter_map(|st| st.pointer("/poll/timeout_ms").and_then(|v| v.as_i64()))
-            .max()
-            .unwrap_or(0);
         if is_write_lvl && !max_conc_auto && sc_poll_ms > 0 {
             let min_safe = (ips.saturating_mul(8)).min(500);
             if max_conc > 0 && max_conc < min_safe {
@@ -1733,15 +2179,25 @@ pub fn review_plan(spec: &Value) -> Result<Value> {
         let mut sout = json!({
             "name": sc["name"],
             "status": status,
-            "iterations": iterations,
+            "iterations": sc_iterations,
             "requests_per_iteration": rpi,
             "request_count": req_count,
             "blocking_findings": blocking.into_iter().collect::<Vec<_>>(),
             "findings": findings.into_iter().collect::<Vec<_>>(),
-            "steps": sc["steps"],
         });
-        if selection != "sequence" {
-            sout["selection"] = json!(selection);
+        if let Some(st) = sc.get("steps") {
+            sout["steps"] = st.clone();
+        }
+        if let Some(wl) = sc.get("workloads") {
+            sout["workloads"] = wl.clone();
+        }
+        if let Some(ph) = sc.get("phases") {
+            sout["phases"] = ph.clone();
+        }
+        if let Some(sel) = selection {
+            if sel != "sequence" {
+                sout["selection"] = json!(sel);
+            }
         }
         if let Some(h) = sc.get("headers_from_env") {
             sout["headers_from_env"] = h.clone();

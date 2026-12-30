@@ -30,7 +30,7 @@ Each item below is scoped as an independently verifiable increment. When startin
 | ID | Target | Item | Primary Modules | Offline Acceptance Gate | Status |
 | --- | --- | --- | --- | --- | --- |
 | `M2.1` | `v0.2.0` | `lc discover` stepped ceiling + live host/Pod backpressure guards | `src/cli.rs`, `src/planning.rs`, `src/engine.rs`, `src/prometheus.rs` | Mock K8s/Prom stepped test stops safely on synthetic host CPU >= threshold & records knee | `[x]` |
-| `M2.2` | `v0.2.0` | Concurrent mixed workloads (L1 + L2) & stateful phase ID handoff | `src/planning.rs`, `src/engine.rs`, `src/diagnosis.rs` | Loopback mixed read+write and `CREATE -> STOP -> DELETE` handoff with zero residue | `[ ]` |
+| `M2.2` | `v0.2.0` | Concurrent mixed workloads (L1 + L2) & stateful phase ID handoff | `src/planning.rs`, `src/engine.rs`, `src/diagnosis.rs` | Loopback mixed read+write and `CREATE -> STOP -> DELETE` handoff with zero residue | `[x]` |
 | `M2.3` | `v0.2.0` | Stepped capacity curve & K8s sizing summary card in HTML report | `src/diagnosis.rs`, `src/report.rs`, `templates/`, `src/i18n.rs` | Offline EN/ZH HTML renders sweet-spot, knee, and HA/HPA sizing table with zero JS | `[ ]` |
 | `M2.4` | `v0.2.0` | `lc collect` sidecar/Prometheus auto-filtering & short-window sampling | `src/prometheus.rs`, `src/diagnosis.rs` | Multi-container Pod & multi-service monitoring mocks resolve cleanly without false `inconclusive` | `[x]` |
 | `M3.1` | `v0.3.0` | Redis & MQ (`redis_exporter`, Kafka/RabbitMQ/RocketMQ) diagnostics | `src/prometheus.rs`, `src/diagnosis.rs`, `src/report.rs` | Synthetic exporter fixtures trigger cache/MQ bottleneck attribution cleanly | `[ ]` |
