@@ -21,47 +21,47 @@ LoadCompass 将性能观测与容量验证划分为四个显式等级，避免�
 
 ## 版本演进路线图
 
-`0.1.0` 已打通单文件原生异步发压引擎、L0–L3 安全契约、六层排除法诊断、数据库引擎指标（MySQL / PostgreSQL）、分布式链路归因（Tempo / Jaeger / Zipkin）与零 JS 离线报告。后续按五个里程碑持续演进，逐步覆盖**安全极限摸高、混合/全链路真实场景、全栈中间件与多语言运行时、集群级分片发压及云原生生态分发**。
+`0.1.0` 已打通单文件原生异步发压引擎、L0–L3 安全契约、六层排除法诊断、数据库引擎指标（MySQL / PostgreSQL）、分布式链路归因（Tempo / Jaeger / Zipkin）、原生阶梯摸顶（`lc discover`）与宿主机/Pod 实时反压护栏、读写混合并发与多阶段状态 ID 传递、零 JS 容量曲线与 K8s 资源核定 HTML 报告，以及 `lc collect` 自动过滤与短窗采样打磨。后续按 `v0.2.0`–`v1.0.0` 里程碑继续演进全栈中间件与多语言运行时、多副本审计与 MCP 集成、集群级分片发压及多架构云原生生态分发。
 
 ### 里程碑任务索引（便于 Agent 按项迭代）
 
-下表每一项均为独立可验收增量。后续让 Agent 推进开发时，只需直接指定编号（如“实现 `M2.1`”）；实现时须保持既有 CLI 与 JSON Schema 向后兼容，在 `tests/integration.rs` 补充离线合成测试，并在完成后同步更新 `docs/en/roadmap.md` 与 `docs/zh-CN/roadmap.md` 状态。
+下表每一项均为独立可验收增量。后续让 Agent 推进开发时，只需直接指定编号（如“实现 `M3.1`”）；实现时须保持既有 CLI 与 JSON Schema 向后兼容，在 `tests/integration.rs` 补充离线合成测试，并在完成后同步更新 `docs/en/roadmap.md` 与 `docs/zh-CN/roadmap.md` 状态。
 
 | 编号 | 目标版本 | 演进项 | 主要涉及模块 | 离线验收门禁 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| `M2.1` | `v0.2.0` | `lc discover` 安全阶梯摸高 + 宿主机/Pod 实时背压熔断 | `src/cli.rs`, `src/planning.rs`, `src/engine.rs`, `src/prometheus.rs` | 合成 K8s/Prom 阶梯测试在宿主机 CPU 触阈时自动安全停阶并输出拐点 | `[x]` |
-| `M2.2` | `v0.2.0` | 原生读写混合并发（L1 + L2）与多阶段状态 ID 传递 | `src/planning.rs`, `src/engine.rs`, `src/diagnosis.rs` | 本机回环读写并发与 `CREATE -> STOP -> DELETE` 状态串联且残留归零 | `[x]` |
-| `M2.3` | `v0.2.0` | 阶梯容量曲线与 K8s 资源核定建议卡（HTML 报告） | `src/diagnosis.rs`, `src/report.rs`, `templates/`, `src/i18n.rs` | 离线中英文报告零 JS 渲染甜点上限、拐点及日常/高峰资源配置表 | `[x]` |
-| `M2.4` | `v0.2.0` | `lc collect` 自动过滤 sidecar/非 Prom 服务与短窗口采样优化 | `src/prometheus.rs`, `src/diagnosis.rs` | 多容器 Pod 与多服务监控模拟用例无歧义采集，避免健康短窗误报 `inconclusive` | `[x]` |
-| `M3.1` | `v0.3.0` | Redis 与消息队列（Kafka / RabbitMQ / RocketMQ）引擎诊断 | `src/prometheus.rs`, `src/diagnosis.rs`, `src/report.rs` | 合成 Exporter 夹具准确检出缓存命中/驱逐或 MQ 积压主瓶颈 | `[ ]` |
-| `M3.2` | `v0.3.0` | 多语言第六层运行时信号（Go / Node.js / Python / Rust） | `src/prometheus.rs`, `src/diagnosis.rs` | 合成运行时 PromQL 夹具准确分类 GC / Event Loop / Worker 饱和 | `[ ]` |
-| `M3.3` | `v0.3.0` | 原生 HTTP/2 与 gRPC 发压 | `src/planning.rs`, `src/engine.rs` | 回环 HTTP/2 与 gRPC 测试保留阶段计时与 W3C `traceparent` 透传 | `[ ]` |
-| `M3.4` | `v0.3.0` | 可选只读应用 CPU Profiling 摘要联动（`pprof` / Pyroscope） | `src/tracing.rs`, `src/diagnosis.rs`, `src/report.rs` | 纯应用 CPU 饱和时离线火焰图夹具正确挂接热点函数排行 | `[ ]` |
-| `M4.1` | `v0.4.0` | 多副本扩展线性度审计（`1 -> 2 -> N` 副本对比） | `src/compare.rs`, `src/diagnosis.rs`, `src/report.rs` | 合成单/双副本对比可识别亚线性扩展与共享热点并发争用 | `[ ]` |
-| `M4.2` | `v0.4.0` | 内置 MCP Server 模式（`lc mcp`） | `src/cli.rs`, `src/mcp.rs` | 离线 stdio JSON-RPC 集成测试覆盖 `observe`/`plan`/`diagnose`/`compare` | `[ ]` |
-| `M4.3` | `v0.4.0` | 开箱即用 GitHub Actions / GitLab CI 回归门禁模板 | `examples/`, `docs/` | 合成回归流程在性能退化时非零退出并生成 PR/MR 摘要 | `[ ]` |
-| `M5.1` | `v0.5.0` | 无状态分片分布式发压（`lc run --shard i/N`）与 `lc merge` | `src/cli.rs`, `src/engine.rs`, `src/compare.rs` | 多分片离线合并与单机四层口径及延迟分位精度一致 | `[ ]` |
-| `M5.2` | `v0.5.0` | 渐进式去 Mock 与影子流量 L3 全链路手册与示例 | `examples/`, `docs/`, `skills/load-compass/` | 合成 L3 影子路由与重试风暴夹具通过 `lc plan`/`diagnose` | `[ ]` |
+| `M2.1` | `v0.1.0` | `lc discover` 安全阶梯摸高 + 宿主机/Pod 实时背压熔断 | `src/cli.rs`, `src/discover.rs`, `src/engine.rs`, `src/cluster.rs`, `src/prometheus.rs` | 合成 K8s/Prom 阶梯测试在宿主机 CPU 触阈时自动安全停阶并输出拐点 | `[x]` |
+| `M2.2` | `v0.1.0` | 原生读写混合并发（L1 + L2）与多阶段状态 ID 传递 | `src/planning.rs`, `src/engine.rs`, `src/diagnosis.rs` | 本机回环读写并发与 `CREATE -> STOP -> DELETE` 状态串联且残留归零 | `[x]` |
+| `M2.3` | `v0.1.0` | 阶梯容量曲线与 K8s 资源核定建议卡（HTML 报告） | `src/report.rs`, `templates/discovery.html`, `src/i18n.rs`, `src/cli.rs` | 离线中英文报告零 JS 渲染甜点上限、拐点及日常/高峰资源配置表 | `[x]` |
+| `M2.4` | `v0.1.0` | `lc collect` 自动过滤 sidecar/非 Prom 服务与短窗口采样优化 | `src/cluster.rs`, `src/prometheus.rs`, `src/diagnosis.rs` | 多容器 Pod 与多服务监控模拟用例无歧义采集，避免健康短窗误报 `inconclusive` | `[x]` |
+| `M3.1` | `v0.2.0` | Redis 与消息队列（Kafka / RabbitMQ / RocketMQ）引擎诊断 | `src/prometheus.rs`, `src/diagnosis.rs`, `src/report.rs` | 合成 Exporter 夹具准确检出缓存命中/驱逐或 MQ 积压主瓶颈 | `[ ]` |
+| `M3.2` | `v0.2.0` | 多语言第六层运行时信号（Go / Node.js / Python / Rust） | `src/prometheus.rs`, `src/diagnosis.rs` | 合成运行时 PromQL 夹具准确分类 GC / Event Loop / Worker 饱和 | `[ ]` |
+| `M3.3` | `v0.2.0` | 原生 HTTP/2 与 gRPC 发压 | `src/planning.rs`, `src/engine.rs` | 回环 HTTP/2 与 gRPC 测试保留阶段计时与 W3C `traceparent` 透传 | `[ ]` |
+| `M3.4` | `v0.2.0` | 可选只读应用 CPU Profiling 摘要联动（`pprof` / Pyroscope） | `src/tracing.rs`, `src/diagnosis.rs`, `src/report.rs` | 纯应用 CPU 饱和时离线火焰图夹具正确挂接热点函数排行 | `[ ]` |
+| `M4.1` | `v0.3.0` | 多副本扩展线性度审计（`1 -> 2 -> N` 副本对比） | `src/compare.rs`, `src/diagnosis.rs`, `src/report.rs` | 合成单/双副本对比可识别亚线性扩展与共享热点并发争用 | `[ ]` |
+| `M4.2` | `v0.3.0` | 内置 MCP Server 模式（`lc mcp`） | `src/cli.rs`, `src/mcp.rs` | 离线 stdio JSON-RPC 集成测试覆盖 `observe`/`plan`/`diagnose`/`compare` | `[ ]` |
+| `M4.3` | `v0.3.0` | 开箱即用 GitHub Actions / GitLab CI 回归门禁模板 | `examples/`, `docs/` | 合成回归流程在性能退化时非零退出并生成 PR/MR 摘要 | `[ ]` |
+| `M5.1` | `v0.4.0` | 无状态分片分布式发压（`lc run --shard i/N`）与 `lc merge` | `src/cli.rs`, `src/engine.rs`, `src/compare.rs` | 多分片离线合并与单机四层口径及延迟分位精度一致 | `[ ]` |
+| `M5.2` | `v0.4.0` | 渐进式去 Mock 与影子流量 L3 全链路手册与示例 | `examples/`, `docs/`, `skills/load-compass/` | 合成 L3 影子路由与重试风暴夹具通过 `lc plan`/`diagnose` | `[ ]` |
 | `M6.1` | `v1.0.0` | `linux-arm64` / `macos-x86_64`、官方镜像与 `crates.io`/`krew`/`brew` | `.github/workflows/release.yml`, `Cargo.toml` | 全平台发布流与包管理器元数据通过 CI 校验 | `[ ]` |
 
-### `v0.2.0` — 安全阶梯摸高、混合场景与自动资源核定
+### `v0.1.0`（`M2.x`）— 安全阶梯摸高、混合场景与自动资源核定（已完成）
 
 目标：消除摸高与混合压测时的手工拼脚本痛点，并把阶梯实测数据直接转化为可落地的 Kubernetes 资源申请结论。
 
-- **原生阶梯摸高（`lc discover`）与服务端实时背压熔断**：
-  - 支持声明阶梯到达速率（如 `50 → 100 → 160 → 220 → 280 req/s`）自动探测甜点上限与饱和拐点，替代一刀切的固定静态速率墙。
-  - 在客户端护栏（错误率、P95 延迟、指标停滞）之外引入**宿主机/容器实时背压熔断**（如 `--max-host-cpu-ratio 0.85`、`--max-pod-memory-ratio 0.80`），在隔离沙盒中安全压榨真实极限而不压垮共享测试节点。
-- **原生读写混合并发与有状态多阶段生命周期编排**：
-  - 支持在单份计划中并发运行多组工作负载（例如 L1 读混合与 L2 异步写并发施压），并汇总到同一份诊断报告。
-  - 支持跨阶段状态传递（例如先执行 `CREATE` 并将产出的资源 ID 池自动喂给后续 `STOP → STARTUP → DELETE` 阶段），统一完成排空、清理与残留归零核验。
-- **容量曲线与 K8s 资源核定卡（Capacity & Sizing Summary）**：
-  - `lc report` 自动绘制阶梯吞吐/延迟/资源实耗曲线，显式标注**甜点上限（Sweet Spot）**与**饱和拐点（Saturation Knee）**。
-  - 自动输出可直接用于容量评审与资源申请的核定摘要（日常双副本 HA 基线 vs 高峰 HPA 弹性 `requests`/`limits`，并清晰区分 HTTP QPS、写业务 TPS 与数据库物理 TPS 当量）。
-- **`lc collect` 自动发现与短窗口采样打磨**：
-  - 自动过滤常见非业务 sidecar 容器（代理、写保护网关、exporter）与非 Prometheus Server 服务，减少手工指定参数。
-  - 在短稳态窗口结合更高频指标采集，降低健康 45–60s 压测误触发 `SERVICE_COARSE_SAMPLING`（`inconclusive`）的概率。
+- **原生阶梯摸高（`lc discover`）与服务端实时背压熔断**（`M2.1`，已完成）：
+  - 支持声明阶梯到达速率（`--rates 50,100,160,220`）自动探测**甜点上限（Sweet Spot）**与**饱和拐点（Saturation Knee）**，替代一刀切的固定静态速率墙。
+  - 在客户端护栏（错误率、P95 延迟、指标停滞）之外引入**宿主机/容器实时背压熔断**（`--max-host-cpu-ratio`、`--max-pod-memory-ratio`），支持 `--telemetry-url` 或 `--kubeconfig` Service Proxy 数据源。
+- **原生读写混合并发与有状态多阶段生命周期编排**（`M2.2`，已完成）：
+  - 支持在单份计划中并发运行多组 `workloads`（例如 L1 加权读混合与 L2 异步写并发施压），汇总到同一份诊断报告并输出 `by_workload` 分流指标。
+  - 支持在 L2/L3 场景中声明顺序 `phases`，通过 `export_pool` / `from_pool` 与 `{{pool.<name>}}` 跨阶段传递资源 ID（如 `CREATE → STOP → DELETE`），统一完成排空、清理、残留归零核验与 `by_phase` 统计。
+- **容量曲线与 K8s 资源核定卡（Capacity & Sizing Summary）**（`M2.3`，已完成）：
+  - `lc discover` 与 `lc report --discovery` 自动渲染纯离线零 JS 的内联 SVG 阶梯吞吐/延迟与宿主机/Pod 资源曲线，显式标注**甜点上限**与**饱和拐点**。
+  - 自动输出可直接用于容量评审与资源申请的核定表（日常双副本 HA 基线 vs 高峰 HPA 弹性 `requests`/`limits`、HTTP QPS 与业务 TPS 换算以及 Mock 依赖边界披露）。
+- **`lc collect` 自动发现与短窗口采样打磨**（`M2.4`，已完成）：
+  - 自动过滤常见非业务 sidecar 容器（代理、写保护网关、exporter）与非 Prometheus Server / headless 服务，减少手工指定参数。
+  - 支持更短采样窗口（`--minutes 2..120`、`--step-seconds 5..300`）与细粒度 `rate()` 窗口，消除健康 45–60s 压测在 `step <= 15s` 下的 `SERVICE_COARSE_SAMPLING`（`inconclusive`）误报。
 
-### `v0.3.0` — 中间件、多语言运行时与协议栈扩展
+### `v0.2.0`（`M3.x`）— 中间件、多语言运行时与协议栈扩展
 
 目标：将第六层诊断从“JVM + 关系型数据库”扩展为云原生全栈服务的通用诊断能力。
 
@@ -74,7 +74,7 @@ LoadCompass 将性能观测与容量验证划分为四个显式等级，避免�
 - **可选应用级 CPU Profiling 联动**：
   - 当六层诊断确认是纯应用侧 CPU 热点且 SQL / 下游占比极低时，支持按需拉取只读火焰图摘要（`pprof`、Async-Profiler 或 Pyroscope），将热点函数纳入诊断报告。
 
-### `v0.4.0` — 多副本扩展审计、CI 性能门禁与 AI Agent 原生集成
+### `v0.3.0`（`M4.x`）— 多副本扩展审计、CI 性能门禁与 AI Agent 原生集成
 
 目标：强化“自动化定位 + 回归防退化 + Agent 闭环”核心护城河。
 
@@ -85,7 +85,7 @@ LoadCompass 将性能观测与容量验证划分为四个显式等级，避免�
 - **开箱即用的 CI/CD 性能守门员模板**：
   - 提供标准 GitHub Actions / GitLab CI 模板，基于 `lc compare` 的六维可比性门禁在 PR / MR 上自动评论六层诊断与调参变更摘要。
 
-### `v0.5.0` — 集群级无状态分片发压与渐进式 L3 全链路
+### `v0.4.0`（`M5.x`）— 集群级无状态分片发压与渐进式 L3 全链路
 
 目标：在不引入常驻控制面的前提下，平滑扩展至集群级大并发与多服务真实全链路演练。
 
