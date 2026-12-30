@@ -32,6 +32,8 @@ fn fail(message: impl AsRef<str>) -> Result<(), String> {
 }
 
 fn parse(text: &str) -> Result<ParsedChangelog, String> {
+    let normalized = text.replace("\r\n", "\n");
+    let text = normalized.as_str();
     let marker = "\n[Unreleased]: ";
     let Some(marker_pos) = text.find(marker) else {
         return Err("CHANGELOG.md: missing title or Unreleased link".into());
