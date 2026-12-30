@@ -2,8 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[![Changelog](https://img.shields.io/badge/Keep_a_Changelog-2.0.0-E05735)](CHANGELOG.md) [Changelog](CHANGELOG.md)
-
+[![Changelog](https://img.shields.io/badge/Keep_a_Changelog-2.0.0-E05735)](CHANGELOG.md)
 [![Rust 1.80+](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](#compatibility)
 [![Single Native Binary](https://img.shields.io/badge/runtime%20deps-0%20(native%20engine)-brightgreen.svg)](#compatibility)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
