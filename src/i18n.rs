@@ -3607,6 +3607,82 @@ pub fn rpt_tuning_target_val(
     }
 }
 
+pub fn diag_warmup_md_line(converged: bool, actual_s: f64, reqs: u64, lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            if converged {
+                format!(
+                    "- **Auto-Warmup**: Converged in {actual_s:.1}s ({reqs} warmup requests excluded from steady-state metrics)"
+                )
+            } else {
+                format!(
+                    "- **Auto-Warmup**: Reached max warmup cap at {actual_s:.1}s without P95 convergence ({reqs} warmup requests excluded)"
+                )
+            }
+        }
+        Lang::Zh => {
+            if converged {
+                format!(
+                    "- **自动稳态预热**：耗时 {actual_s:.1}s 自动收敛（已剔除 {reqs} 次预热请求，不污染稳态延迟统计）"
+                )
+            } else {
+                format!(
+                    "- **自动稳态预热**：达到预热上限 {actual_s:.1}s 仍未完全收敛（已剔除 {reqs} 次预热请求，建议关注是否存在过载或抖动）"
+                )
+            }
+        }
+    }
+}
+
+pub fn diag_cold_start_md_line(open_ms: f64, steady_ms: f64, ratio: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "- **Cold-Start Hint**: Opening P95 ({open_ms:.1}ms) was {ratio:.1}x higher than the steady window ({steady_ms:.1}ms). Enable `--warmup` (or `load.warmup: true`) to exclude cold-start skew."
+        ),
+        Lang::Zh => format!(
+            "- **冷启动提示**：起始窗口 P95（{open_ms:.1}ms）为后续稳态窗口（{steady_ms:.1}ms）的 {ratio:.1} 倍，疑似受冷启动/连接池/JIT 预热影响；建议开启 `--warmup`（或 `load.warmup: true`）以排除预热毛刺。"
+        ),
+    }
+}
+
+pub fn rpt_warmup_notice_html(converged: bool, actual_s: f64, reqs: u64, lang: Lang) -> String {
+    match lang {
+        Lang::En => {
+            if converged {
+                format!(
+                    "<div class=\"notice ok\"><strong>Auto-Warmup Converged</strong>: stabilized in {actual_s:.1}s ({reqs} warmup requests excluded from steady-state window).</div>"
+                )
+            } else {
+                format!(
+                    "<div class=\"notice warn\"><strong>Auto-Warmup Cap Reached</strong>: P95 did not fully stabilize within {actual_s:.1}s ({reqs} warmup requests excluded); check for overload or jitter.</div>"
+                )
+            }
+        }
+        Lang::Zh => {
+            if converged {
+                format!(
+                    "<div class=\"notice ok\"><strong>自动稳态预热已收敛</strong>：耗时 {actual_s:.1}s 进入稳态（已剔除 {reqs} 次预热请求，仅统计稳态窗口）。</div>"
+                )
+            } else {
+                format!(
+                    "<div class=\"notice warn\"><strong>自动预热触及上限</strong>：在 {actual_s:.1}s 内 P95 未完全收敛（已剔除 {reqs} 次预热请求），请关注目标是否已存在抖动或过载。</div>"
+                )
+            }
+        }
+    }
+}
+
+pub fn rpt_cold_start_notice_html(open_ms: f64, steady_ms: f64, ratio: f64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "<div class=\"notice warn\"><strong>Cold-Start Skew Detected</strong>: opening P95 ({open_ms:.1}ms) was {ratio:.1}x steady P95 ({steady_ms:.1}ms). Enable <code>--warmup</code> (or <code>load.warmup: true</code>) for cleaner steady-state baselines.</div>"
+        ),
+        Lang::Zh => format!(
+            "<div class=\"notice warn\"><strong>检测到冷启动延迟毛刺</strong>：起始窗口 P95（{open_ms:.1}ms）为稳态窗口（{steady_ms:.1}ms）的 {ratio:.1} 倍，建议开启 <code>--warmup</code>（或 <code>load.warmup: true</code>）自动剔除预热阶段。</div>"
+        ),
+    }
+}
+
 pub fn rpt_bystep_heading(sel_note: &str, count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("<h2>Per-Endpoint Traffic &amp; Latency Breakdown <small>{sel_note} · {count} endpoints</small></h2>"),

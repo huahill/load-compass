@@ -7417,3 +7417,227 @@ fn http3_native_quic_and_unified_rustls_ca_cert_end_to_end() {
     let _ = tcp_shutdown.send(());
     let _ = shutdown_tx.send(());
 }
+
+#[test]
+fn auto_warmup_converges_excludes_cold_start_and_cold_start_hint_triggers_when_disabled() {
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new("auto-warmup");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Loopback HTTP server with an initial cold-start latency spike (~75ms) that drops to <2ms once warmed.
+    let cold_mode = Arc::new(AtomicBool::new(true));
+    let cold_started = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let (port, shutdown_tx) = rt.block_on({
+        let cold_mode = Arc::clone(&cold_mode);
+        let cold_started = Arc::clone(&cold_started);
+        async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut rx => break,
+                        Ok((stream, _)) = listener.accept() => {
+                            let cm = Arc::clone(&cold_mode);
+                            let cs = Arc::clone(&cold_started);
+                            tokio::spawn(async move {
+                                let io = hyper_util::rt::TokioIo::new(stream);
+                                let svc = hyper::service::service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                                    let cm = Arc::clone(&cm);
+                                    let cs = Arc::clone(&cs);
+                                    async move {
+                                        let is_cold = cm.load(Ordering::Relaxed)
+                                            && cs.lock().unwrap().elapsed() < Duration::from_millis(1800);
+                                        if is_cold {
+                                            tokio::time::sleep(Duration::from_millis(75)).await;
+                                        }
+                                        Ok::<_, std::convert::Infallible>(
+                                            hyper::Response::builder()
+                                                .status(http::StatusCode::OK)
+                                                .header("content-type", "application/json")
+                                                .body(http_body_util::Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                                .unwrap(),
+                                        )
+                                    }
+                                });
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, svc)
+                                    .await;
+                            });
+                        }
+                    }
+                }
+            });
+            (port, tx)
+        }
+    });
+
+    // 1. With `--warmup`: auto-converges after cold start settles, excluding cold-start spike from steady P95
+    *cold_started.lock().unwrap() = Instant::now();
+    cold_mode.store(true, Ordering::Relaxed);
+    let wu_dir = tmp.path().join("quick-warmup");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "quick",
+            "--url",
+            &format!("http://127.0.0.1:{port}/api/warm"),
+            "--warmup",
+            "--rate",
+            "10",
+            "--duration",
+            "2",
+            "--max-concurrency",
+            "8",
+            "--out",
+            wu_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let wu_exec = read_json_file(&wu_dir.join("execution.json"));
+    assert_eq!(wu_exec["status"], "passed");
+    assert_eq!(wu_exec["warmup"]["enabled"], true);
+    assert!(wu_exec["warmup"]["warmup_requests"].as_u64().unwrap() >= 10);
+    let steady_p95 = wu_exec["summary"]["latency_ms"]["p95"].as_f64().unwrap();
+    assert!(
+        steady_p95 < 45.0,
+        "expected warmup to exclude 75ms cold-start spike, got steady P95={steady_p95}ms"
+    );
+
+    // Render EN/ZH diagnosis & report with warmup notice
+    for lang in ["en", "zh"] {
+        let diag_dir = tmp.path().join(format!("diag-wu-{lang}"));
+        let _ = run_from_args([
+            "lc",
+            "--lang",
+            lang,
+            "diagnose",
+            "--execution",
+            wu_dir.join("execution.json").to_str().unwrap(),
+            "--out",
+            diag_dir.to_str().unwrap(),
+        ]);
+        let md = fs::read_to_string(diag_dir.join("diagnosis.md")).unwrap();
+        let rep_dir = tmp.path().join(format!("rep-wu-{lang}"));
+        assert_eq!(
+            run_from_args([
+                "lc",
+                "--lang",
+                lang,
+                "report",
+                "--diagnosis",
+                diag_dir.join("diagnosis.json").to_str().unwrap(),
+                "--metrics",
+                wu_dir.join("metrics.json").to_str().unwrap(),
+                "--out",
+                rep_dir.to_str().unwrap(),
+            ]),
+            0
+        );
+        let html = fs::read_to_string(rep_dir.join("report.html")).unwrap();
+        assert_safe_html(&html);
+        if lang == "en" {
+            assert!(md.contains("Auto-Warmup"));
+            assert!(html.contains("Auto-Warmup"));
+        } else {
+            assert!(md.contains("自动稳态预热"));
+            assert!(html.contains("自动"));
+        }
+    }
+
+    // 2. Without `--warmup` on a cold-start run (7s so >=6 buckets): diagnose detects cold-start skew & advises `--warmup`
+    *cold_started.lock().unwrap() = Instant::now();
+    cold_mode.store(true, Ordering::Relaxed);
+    let cold_dir = tmp.path().join("quick-cold");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "quick",
+            "--url",
+            &format!("http://127.0.0.1:{port}/api/cold"),
+            "--rate",
+            "8",
+            "--duration",
+            "7",
+            "--max-concurrency",
+            "8",
+            "--out",
+            cold_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    for lang in ["en", "zh"] {
+        let diag_dir = tmp.path().join(format!("diag-cold-{lang}"));
+        let _ = run_from_args([
+            "lc",
+            "--lang",
+            lang,
+            "diagnose",
+            "--execution",
+            cold_dir.join("execution.json").to_str().unwrap(),
+            "--out",
+            diag_dir.to_str().unwrap(),
+        ]);
+        let diag = read_json_file(&diag_dir.join("diagnosis.json"));
+        assert_eq!(
+            diag["facts"]["cold_start_hint"]["detected"], true,
+            "expected cold_start_hint.detected == true in {lang}: {}",
+            diag["facts"]
+        );
+        let md = fs::read_to_string(diag_dir.join("diagnosis.md")).unwrap();
+        assert!(md.contains("--warmup"));
+        let rep_dir = tmp.path().join(format!("rep-cold-{lang}"));
+        assert_eq!(
+            run_from_args([
+                "lc",
+                "--lang",
+                lang,
+                "report",
+                "--diagnosis",
+                diag_dir.join("diagnosis.json").to_str().unwrap(),
+                "--metrics",
+                cold_dir.join("metrics.json").to_str().unwrap(),
+                "--out",
+                rep_dir.to_str().unwrap(),
+            ]),
+            0
+        );
+        let html = fs::read_to_string(rep_dir.join("report.html")).unwrap();
+        assert_safe_html(&html);
+        assert!(html.contains("--warmup"));
+    }
+
+    // 3. `--warmup` + `--shard` rejected cleanly (exit 2)
+    let shard_bad = tmp.path().join("run-wu-shard-bad");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "run",
+            "--plan",
+            wu_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "quick",
+            "--base-url",
+            &format!("http://127.0.0.1:{port}"),
+            "--warmup",
+            "--shard",
+            "1/2",
+            "--out",
+            shard_bad.to_str().unwrap(),
+        ]),
+        2
+    );
+
+    let _ = shutdown_tx.send(());
+}

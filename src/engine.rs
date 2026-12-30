@@ -934,6 +934,7 @@ pub struct RunPolicy {
     pub shard: Option<ShardSpec>,
     pub run_group: Option<String>,
     pub ca_cert: Option<PathBuf>,
+    pub warmup: bool,
 }
 
 impl Default for RunPolicy {
@@ -954,6 +955,7 @@ impl Default for RunPolicy {
             shard: None,
             run_group: None,
             ca_cert: None,
+            warmup: false,
         }
     }
 }
@@ -4541,6 +4543,76 @@ pub async fn run_execution(
         None
     };
 
+    let exec_arc = Arc::new(execution.clone());
+    let run_id_arc = Arc::new(run_id.to_string());
+    let marker_arc = Arc::new(marker_header);
+    let corr_arc = Arc::new(corr_header);
+    let pool_opt = if policy.keep_alive {
+        Some(HttpConnPool::with_tls(
+            max_conc.clamp(8, 512),
+            Duration::from_secs(60),
+            tls_ctx.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let warmup_enabled = policy.warmup || load["warmup"].as_bool().unwrap_or(false);
+    if warmup_enabled {
+        let has_phases = execution
+            .get("phases")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if policy.shard.is_some() || has_phases {
+            descriptor["status"] = json!("failed");
+            descriptor["reason"] = json!("warmup_unsupported_mode");
+            descriptor["error"] =
+                json!("warmup cannot be combined with --shard or stateful phases");
+            return RunOutcome {
+                descriptor,
+                metrics_doc: None,
+                exit_code: 2,
+            };
+        }
+        let wu = run_auto_warmup(
+            execution,
+            &exec_arc,
+            &run_id_arc,
+            &steps,
+            selection,
+            &schedule,
+            &cumulative,
+            w_sum,
+            rate,
+            dur_secs,
+            max_conc,
+            is_l2,
+            &marker_arc,
+            &corr_arc,
+            pool_opt.as_ref(),
+            &tls_ctx,
+            policy,
+        )
+        .await;
+        descriptor["warmup"] = json!({
+            "enabled": true,
+            "converged": wu.converged,
+            "actual_seconds": (wu.actual_seconds * 100.0).round() / 100.0,
+            "max_seconds": wu.max_seconds,
+            "warmup_requests": wu.warmup_requests,
+            "reason": wu.reason,
+        });
+        if let Some(abort_reason) = wu.aborted_reason {
+            descriptor["status"] = json!("stopped");
+            descriptor["reason"] = json!(abort_reason);
+            return RunOutcome {
+                descriptor,
+                metrics_doc: None,
+                exit_code: 5,
+            };
+        }
+    }
+
     let started_wall = unix_secs_f64();
     let started_mono = Instant::now();
     let agg = Arc::new(Mutex::new(AggState::new(started_mono)));
@@ -4663,20 +4735,6 @@ pub async fn run_execution(
     });
 
     // Arrival-rate scheduler (supports classic single-stream, concurrent `workloads`, and stateful `phases`)
-    let exec_arc = Arc::new(execution.clone());
-    let run_id_arc = Arc::new(run_id.to_string());
-    let marker_arc = Arc::new(marker_header);
-    let corr_arc = Arc::new(corr_header);
-    let pool_opt = if policy.keep_alive {
-        Some(HttpConnPool::with_tls(
-            max_conc.clamp(8, 512),
-            Duration::from_secs(60),
-            tls_ctx.clone(),
-        ))
-    } else {
-        None
-    };
-
     let mut stop_reason: Option<&'static str> = None;
     let drained_cleanly: bool;
 
@@ -5737,5 +5795,444 @@ mod error_classification_tests {
         assert_eq!(s5, "HTTP 503");
 
         assert!(classify_request_error(&mk_resp(Some(200), None)).is_none());
+    }
+
+    #[test]
+    fn warmup_convergence_tracker_detects_steady_state_and_rejects_monotonic_drop() {
+        let mut t = WarmupConvergenceTracker::new(2.0, 12.0, 4, 0.15);
+        // Window 1 (cold start ~90ms): only 1 window so not converged
+        assert_eq!(t.evaluate_window(2.0, &[85.0, 90.0, 92.0, 88.0]), None);
+        // Window 2 (still dropping to ~40ms): >15% change -> not converged
+        assert_eq!(t.evaluate_window(4.0, &[42.0, 38.0, 41.0, 39.0]), None);
+        // Window 3 (settled ~18ms): still >15% drop from 40ms -> not converged
+        assert_eq!(t.evaluate_window(6.0, &[18.0, 19.0, 17.5, 18.5]), None);
+        // Window 4 (still ~18.5ms, flat vs window 3, though window 2 was 40ms -> monotonic check!)
+        // Wait: window 2 was 40ms and window 4 is 18.5ms -> still dropped >15% over 2 steps;
+        // once window 5 is also ~18.2ms, last 3 windows [18.5, 18.5, 18.2] are all flat!
+        assert_eq!(t.evaluate_window(8.0, &[18.2, 18.8, 17.9, 18.4]), None);
+        assert_eq!(
+            t.evaluate_window(10.0, &[18.1, 18.4, 17.8, 18.3]),
+            Some((true, "p95_stabilized"))
+        );
+
+        // Max cap forces transition with converged=false when latency never stabilizes
+        let mut t2 = WarmupConvergenceTracker::new(2.0, 6.0, 4, 0.15);
+        assert_eq!(t2.evaluate_window(2.0, &[10.0, 12.0, 11.0, 13.0]), None);
+        assert_eq!(t2.evaluate_window(4.0, &[30.0, 32.0, 31.0, 35.0]), None);
+        assert_eq!(
+            t2.evaluate_window(6.0, &[80.0, 82.0, 81.0, 85.0]),
+            Some((false, "max_warmup_reached"))
+        );
+    }
+}
+
+struct WarmupConvergenceTracker {
+    min_warmup_secs: f64,
+    max_warmup_secs: f64,
+    min_samples_per_window: usize,
+    rel_tolerance: f64,
+    window_p95s: Vec<f64>,
+}
+
+impl WarmupConvergenceTracker {
+    fn new(
+        min_warmup_secs: f64,
+        max_warmup_secs: f64,
+        min_samples_per_window: usize,
+        rel_tolerance: f64,
+    ) -> Self {
+        Self {
+            min_warmup_secs,
+            max_warmup_secs,
+            min_samples_per_window,
+            rel_tolerance,
+            window_p95s: Vec::new(),
+        }
+    }
+
+    /// Evaluate a completed warmup slice and return `Some((converged, reason))` when warmup ends.
+    fn evaluate_window(
+        &mut self,
+        elapsed_secs: f64,
+        latencies: &[f64],
+    ) -> Option<(bool, &'static str)> {
+        if latencies.len() >= self.min_samples_per_window {
+            let mut sorted = latencies.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((sorted.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(sorted.len() - 1);
+            self.window_p95s.push(sorted[idx]);
+        }
+
+        if elapsed_secs >= self.min_warmup_secs && self.window_p95s.len() >= 2 {
+            let n = self.window_p95s.len();
+            let prev = self.window_p95s[n - 2];
+            let curr = self.window_p95s[n - 1];
+            let step_diff = (curr - prev).abs() / prev.max(1.0);
+            let two_step_drop_ok = if n >= 3 {
+                let older = self.window_p95s[n - 3];
+                (older - curr) / older.max(1.0) <= self.rel_tolerance
+            } else {
+                true
+            };
+            if step_diff <= self.rel_tolerance && two_step_drop_ok {
+                return Some((true, "p95_stabilized"));
+            }
+        }
+
+        if elapsed_secs >= self.max_warmup_secs {
+            return Some((false, "max_warmup_reached"));
+        }
+        None
+    }
+}
+
+struct WarmupOutcome {
+    converged: bool,
+    actual_seconds: f64,
+    max_seconds: f64,
+    warmup_requests: u64,
+    reason: &'static str,
+    aborted_reason: Option<&'static str>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_auto_warmup(
+    execution: &Value,
+    exec_arc: &Arc<Value>,
+    run_id_arc: &Arc<String>,
+    steps: &[Value],
+    selection: &str,
+    schedule: &Option<Vec<usize>>,
+    cumulative: &[u64],
+    w_sum: u64,
+    rate: u64,
+    dur_secs: u64,
+    max_conc: usize,
+    is_l2: bool,
+    marker_arc: &Arc<Option<String>>,
+    corr_arc: &Arc<Option<String>>,
+    pool_opt: Option<&HttpConnPool>,
+    tls_ctx: &TlsContext,
+    policy: &RunPolicy,
+) -> WarmupOutcome {
+    let max_warmup_secs = ((dur_secs as f64) * 0.5).clamp(6.0, 20.0);
+    let min_warmup_secs = 2.0_f64;
+    let started = Instant::now();
+    let warmup_agg = Arc::new(Mutex::new(AggState::new(started)));
+    let (wu_stop_tx, wu_stop_rx) = watch::channel::<bool>(false);
+    let mut drivers: JoinSet<()> = JoinSet::new();
+
+    if let Some(workloads_arr) = execution
+        .get("workloads")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        for wl in workloads_arr {
+            let raw_w_rate = wl["iterations_per_second"].as_u64().unwrap_or(1);
+            if raw_w_rate == 0 {
+                continue;
+            }
+            let w_rate = raw_w_rate.max(1);
+            let w_conc = wl["max_concurrency"]
+                .as_u64()
+                .map(|c| c as usize)
+                .unwrap_or(max_conc)
+                .max(1);
+            let w_sel = wl
+                .get("selection")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sequence");
+            let w_weighted = w_sel == "weighted";
+            let w_steps = wl["steps"].as_array().cloned().unwrap_or_default();
+            let w_weights: Vec<u64> = w_steps
+                .iter()
+                .map(|s| s.get("weight").and_then(|v| v.as_u64()).unwrap_or(1))
+                .collect();
+            let w_sched = if w_weighted {
+                smooth_weighted_schedule(&w_weights, 200)
+            } else {
+                None
+            };
+            let mut w_cum = Vec::with_capacity(w_weights.len());
+            let mut ww_sum = 0_u64;
+            for w in &w_weights {
+                ww_sum += *w;
+                w_cum.push(ww_sum);
+            }
+            let mut wl_exec = execution.clone();
+            if let Some(wh) = wl.get("headers_from_env").and_then(|v| v.as_object()) {
+                let mut merged = wl_exec
+                    .get("headers_from_env")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for (k, v) in wh {
+                    merged.insert(k.clone(), v.clone());
+                }
+                wl_exec["headers_from_env"] = Value::Object(merged);
+            }
+            let wname = wl["name"].as_str().unwrap_or("workload").to_string();
+            let ex_arc = Arc::new(wl_exec);
+            let rid = Arc::clone(run_id_arc);
+            let mh = Arc::clone(marker_arc);
+            let ch = Arc::clone(corr_arc);
+            let ag = Arc::clone(&warmup_agg);
+            let p_opt = pool_opt.cloned();
+            let t_ctx = tls_ctx.clone();
+            let trace_w3c = policy.trace_w3c;
+            let mut rx = wu_stop_rx.clone();
+            let stps_arc = Arc::new(w_steps);
+            let sch_arc = Arc::new(w_sched);
+            let cum_arc = Arc::new(w_cum);
+
+            drivers.spawn(async move {
+                let sem = Arc::new(Semaphore::new(w_conc));
+                let mut local_join: JoinSet<()> = JoinSet::new();
+                let tick_ns = 1_000_000_000_u64 / w_rate;
+                let mut interval = tokio::time::interval(Duration::from_nanos(tick_ns.max(1)));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut iter: u64 = 0;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = interval.tick() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
+                                let cur_iter = iter;
+                                iter = iter.wrapping_add(1);
+                                let ex = Arc::clone(&ex_arc);
+                                let rid_c = Arc::clone(&rid);
+                                let stps = Arc::clone(&stps_arc);
+                                let sch = Arc::clone(&sch_arc);
+                                let cum = Arc::clone(&cum_arc);
+                                let mh_c = Arc::clone(&mh);
+                                let ch_c = Arc::clone(&ch);
+                                let ag_c = Arc::clone(&ag);
+                                let task_pool = p_opt.clone();
+                                let task_tls = t_ctx.clone();
+                                let wn = wname.clone();
+                                local_join.spawn(async move {
+                                    let trace_id = format!("{}-wu-{wn}-{cur_iter}", rid_c.as_str());
+                                    let mut extracted = HashMap::new();
+                                    if w_weighted {
+                                        let idx = pick_weighted_step(cur_iter, &sch, &cum, ww_sum);
+                                        let _ = execute_step(
+                                            &ex, &stps[idx], &rid_c, cur_iter, 1, &trace_id,
+                                            &mut extracted, &ag_c, is_l2, mh_c.as_deref(), ch_c.as_deref(),
+                                            task_pool.as_ref(), &task_tls, trace_w3c, None, None,
+                                        ).await;
+                                    } else {
+                                        for step in stps.iter() {
+                                            let _ = execute_step(
+                                                &ex, step, &rid_c, cur_iter, 1, &trace_id,
+                                                &mut extracted, &ag_c, is_l2, mh_c.as_deref(), ch_c.as_deref(),
+                                                task_pool.as_ref(), &task_tls, trace_w3c, None, None,
+                                            ).await;
+                                        }
+                                    }
+                                    drop(permit);
+                                });
+                            }
+                        }
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    while local_join.join_next().await.is_some() {}
+                })
+                .await;
+                local_join.abort_all();
+                while local_join.join_next().await.is_some() {}
+            });
+        }
+    } else {
+        let ex_arc = Arc::clone(exec_arc);
+        let rid = Arc::clone(run_id_arc);
+        let mh = Arc::clone(marker_arc);
+        let ch = Arc::clone(corr_arc);
+        let ag = Arc::clone(&warmup_agg);
+        let p_opt = pool_opt.cloned();
+        let t_ctx = tls_ctx.clone();
+        let trace_w3c = policy.trace_w3c;
+        let mut rx = wu_stop_rx.clone();
+        let stps_arc = Arc::new(steps.to_vec());
+        let sch_arc = Arc::new(schedule.clone());
+        let cum_arc = Arc::new(cumulative.to_vec());
+        let weighted = selection == "weighted";
+
+        drivers.spawn(async move {
+            let sem = Arc::new(Semaphore::new(max_conc));
+            let mut local_join: JoinSet<()> = JoinSet::new();
+            let tick_ns = 1_000_000_000_u64 / rate;
+            let mut interval = tokio::time::interval(Duration::from_nanos(tick_ns.max(1)));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut iter: u64 = 0;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
+                            let cur_iter = iter;
+                            iter = iter.wrapping_add(1);
+                            let ex = Arc::clone(&ex_arc);
+                            let rid_c = Arc::clone(&rid);
+                            let stps = Arc::clone(&stps_arc);
+                            let sch = Arc::clone(&sch_arc);
+                            let cum = Arc::clone(&cum_arc);
+                            let mh_c = Arc::clone(&mh);
+                            let ch_c = Arc::clone(&ch);
+                            let ag_c = Arc::clone(&ag);
+                            let task_pool = p_opt.clone();
+                            let task_tls = t_ctx.clone();
+                            local_join.spawn(async move {
+                                let trace_id = format!("{}-wu-{cur_iter}", rid_c.as_str());
+                                let mut extracted = HashMap::new();
+                                if weighted {
+                                    let idx = pick_weighted_step(cur_iter, &sch, &cum, w_sum);
+                                    let _ = execute_step(
+                                        &ex, &stps[idx], &rid_c, cur_iter, 1, &trace_id,
+                                        &mut extracted, &ag_c, is_l2, mh_c.as_deref(), ch_c.as_deref(),
+                                        task_pool.as_ref(), &task_tls, trace_w3c, None, None,
+                                    ).await;
+                                } else {
+                                    for step in stps.iter() {
+                                        let _ = execute_step(
+                                            &ex, step, &rid_c, cur_iter, 1, &trace_id,
+                                            &mut extracted, &ag_c, is_l2, mh_c.as_deref(), ch_c.as_deref(),
+                                            task_pool.as_ref(), &task_tls, trace_w3c, None, None,
+                                        ).await;
+                                    }
+                                }
+                                drop(permit);
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while local_join.join_next().await.is_some() {}
+            })
+            .await;
+            local_join.abort_all();
+            while local_join.join_next().await.is_some() {}
+        });
+    }
+
+    let mut tracker = WarmupConvergenceTracker::new(min_warmup_secs, max_warmup_secs, 4, 0.15);
+    let mut last_sample_idx: usize = 0;
+    let mut last_eval = Instant::now();
+    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+    let mut converged = false;
+    let reason: &'static str;
+    let mut aborted_reason: Option<&'static str> = None;
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                if let Some(ref sf) = policy.stop_file {
+                    if sf.exists() {
+                        aborted_reason = Some("stop_file");
+                        reason = "stop_file";
+                        break;
+                    }
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                let (reqs, failed, latest_slice) = {
+                    let st = warmup_agg.lock().unwrap();
+                    let slice = if last_eval.elapsed() >= Duration::from_secs(2) || elapsed >= max_warmup_secs {
+                        let s = st.latencies[last_sample_idx..].to_vec();
+                        last_sample_idx = st.latencies.len();
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    (st.actual_requests, st.http_failed_requests, slice)
+                };
+                // Fail-fast during warmup if endpoint is fundamentally broken
+                let err_limit = policy.max_error_rate.unwrap_or(0.50).max(0.20);
+                if reqs >= 10 && (failed as f64 / reqs as f64) > err_limit {
+                    aborted_reason = Some("error_rate");
+                    reason = "error_rate";
+                    break;
+                }
+                if policy.show_progress {
+                    let mut err = std::io::stderr().lock();
+                    let _ = write!(
+                        err,
+                        "\r\x1b[2K[lc warmup] {:>4.1}s/{:.0}s | {} reqs | stabilizing...",
+                        elapsed.min(max_warmup_secs),
+                        max_warmup_secs,
+                        reqs
+                    );
+                    let _ = err.flush();
+                }
+                if let Some(slice) = latest_slice {
+                    last_eval = Instant::now();
+                    if let Some((conv, rsn)) = tracker.evaluate_window(elapsed, &slice) {
+                        converged = conv;
+                        reason = rsn;
+                        break;
+                    }
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                aborted_reason = Some("user_cancelled");
+                reason = "user_cancelled";
+                break;
+            }
+        }
+    }
+
+    let _ = wu_stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+        while drivers.join_next().await.is_some() {}
+    })
+    .await;
+    drivers.abort_all();
+    while drivers.join_next().await.is_some() {}
+
+    let actual_seconds = started.elapsed().as_secs_f64();
+    let warmup_requests = warmup_agg.lock().unwrap().actual_requests;
+    if policy.show_progress {
+        let mut err = std::io::stderr().lock();
+        if aborted_reason.is_none() {
+            let status_txt = if converged {
+                format!("converged in {actual_seconds:.1}s")
+            } else {
+                format!("cap {max_warmup_secs:.0}s reached")
+            };
+            let _ = writeln!(
+                err,
+                "\r\x1b[2K[lc warmup] {status_txt} ({warmup_requests} reqs) -> measurement started"
+            );
+        } else {
+            let _ = write!(err, "\r\x1b[2K");
+        }
+        let _ = err.flush();
+    }
+
+    WarmupOutcome {
+        converged,
+        actual_seconds,
+        max_seconds: max_warmup_secs,
+        warmup_requests,
+        reason,
+        aborted_reason,
     }
 }

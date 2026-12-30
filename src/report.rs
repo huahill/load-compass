@@ -2326,8 +2326,25 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
     let runtime_params = build_runtime_params(facts);
     let tuning_cards = build_tuning_cards(diagnosis, lang);
     let l3_html = render_l3_chain_panel(facts, lang);
-    let (l2_strip_html, context_notice_html, l2_iso_details_html) =
+    let (l2_strip_html, mut context_notice_html, l2_iso_details_html) =
         render_l2_lifecycle_parts(facts, lang);
+    if let Some(wu) = facts.get("warmup").filter(|v| v.is_object()) {
+        let converged = wu["converged"].as_bool().unwrap_or(false);
+        let actual_s = wu["actual_seconds"].as_f64().unwrap_or(0.0);
+        let reqs = wu["warmup_requests"].as_u64().unwrap_or(0);
+        context_notice_html.push_str(&i18n::rpt_warmup_notice_html(
+            converged, actual_s, reqs, lang,
+        ));
+    } else if let Some(cs) = facts.get("cold_start_hint").filter(|v| v.is_object()) {
+        if cs["detected"].as_bool() == Some(true) {
+            let open_ms = cs["opening_p95_ms"].as_f64().unwrap_or(0.0);
+            let steady_ms = cs["steady_p95_ms"].as_f64().unwrap_or(0.0);
+            let ratio = cs["ratio"].as_f64().unwrap_or(0.0);
+            context_notice_html.push_str(&i18n::rpt_cold_start_notice_html(
+                open_ms, steady_ms, ratio, lang,
+            ));
+        }
+    }
     let by_step_html = render_by_step_panel(facts, max_p95_limit, lang);
     let (trace_main_html, trace_ref_html) = render_trace_breakdown_parts(facts, lang);
 

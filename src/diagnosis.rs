@@ -5231,6 +5231,11 @@ pub fn diagnose_run_with_options(
     {
         facts.insert("error_breakdown".into(), Value::Array(err_bd.clone()));
     }
+    if let Some(wu) = execution.get("warmup").filter(|v| v.is_object()) {
+        facts.insert("warmup".into(), wu.clone());
+    } else if let Some(hint) = detect_cold_start_hint(buckets) {
+        facts.insert("cold_start_hint".into(), hint);
+    }
     facts.insert(
         "generator".into(),
         json!({
@@ -5295,6 +5300,39 @@ pub fn diagnose_run_with_options(
 
 pub fn diagnosis_markdown(result: &Value) -> String {
     diagnosis_markdown_lang(result, Lang::En)
+}
+
+fn detect_cold_start_hint(buckets: &[Value]) -> Option<Value> {
+    let mut valid_p95: Vec<f64> = Vec::new();
+    for b in buckets {
+        let reqs = b["requests"].as_u64().unwrap_or(0);
+        if reqs < 2 {
+            continue;
+        }
+        if let Some(p95) = b.pointer("/latency_ms/p95").and_then(|v| v.as_f64()) {
+            if p95.is_finite() && p95 > 0.0 {
+                valid_p95.push(p95);
+            }
+        }
+    }
+    if valid_p95.len() < 6 {
+        return None;
+    }
+    let split = (valid_p95.len() / 5).max(1);
+    let opening_p95 = valid_p95[..split].iter().copied().fold(0.0_f64, f64::max);
+    let mut steady: Vec<f64> = valid_p95[split..].to_vec();
+    steady.sort_by(|a, b| a.total_cmp(b));
+    let steady_p95 = steady[steady.len() / 2];
+    if opening_p95 >= 20.0 && steady_p95 > 0.0 && (opening_p95 / steady_p95) >= 2.0 {
+        let ratio = opening_p95 / steady_p95;
+        return Some(json!({
+            "detected": true,
+            "opening_p95_ms": (opening_p95 * 100.0).round() / 100.0,
+            "steady_p95_ms": (steady_p95 * 100.0).round() / 100.0,
+            "ratio": (ratio * 100.0).round() / 100.0,
+        }));
+    }
+    None
 }
 
 pub fn diagnosis_markdown_lang(result: &Value, lang: Lang) -> String {
@@ -5598,6 +5636,24 @@ pub fn diagnosis_markdown_lang(result: &Value, lang: Lang) -> String {
                 item["status"].as_str().unwrap_or(""),
                 item["summary"].as_str().unwrap_or(""),
                 item["evidence"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+
+    if let Some(wu) = facts.get("warmup").filter(|v| v.is_object()) {
+        let converged = wu["converged"].as_bool().unwrap_or(false);
+        let actual_s = wu["actual_seconds"].as_f64().unwrap_or(0.0);
+        let reqs = wu["warmup_requests"].as_u64().unwrap_or(0);
+        lines.push(String::new());
+        lines.push(i18n::diag_warmup_md_line(converged, actual_s, reqs, lang));
+    } else if let Some(cs) = facts.get("cold_start_hint").filter(|v| v.is_object()) {
+        if cs["detected"].as_bool() == Some(true) {
+            let open_ms = cs["opening_p95_ms"].as_f64().unwrap_or(0.0);
+            let steady_ms = cs["steady_p95_ms"].as_f64().unwrap_or(0.0);
+            let ratio = cs["ratio"].as_f64().unwrap_or(0.0);
+            lines.push(String::new());
+            lines.push(i18n::diag_cold_start_md_line(
+                open_ms, steady_ms, ratio, lang,
             ));
         }
     }

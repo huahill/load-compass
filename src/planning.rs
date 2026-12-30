@@ -1393,6 +1393,7 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
             "max_total_requests",
             "max_concurrency",
             "max_concurrency_auto",
+            "warmup",
             "retries",
             "redirects",
             "drain_timeout_seconds",
@@ -1422,6 +1423,12 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
         "plan.load.max_total_requests",
         None,
     )?;
+    let warmup = match load_raw.get("warmup").filter(|v| !v.is_null()) {
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| PlanInputError("plan.load.warmup must be a boolean".into()))?,
+        None => false,
+    };
     let explicit_auto_flag = match load_raw
         .get("max_concurrency_auto")
         .filter(|v| !v.is_null())
@@ -1454,6 +1461,9 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
         "redirects": redirects,
         "retries": retries,
     });
+    if warmup {
+        load["warmup"] = json!(true);
+    }
     if is_write_lvl {
         let drain = match load_raw.get("drain_timeout_seconds") {
             Some(v) => positive_int(
@@ -1504,6 +1514,11 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
         if mode_count != 1 {
             return fail(format!(
                 "{slbl} must specify exactly one of steps, workloads, or phases"
+            ));
+        }
+        if has_phases && warmup {
+            return fail(format!(
+                "{slbl}: plan.load.warmup is not supported with stateful phases"
             ));
         }
 

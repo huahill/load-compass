@@ -188,6 +188,9 @@ struct QuickCmdArgs {
     /// Disable automatic W3C traceparent header injection
     #[arg(long = "no-trace-w3c")]
     no_trace_w3c: bool,
+    /// Enable automatic steady-state convergence warmup before measurement (excluded from steady metrics)
+    #[arg(long)]
+    warmup: bool,
     /// New output directory (refuses existing paths)
     #[arg(long)]
     out: PathBuf,
@@ -246,6 +249,9 @@ struct RunCmdArgs {
     /// Optional custom PEM root CA certificate file for non-prod/self-signed HTTPS or HTTP/3 endpoints
     #[arg(long = "ca-cert")]
     ca_cert: Option<PathBuf>,
+    /// Enable automatic steady-state convergence warmup before measurement (incompatible with --shard or phases)
+    #[arg(long)]
+    warmup: bool,
     /// New output directory (refuses existing paths)
     #[arg(long)]
     out: PathBuf,
@@ -975,6 +981,7 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
             "duration_seconds": args.duration,
             "max_total_requests": total_reqs,
             "max_concurrency": conc,
+            "warmup": args.warmup,
             "retries": 0,
             "redirects": 0,
         },
@@ -1044,6 +1051,7 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         shard: None,
         run_group: None,
         ca_cert: args.ca_cert,
+        warmup: args.warmup,
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1126,6 +1134,9 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool, quiet: bool) -> u8 {
     if args.run_group.is_some() && args.shard.is_none() {
         return cli_err("--run-group requires --shard INDEX/TOTAL");
     }
+    if args.warmup && args.shard.is_some() {
+        return cli_err("--warmup cannot be combined with --shard (shards must share synchronized measurement windows)");
+    }
     if let Err(e) = crate::tls::TlsContext::from_ca_cert(args.ca_cert.as_deref()) {
         return cli_err(&e);
     }
@@ -1144,6 +1155,9 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         }
     };
     if let Some(shard) = args.shard {
+        if execution["load"]["warmup"].as_bool().unwrap_or(false) {
+            return cli_err("plan.load.warmup cannot be combined with --shard");
+        }
         execution = match apply_shard_to_execution(&execution, shard, args.run_group.as_deref()) {
             Ok(v) => v,
             Err(e) => return cli_err(&e.to_string()),
@@ -1194,6 +1208,7 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         shard: args.shard,
         run_group: args.run_group,
         ca_cert: args.ca_cert,
+        warmup: args.warmup,
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -1412,6 +1427,7 @@ fn cmd_discover(args: DiscoverCmdArgs, lang: Lang, show_progress: bool) -> u8 {
         shard: None,
         run_group: None,
         ca_cert: args.ca_cert,
+        warmup: false,
     };
     let cfg = DiscoverConfig {
         execution,

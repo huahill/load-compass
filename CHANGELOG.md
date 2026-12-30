@@ -15,6 +15,7 @@ This file records notable changes to LoadCompass. It follows
 - Native HTTP/3 (QUIC) load generation (`quinn` + `h3`): scenarios, steps, workloads, and phases now accept `"protocol": "http3"`, and `lc quick` accepts `--protocol http1|http2|http3`, with pre-flight `https://` enforcement, multiplexed QUIC connection reuse, microsecond phase timing, and W3C `traceparent` propagation.
 - Optional `--ca-cert <PEM>` flag on `lc quick`, `lc run`, and `lc discover` to trust custom/internal non-production CA certificates via `rustls` without ever disabling TLS certificate verification.
 - Sanitized transport/TLS/HTTP error breakdown (`summary.error_breakdown` in `execution.json`, preserved across `lc merge`, printed on `stderr` unless `-q/--quiet`, and rendered in EN/ZH `diagnosis.md` and offline `report.html`) so handshake alerts, certificate errors, timeouts, and HTTP `4xx`/`5xx` failures surface immediately with actionable hints.
+- Automatic steady-state convergence warmup (`load.warmup: true`, `lc quick --warmup`, `lc run --warmup`): runs bounded pre-measurement warmup (`min 2s`, adaptive cap `6–20s`) until consecutive 2s P95 windows stabilize within `15%`, cleanly excluding warmup traffic from steady-state metrics while recording `warmup` audit metadata; when disabled, `lc diagnose` and `lc report` automatically detect opening cold-start spikes and suggest enabling `--warmup`.
 
 ## [0.2.0] - 2026-12-30
 
