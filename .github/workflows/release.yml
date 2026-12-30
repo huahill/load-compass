@@ -6,10 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build:
@@ -23,27 +20,32 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin: lc
-            artifact: lc-linux-x86_64
+            artifact: lc-linux-x86_64.tar.gz
+            archive: tgz
             run_tests: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             bin: lc
-            artifact: lc-linux-arm64
+            artifact: lc-linux-arm64.tar.gz
+            archive: tgz
             run_tests: true
           - os: macos-15-intel
             target: x86_64-apple-darwin
             bin: lc
-            artifact: lc-macos-x86_64
+            artifact: lc-macos-x86_64.tar.gz
+            archive: tgz
             run_tests: true
           - os: macos-15-intel
             target: aarch64-apple-darwin
             bin: lc
-            artifact: lc-macos-arm64
+            artifact: lc-macos-arm64.tar.gz
+            archive: tgz
             run_tests: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: lc.exe
-            artifact: lc-windows-x86_64.exe
+            artifact: lc-windows-x86_64.zip
+            archive: zip
             run_tests: true
     steps:
       - uses: actions/checkout@v4
@@ -56,11 +58,22 @@ jobs:
         run: cargo test --locked
       - name: Build standalone release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Stage release binary
+      - name: Package release archive (tar.gz)
+        if: matrix.archive == 'tgz'
         shell: bash
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+          mkdir -p stage dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
+          cp LICENSE README.md stage/
+          tar -C stage -czf "dist/${{ matrix.artifact }}" "${{ matrix.bin }}" LICENSE README.md
+      - name: Package release archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
+          Copy-Item LICENSE, README.md stage/
+          Compress-Archive -Path "stage/${{ matrix.bin }}", "stage/LICENSE", "stage/README.md" -DestinationPath "dist/${{ matrix.artifact }}" -Force
       - name: Render release notes from the tagged changelog
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
@@ -81,6 +94,10 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -136,6 +153,12 @@ jobs:
           pattern: lc-linux-*
           path: dist
           merge-multiple: true
+      - name: Extract Linux binaries for container image
+        shell: bash
+        run: |
+          tar -xzf dist/lc-linux-x86_64.tar.gz -O lc > dist/lc-linux-x86_64
+          tar -xzf dist/lc-linux-arm64.tar.gz -O lc > dist/lc-linux-arm64
+          chmod 0755 dist/lc-linux-x86_64 dist/lc-linux-arm64
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:

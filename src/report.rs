@@ -733,7 +733,7 @@ pub fn render_l0_lang(summary: &Value, lang: Lang) -> String {
         })
         .unwrap_or_default();
     let notice = if !gaps.is_empty() {
-        i18n::rpt_l0_gaps_notice(&gaps.join(i18n::list_sep(lang)), lang)
+        i18n::rpt_l0_gaps_notice(&escape_html(&gaps.join(i18n::list_sep(lang))), lang)
     } else {
         String::new()
     };
@@ -1768,7 +1768,7 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
             }
             format!(
                 r#"<div class="bar-card">{}<div class="bar-track">{segs}</div><div class="bar-legend">{legend}</div></div>"#,
-                i18n::rpt_trace_bar_hdr(backend, found, queried, total_spans, lang)
+                i18n::rpt_trace_bar_hdr(&escape_html(backend), found, queried, total_spans, lang)
             )
         } else {
             String::new()

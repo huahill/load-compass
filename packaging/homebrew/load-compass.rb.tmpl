@@ -6,27 +6,26 @@ class LoadCompass < Formula
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-arm64"
+      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-arm64.tar.gz"
       sha256 "{{SHA256_MACOS_ARM64}}"
     else
-      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-x86_64"
+      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-x86_64.tar.gz"
       sha256 "{{SHA256_MACOS_X86_64}}"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-arm64"
+      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-arm64.tar.gz"
       sha256 "{{SHA256_LINUX_ARM64}}"
     else
-      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-x86_64"
+      url "https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-x86_64.tar.gz"
       sha256 "{{SHA256_LINUX_X86_64}}"
     end
   end
 
   def install
-    binary = Dir["lc-*"].first
-    bin.install binary => "lc"
+    bin.install "lc"
     bin.install_symlink "lc" => "loadcompass"
   end
 

@@ -231,11 +231,11 @@ fn notes(text: &str, tag: &str) -> Result<String, String> {
 }
 
 const DIST_ASSETS: [(&str, &str); 5] = [
-    ("lc-linux-x86_64", "SHA256_LINUX_X86_64"),
-    ("lc-linux-arm64", "SHA256_LINUX_ARM64"),
-    ("lc-macos-arm64", "SHA256_MACOS_ARM64"),
-    ("lc-macos-x86_64", "SHA256_MACOS_X86_64"),
-    ("lc-windows-x86_64.exe", "SHA256_WINDOWS_X86_64"),
+    ("lc-linux-x86_64.tar.gz", "SHA256_LINUX_X86_64"),
+    ("lc-linux-arm64.tar.gz", "SHA256_LINUX_ARM64"),
+    ("lc-macos-arm64.tar.gz", "SHA256_MACOS_ARM64"),
+    ("lc-macos-x86_64.tar.gz", "SHA256_MACOS_X86_64"),
+    ("lc-windows-x86_64.zip", "SHA256_WINDOWS_X86_64"),
 ];
 
 const DIST_TARGETS: [&str; 5] = [
@@ -253,7 +253,7 @@ fn dist_check(root: &Path) -> Result<(), String> {
         "license = \"Apache-2.0\"",
         "repository = \"https://github.com/huahill/load-compass\"",
         "[package.metadata.binstall]",
-        "pkg-fmt = \"bin\"",
+        "pkg-fmt = \"tgz\"",
     ] {
         if !cargo.contains(required) {
             return Err(format!("dist check: Cargo.toml missing '{required}'"));
@@ -622,7 +622,7 @@ mod tests {
         fs::write(
             &sums,
             format!(
-                "{}  lc-linux-x86_64\n{}  lc-linux-arm64\n{}  lc-macos-arm64\n{}  lc-macos-x86_64\n{}  lc-windows-x86_64.exe\n",
+                "{}  lc-linux-x86_64.tar.gz\n{}  lc-linux-arm64.tar.gz\n{}  lc-macos-arm64.tar.gz\n{}  lc-macos-x86_64.tar.gz\n{}  lc-windows-x86_64.zip\n",
                 h('a'), h('b'), h('c'), h('d'), h('e')
             ),
         )

@@ -16,9 +16,9 @@ spec:
         matchLabels:
           os: linux
           arch: amd64
-      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-x86_64
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-x86_64.tar.gz
       sha256: "{{SHA256_LINUX_X86_64}}"
-      bin: lc-linux-x86_64
+      bin: lc
       files:
         - from: "*"
           to: "."
@@ -26,9 +26,9 @@ spec:
         matchLabels:
           os: linux
           arch: arm64
-      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-arm64
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-linux-arm64.tar.gz
       sha256: "{{SHA256_LINUX_ARM64}}"
-      bin: lc-linux-arm64
+      bin: lc
       files:
         - from: "*"
           to: "."
@@ -36,9 +36,9 @@ spec:
         matchLabels:
           os: darwin
           arch: arm64
-      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-arm64
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-arm64.tar.gz
       sha256: "{{SHA256_MACOS_ARM64}}"
-      bin: lc-macos-arm64
+      bin: lc
       files:
         - from: "*"
           to: "."
@@ -46,9 +46,9 @@ spec:
         matchLabels:
           os: darwin
           arch: amd64
-      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-x86_64
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-macos-x86_64.tar.gz
       sha256: "{{SHA256_MACOS_X86_64}}"
-      bin: lc-macos-x86_64
+      bin: lc
       files:
         - from: "*"
           to: "."
@@ -56,9 +56,9 @@ spec:
         matchLabels:
           os: windows
           arch: amd64
-      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-windows-x86_64.exe
+      uri: https://github.com/huahill/load-compass/releases/download/v{{VERSION}}/lc-windows-x86_64.zip
       sha256: "{{SHA256_WINDOWS_X86_64}}"
-      bin: lc-windows-x86_64.exe
+      bin: lc.exe
       files:
         - from: "*"
           to: "."

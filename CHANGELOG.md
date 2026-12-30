@@ -6,6 +6,14 @@ This file records notable changes to LoadCompass. It follows
 
 ## [Unreleased]
 
+### Security
+
+- Narrowed `.github/workflows/release.yml` top-level token permissions to `contents: read` (granting write/attestation permissions strictly to `publish` and `publish-container` jobs) and HTML-escaped trace backend names and L0 gap labels in offline HTML reports.
+
+### Changed
+
+- Switched release artifacts to standard compressed archives (`lc-linux-x86_64.tar.gz`, `lc-linux-arm64.tar.gz`, `lc-macos-x86_64.tar.gz`, `lc-macos-arm64.tar.gz`, `lc-windows-x86_64.zip` bundling `LICENSE` and `README.md`) and changed `[profile.release]` from `opt-level = "z"` to `opt-level = 3` for higher throughput and cleaner antivirus compatibility.
+
 ### Added
 
 - Optional read-only CPU profiling summary correlation (`M3.4`): new `lc profile` command parses offline Pyroscope Flamebearer JSON, `pprof -top` text, folded/collapsed stacks (Async-Profiler / `perf` / `cargo-flamegraph` / `py-spy`), or normalized `profile.json`—and supports read-only historical Pyroscope queries via `--backend-url` (any environment) or `--kubeconfig` Service Proxy; `lc diagnose --profile <profile.json>` attaches top hot functions (`CPU_PROFILE_HOTSPOT`) and safe EN/ZH HTML rankings when pure application CPU dominates.
