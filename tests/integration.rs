@@ -6534,17 +6534,17 @@ fn m5_1_sharded_run_and_offline_merge_accuracy_and_guards() {
     let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen_paths);
 
-    // Loopback server with bimodal latency (/fast ~1ms vs /slow ~22ms) so naive percentile averaging would fail.
+    // Loopback server with bimodal latency (/fast immediate vs /slow ~45ms) so naive percentile
+    // averaging would fail and Windows 15.6ms timer granularity does not distort the fast tier.
     let (addr, server_handle) = rt.block_on(spawn_server(move |req| {
         let seen = Arc::clone(&seen_clone);
         async move {
             let path = req.uri().path().to_string();
             seen.lock().unwrap().push(path.clone());
             if path.starts_with("/slow") {
-                tokio::time::sleep(std::time::Duration::from_millis(22)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
                 json_resp(StatusCode::OK, json!({"kind": "slow", "ok": true}))
             } else {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 json_resp(StatusCode::OK, json!({"kind": "fast", "ok": true}))
             }
         }
@@ -6721,7 +6721,7 @@ fn m5_1_sharded_run_and_offline_merge_accuracy_and_guards() {
     let slow_step = by_step.iter().find(|s| s["name"] == "slow-read").unwrap();
     assert_eq!(fast_step["requests"], 30);
     assert_eq!(slow_step["requests"], 20);
-    // Bimodal check: P50 stays near fast tier (< 15ms), P95 reflects slow tier (>= 18ms).
+    // Bimodal check: P50 stays near fast tier (< 15ms), P95 reflects slow tier (>= 35ms).
     let merged_p50 = merged_exec["summary"]["latency_ms"]["p50"]
         .as_f64()
         .unwrap();
@@ -6732,7 +6732,7 @@ fn m5_1_sharded_run_and_offline_merge_accuracy_and_guards() {
         .as_f64()
         .unwrap();
     assert!(merged_p50 < 15.0, "expected fast P50, got {merged_p50}");
-    assert!(merged_p95 >= 18.0, "expected slow P95, got {merged_p95}");
+    assert!(merged_p95 >= 35.0, "expected slow P95, got {merged_p95}");
     assert!(merged_max >= merged_p95);
 
     // Verify merged execution feeds seamlessly into lc diagnose + lc report.

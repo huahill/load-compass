@@ -9,8 +9,43 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Release Gate (main ancestry, lint, metadata)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify tagged commit is on main and matches Cargo.toml version
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD origin/main || {
+            echo "::error::Tag ${GITHUB_REF_NAME} must point to a commit on origin/main"
+            exit 1
+          }
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "::error::Tag version ($TAG_VER) does not match Cargo.toml version ($PKG_VER)"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting, clippy, changelog, and dist metadata
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo xtask changelog check
+          cargo xtask dist check
+
   build:
     name: Build (${{ matrix.target }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
