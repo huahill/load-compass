@@ -10,6 +10,7 @@ This file records notable changes to LoadCompass. It follows
 
 - Unified the TLS stack onto pure-Rust `rustls` (`ring` + `webpki-roots` + OS `rustls-native-certs`) across HTTP/1.1, HTTP/2, gRPC, HTTP/3, SSE, and WebSocket, removing `native-tls` and vendored Linux C OpenSSL (`openssl-sys` / `openssl-src`) completely while preserving strict certificate verification.
 - Updated `Dockerfile` builder stage from `rust:1.85-bookworm` to `rust:1-bookworm` to keep container builds aligned with current `Cargo.lock` crate MSRVs.
+- Made `--out <dir>` optional on `lc quick`: omitting `--out` prints RPS, P50/P95/P99 latency, error/business success rates, and SSE/WebSocket summaries directly to the terminal without writing files to disk.
 
 ### Added
 

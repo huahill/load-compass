@@ -78,14 +78,13 @@ Need a fast read-only check on any local or authorized non-production HTTP endpo
 ```sh
 out=$(mktemp -d)
 
-# 1) Localhost probe (defaults to HTTP 200 + non-empty body assertion)
+# 1) Localhost probe (terminal-only output — omit --out for instant results, or add --out "$out/quick" to save artifacts)
 lc quick \
   --url http://127.0.0.1:8080/api/items?page=1 \
   --rate 20 \
   --duration 10 \
   --expect-json-path '$.items' \
-  --expect-json-type array \
-  --out "$out/quick"
+  --expect-json-type array
 
 # 2) Authorized non-production remote probe with runtime LC_* auth header (zero secrets on disk)
 export LC_AUTH_TOKEN="Bearer <ephemeral-token>"

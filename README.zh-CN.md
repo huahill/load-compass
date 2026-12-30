@@ -78,14 +78,13 @@ docker run --rm ghcr.io/huahill/load-compass:latest --help
 ```sh
 out=$(mktemp -d)
 
-# 1）本机服务快测（默认校验 HTTP 200 + 响应体非空；可追加 JSON 结构或子串业务断言）
+# 1）本机服务快测（省略 --out 直接终端输出汇总；如需落盘接诊断/HTML 报告再加 --out "$out/quick"）
 lc quick \
   --url http://127.0.0.1:8080/api/items?page=1 \
   --rate 20 \
   --duration 10 \
   --expect-json-path '$.items' \
-  --expect-json-type array \
-  --out "$out/quick"
+  --expect-json-type array
 
 # 2）授权非生产远程服务快测 + LC_* 运行时鉴权头（零密钥落盘）
 export LC_AUTH_TOKEN="Bearer <ephemeral-token>"

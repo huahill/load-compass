@@ -191,9 +191,9 @@ struct QuickCmdArgs {
     /// Enable automatic steady-state convergence warmup before measurement (excluded from steady metrics)
     #[arg(long)]
     warmup: bool,
-    /// New output directory (refuses existing paths)
+    /// Optional new output directory to persist plan.json, execution.json, and metrics.json (omit for terminal-only output)
     #[arg(long)]
-    out: PathBuf,
+    out: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -907,9 +907,11 @@ fn cmd_plan(spec: PathBuf, out: PathBuf, lang: Lang) -> u8 {
 
 #[inline(never)]
 fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
-    let out = args.out;
-    if let Err(m) = ensure_new_out_dir(&out) {
-        return cli_err(m);
+    let out_opt = args.out;
+    if let Some(ref out) = out_opt {
+        if let Err(m) = ensure_new_out_dir(out) {
+            return cli_err(m);
+        }
     }
     let method_upper = args.method.trim().to_ascii_uppercase();
     if !matches!(method_upper.as_str(), "GET" | "HEAD") {
@@ -1015,23 +1017,42 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         Err(e) => return cli_err(&format!("invalid quick probe parameters ({e})")),
     };
 
-    if let Err(m) = create_out_dir(&out) {
-        return cli_err(m);
-    }
-    let plan_path = out.join("plan.json");
-    if let Err(m) = write_json_file(&plan_path, &reviewed) {
-        return cli_err(m);
-    }
-    let execution = match load_execution_plan(
-        &plan_path,
-        "quick",
-        &base_url,
-        args.allow_remote_host.as_deref(),
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&out);
-            return cli_err(&e.to_string());
+    let (execution, cleanup_out) = if let Some(ref out) = out_opt {
+        if let Err(m) = create_out_dir(out) {
+            return cli_err(m);
+        }
+        let plan_path = out.join("plan.json");
+        if let Err(m) = write_json_file(&plan_path, &reviewed) {
+            return cli_err(m);
+        }
+        match load_execution_plan(
+            &plan_path,
+            "quick",
+            &base_url,
+            args.allow_remote_host.as_deref(),
+        ) {
+            Ok(v) => (v, true),
+            Err(e) => {
+                let _ = fs::remove_dir_all(out);
+                return cli_err(&e.to_string());
+            }
+        }
+    } else {
+        let scratch =
+            env::temp_dir().join(format!("lc-quick-plan-{}.json", Uuid::new_v4().simple()));
+        if let Err(m) = write_json_file(&scratch, &reviewed) {
+            return cli_err(m);
+        }
+        let res = load_execution_plan(
+            &scratch,
+            "quick",
+            &base_url,
+            args.allow_remote_host.as_deref(),
+        );
+        let _ = fs::remove_file(&scratch);
+        match res {
+            Ok(v) => (v, false),
+            Err(e) => return cli_err(&e.to_string()),
         }
     };
     if !args.dry_run {
@@ -1040,7 +1061,11 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
             .filter(|name| env::var(name).map(|v| v.is_empty()).unwrap_or(true))
             .collect();
         if !missing.is_empty() {
-            let _ = fs::remove_dir_all(&out);
+            if cleanup_out {
+                if let Some(ref out) = out_opt {
+                    let _ = fs::remove_dir_all(out);
+                }
+            }
             return cli_err(&format!(
                 "missing runtime auth header environment variable(s) (values are never written to disk): {}",
                 missing.join(", ")
@@ -1075,15 +1100,17 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         Err(_) => return cli_err("failed to initialize async runtime"),
     };
     let outcome = rt.block_on(run_execution(&execution, &run_id, &policy, args.dry_run));
-    if let Some(metrics_doc) = &outcome.metrics_doc {
-        if let Err(m) = write_json_file(&out.join("metrics.json"), metrics_doc) {
+    if let Some(ref out) = out_opt {
+        if let Some(metrics_doc) = &outcome.metrics_doc {
+            if let Err(m) = write_json_file(&out.join("metrics.json"), metrics_doc) {
+                return cli_err(m);
+            }
+        }
+        if let Err(m) = write_json_file(&out.join("execution.json"), &outcome.descriptor) {
             return cli_err(m);
         }
     }
-    if let Err(m) = write_json_file(&out.join("execution.json"), &outcome.descriptor) {
-        return cli_err(m);
-    }
-    if !args.dry_run && !quiet {
+    if !args.dry_run && (!quiet || out_opt.is_none()) {
         let sum = &outcome.descriptor["summary"];
         let dur_s = outcome.descriptor["window"]["actual_duration_seconds"]
             .as_f64()
@@ -1106,16 +1133,39 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         } else {
             0.0
         };
-        eprintln!(
+        let summary_line = format!(
             "[lc quick] {reqs} reqs in {dur_s:.1}s ({rps:.1} rps) | P50 {p50:.1}ms · P95 {p95:.1}ms · P99 {p99:.1}ms | err {err_pct:.2}% | ok {ok_pct:.1}%"
         );
-        print_error_breakdown_summary(sum);
+        if out_opt.is_none() {
+            println!("{summary_line}");
+            if let Some(sse) = sum.get("sse_metrics").filter(|v| v.is_object()) {
+                let evs = sse["events_total"].as_u64().unwrap_or(0);
+                let ttft50 = sse["ttft_ms"]["p50"].as_f64().unwrap_or(0.0);
+                let ttft95 = sse["ttft_ms"]["p95"].as_f64().unwrap_or(0.0);
+                println!("[lc sse] events {evs} | TTFT P50 {ttft50:.1}ms · P95 {ttft95:.1}ms");
+            }
+            if let Some(ws) = sum.get("websocket_metrics").filter(|v| v.is_object()) {
+                let recv = ws["messages_received"].as_u64().unwrap_or(0);
+                let rtt50 = ws["rtt_ms"]["p50"].as_f64().unwrap_or(0.0);
+                let rtt95 = ws["rtt_ms"]["p95"].as_f64().unwrap_or(0.0);
+                println!("[lc ws] replies {recv} | RTT P50 {rtt50:.1}ms · P95 {rtt95:.1}ms");
+            }
+        } else {
+            eprintln!("{summary_line}");
+        }
+        if !quiet {
+            print_error_breakdown_summary(sum);
+        }
     }
     let status = outcome.descriptor["status"].as_str().unwrap_or("");
-    println!(
-        "{BRAND} L1 · {status} · {}",
-        out.join("execution.json").display()
-    );
+    if let Some(ref out) = out_opt {
+        println!(
+            "{BRAND} L1 · {status} · {}",
+            out.join("execution.json").display()
+        );
+    } else {
+        println!("{BRAND} L1 · {status} · terminal");
+    }
     outcome.exit_code
 }
 
