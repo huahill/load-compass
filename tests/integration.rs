@@ -7216,6 +7216,47 @@ fn http3_native_quic_and_unified_rustls_ca_cert_end_to_end() {
                 && e["sample"].as_str().unwrap_or("").contains("--ca-cert")),
         "expected tls_certificate_error with --ca-cert hint in error_breakdown: {err_breakdown:?}"
     );
+    // Diagnose & render EN/ZH HTML reports on the untrusted QUIC run to confirm error_breakdown visibility
+    for lang in ["en", "zh"] {
+        let diag_dir = tmp.path().join(format!("diag-untrusted-{lang}"));
+        let _ = run_from_args([
+            "lc",
+            "--lang",
+            lang,
+            "diagnose",
+            "--execution",
+            run_untrusted_out.join("execution.json").to_str().unwrap(),
+            "--out",
+            diag_dir.to_str().unwrap(),
+        ]);
+        let diag_md = fs::read_to_string(diag_dir.join("diagnosis.md")).unwrap();
+        assert!(diag_md.contains("tls_certificate_error"));
+        let rep_dir = tmp.path().join(format!("report-untrusted-{lang}"));
+        assert_eq!(
+            run_from_args([
+                "lc",
+                "--lang",
+                lang,
+                "report",
+                "--diagnosis",
+                diag_dir.join("diagnosis.json").to_str().unwrap(),
+                "--metrics",
+                run_untrusted_out.join("metrics.json").to_str().unwrap(),
+                "--out",
+                rep_dir.to_str().unwrap(),
+            ]),
+            0
+        );
+        let html = fs::read_to_string(rep_dir.join("report.html")).unwrap();
+        assert_safe_html(&html);
+        assert!(html.contains("tls_certificate_error"));
+        assert!(html.contains("--ca-cert"));
+        if lang == "en" {
+            assert!(html.contains("Transport &amp; HTTP Error Breakdown"));
+        } else {
+            assert!(html.contains("传输与 HTTP 错误分布"));
+        }
+    }
 
     // 7. `lc quick --protocol http3 --ca-cert ...` succeeds end-to-end; plain http:// rejected
     let quick_bad = tmp.path().join("quick-h3-bad");

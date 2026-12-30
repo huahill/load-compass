@@ -1532,6 +1532,10 @@ pub fn diag_md_str(key: &str, lang: Lang) -> &'static str {
             "## L3 多服务全链路瓶颈拆解",
         ),
         "h_layers" => lang.t("## 6-Layer Elimination Matrix", "## 分层排障矩阵"),
+        "h_errors" => lang.t(
+            "## Transport & HTTP Error Breakdown",
+            "## 传输与 HTTP 错误分布",
+        ),
         "h_steps" => lang.t(
             "## Per-Endpoint Traffic & Latency Breakdown",
             "## 分接口流量与延迟拆解",
@@ -1704,6 +1708,14 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         "step_cols" => lang.t(
             "<tr><th>Endpoint Step</th><th class=\"num\">Requests (Share)</th><th class=\"num\">Biz Success</th><th class=\"num\">HTTP Failed</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">TTFB P95 / ms</th></tr>",
             "<tr><th>接口步骤</th><th class=\"num\">请求数（占比）</th><th class=\"num\">业务成功率</th><th class=\"num\">HTTP 失败</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">TTFB P95 / ms</th></tr>",
+        ),
+        "err_breakdown_heading" => lang.t(
+            "<h2>Transport &amp; HTTP Error Breakdown</h2>",
+            "<h2>传输与 HTTP 错误分布</h2>",
+        ),
+        "err_breakdown_cols" => lang.t(
+            "<tr><th>Error Code</th><th class=\"num\">Count</th><th>Sanitized Detail / Hint</th></tr>",
+            "<tr><th>错误分类</th><th class=\"num\">次数</th><th>脱敏详情与建议</th></tr>",
         ),
         "step_breach" => lang.t("Latency Breached", "延迟超限"),
         "step_slowest" => lang.t("Slowest Step", "最慢接口"),

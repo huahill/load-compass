@@ -127,6 +127,7 @@ struct DiagnosisReportTemplate<'a> {
     l2_strip_html: String,
     l3_html: String,
     breakdown_html: String,
+    error_breakdown_html: String,
     by_step_html: String,
     trace_main_html: String,
     layer_html: String,
@@ -1639,6 +1640,29 @@ fn build_tuning_cards(diagnosis: &Value, lang: Lang) -> Vec<TuningCardView<'stat
     cards
 }
 
+fn render_error_breakdown_panel(facts: &Value, lang: Lang) -> String {
+    let Some(err_bd) = facts.get("error_breakdown").and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    if err_bd.is_empty() {
+        return String::new();
+    }
+    let mut rows = String::new();
+    for item in err_bd.iter().take(10) {
+        let code = escape_html(item["code"].as_str().unwrap_or("error"));
+        let count = item["count"].as_u64().unwrap_or(0);
+        let sample = escape_html(item["sample"].as_str().unwrap_or("—"));
+        rows.push_str(&format!(
+            "<tr><td><code>{code}</code></td><td class=\"num\"><strong>{count}</strong></td><td>{sample}</td></tr>"
+        ));
+    }
+    format!(
+        r#"{}<div class="pane"><table class="wrap"><thead>{}</thead><tbody>{rows}</tbody></table></div>"#,
+        i18n::rpt("err_breakdown_heading", lang),
+        i18n::rpt("err_breakdown_cols", lang),
+    )
+}
+
 fn render_by_step_panel(facts: &Value, max_p95_limit: Option<f64>, lang: Lang) -> String {
     let Some(by_step) = facts.get("by_step").and_then(|v| v.as_array()) else {
         return String::new();
@@ -2298,6 +2322,7 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
     };
 
     let breakdown_html = render_latency_breakdown(facts, lang);
+    let error_breakdown_html = render_error_breakdown_panel(facts, lang);
     let runtime_params = build_runtime_params(facts);
     let tuning_cards = build_tuning_cards(diagnosis, lang);
     let l3_html = render_l3_chain_panel(facts, lang);
@@ -2628,6 +2653,7 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
         l2_strip_html,
         l3_html,
         breakdown_html,
+        error_breakdown_html,
         by_step_html,
         trace_main_html,
         layer_html,

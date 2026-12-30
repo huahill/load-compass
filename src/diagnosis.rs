@@ -5224,6 +5224,13 @@ pub fn diagnose_run_with_options(
     {
         facts.insert("by_phase".into(), Value::Array(by_ph.clone()));
     }
+    if let Some(err_bd) = summary
+        .and_then(|s| s.get("error_breakdown"))
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())
+    {
+        facts.insert("error_breakdown".into(), Value::Array(err_bd.clone()));
+    }
     facts.insert(
         "generator".into(),
         json!({
@@ -5592,6 +5599,24 @@ pub fn diagnosis_markdown_lang(result: &Value, lang: Lang) -> String {
                 item["summary"].as_str().unwrap_or(""),
                 item["evidence"].as_str().unwrap_or(""),
             ));
+        }
+    }
+
+    if let Some(err_bd) = facts.get("error_breakdown").and_then(|v| v.as_array()) {
+        if !err_bd.is_empty() {
+            lines.push(String::new());
+            lines.push(i18n::diag_md_str("h_errors", lang).into());
+            lines.push(String::new());
+            for item in err_bd.iter().take(10) {
+                let code = item["code"].as_str().unwrap_or("error");
+                let count = item["count"].as_u64().unwrap_or(0);
+                let sample = item["sample"].as_str().unwrap_or("");
+                if sample.is_empty() {
+                    lines.push(format!("- `{code}` × {count}"));
+                } else {
+                    lines.push(format!("- `{code}` × {count}: {sample}"));
+                }
+            }
         }
     }
 

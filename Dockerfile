@@ -1,5 +1,5 @@
 # Standalone multi-stage Dockerfile for building LoadCompass from source.
-FROM rust:1.85-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./

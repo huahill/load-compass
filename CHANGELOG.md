@@ -14,7 +14,7 @@ This file records notable changes to LoadCompass. It follows
 
 - Native HTTP/3 (QUIC) load generation (`quinn` + `h3`): scenarios, steps, workloads, and phases now accept `"protocol": "http3"`, and `lc quick` accepts `--protocol http1|http2|http3`, with pre-flight `https://` enforcement, multiplexed QUIC connection reuse, microsecond phase timing, and W3C `traceparent` propagation.
 - Optional `--ca-cert <PEM>` flag on `lc quick`, `lc run`, and `lc discover` to trust custom/internal non-production CA certificates via `rustls` without ever disabling TLS certificate verification.
-- Sanitized transport/TLS/HTTP error breakdown (`summary.error_breakdown` in `execution.json`, preserved across `lc merge`, and printed on `stderr` unless `-q/--quiet`) so handshake alerts, certificate errors, timeouts, and HTTP `4xx`/`5xx` failures surface immediately with actionable hints.
+- Sanitized transport/TLS/HTTP error breakdown (`summary.error_breakdown` in `execution.json`, preserved across `lc merge`, printed on `stderr` unless `-q/--quiet`, and rendered in EN/ZH `diagnosis.md` and offline `report.html`) so handshake alerts, certificate errors, timeouts, and HTTP `4xx`/`5xx` failures surface immediately with actionable hints.
 
 ## [0.2.0] - 2026-12-30
 
