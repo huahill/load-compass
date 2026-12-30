@@ -6152,3 +6152,260 @@ fn m4_1_multi_replica_scaling_linearity_audit_flags_sublinear_and_contention() {
     let cmp_nc = read_json_file(&out_nc.join("comparison.json"));
     assert_eq!(cmp_nc["verdict"], "not_comparable");
 }
+
+#[test]
+fn m4_2_mcp_stdio_server_exercises_observe_plan_diagnose_compare() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let tmp = TempDir::new("m4-2-mcp-stdio");
+    let root = repo_root();
+
+    // Prepare a synthetic L0 export directory for `lc_observe`
+    let obs_data = tmp.path().join("obs-data");
+    fs::create_dir_all(&obs_data).unwrap();
+    write_json_file(
+        &obs_data.join("metrics.json"),
+        &json!({
+            "kind": "PodMetricsList",
+            "apiVersion": "metrics.k8s.io/v1beta1",
+            "items": [
+                {
+                    "metadata": {"name": "catalog-a", "namespace": "example"},
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "window": "30s",
+                    "containers": [
+                        {"name": "api", "usage": {"cpu": "250m", "memory": "256Mi"}}
+                    ]
+                }
+            ]
+        }),
+    );
+
+    let obs_out = tmp.path().join("out-observe");
+    let plan_out = tmp.path().join("out-plan");
+    let diag_out = tmp.path().join("out-diagnose");
+    let rep_out = tmp.path().join("out-report");
+    let cmp_out = tmp.path().join("out-compare");
+    let prof_in = tmp.path().join("sample.folded");
+    let prof_out = tmp.path().join("out-profile");
+    fs::write(&prof_in, "main;json_parse 70\nmain;hash_body 30\n").unwrap();
+
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+        // Notification (no id) must not emit a response
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "lc_observe",
+                "arguments": {
+                    "config": root.join("examples/loadcompass.example.json"),
+                    "data": obs_data,
+                    "out": obs_out,
+                    "lang": "en"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "lc_plan",
+                "arguments": {
+                    "spec": root.join("examples/l1-weighted-mix.example.json"),
+                    "out": plan_out
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "lc_diagnose",
+                "arguments": {
+                    "execution": root.join("examples/l1.4-synthetic/execution.json"),
+                    "service": root.join("examples/l1.4-synthetic/service-summary.json"),
+                    "dependencies": root.join("examples/l1.4-synthetic/dependencies.json"),
+                    "criteria": root.join("examples/l1.4-synthetic/criteria.json"),
+                    "profile": prof_in,
+                    "out": diag_out
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "lc_report",
+                "arguments": {
+                    "diagnosis": diag_out.join("diagnosis.json"),
+                    "metrics": root.join("examples/l1.4-synthetic/metrics.json"),
+                    "out": rep_out
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "lc_compare",
+                "arguments": {
+                    "baseline": root.join("examples/l1.5-synthetic/baseline-diagnosis.json"),
+                    "candidate": root.join("examples/l1.5-synthetic/candidate-diagnosis.json"),
+                    "baseline_meta": root.join("examples/l1.5-synthetic/baseline-meta.json"),
+                    "candidate_meta": root.join("examples/l1.5-synthetic/candidate-meta.json"),
+                    "criteria": root.join("examples/l1.5-synthetic/regression-criteria.json"),
+                    "out": cmp_out
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "lc_profile",
+                "arguments": {
+                    "input": prof_in,
+                    "top": 5,
+                    "out": prof_out
+                }
+            }
+        }),
+        // Reject existing output directory cleanly (`isError: true`)
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "lc_plan",
+                "arguments": {
+                    "spec": root.join("examples/l1-weighted-mix.example.json"),
+                    "out": plan_out
+                }
+            }
+        }),
+        // Unknown tool rejected cleanly (`isError: true`)
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "lc_run",
+                "arguments": {}
+            }
+        }),
+    ];
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lc"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lc mcp");
+
+    {
+        let stdin = child.stdin.as_mut().expect("mcp stdin");
+        for req in &requests {
+            writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+    let output = child.wait_with_output().expect("wait lc mcp");
+    assert!(
+        output.status.success(),
+        "lc mcp exited non-zero: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout_str = String::from_utf8(output.stdout).unwrap();
+    let responses: Vec<Value> = stdout_str
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON-RPC line"))
+        .collect();
+    // 11 messages sent, 1 notification -> 10 responses
+    assert_eq!(responses.len(), 10);
+
+    // id 1: initialize
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "load-compass");
+
+    // id 2: tools/list (offline/read-only only; never exposes remote load generators)
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for expected in [
+        "lc_demo",
+        "lc_observe",
+        "lc_plan",
+        "lc_diagnose",
+        "lc_report",
+        "lc_compare",
+        "lc_profile",
+    ] {
+        assert!(names.contains(&expected), "missing MCP tool {expected}");
+    }
+    assert!(!names.contains(&"lc_run"));
+    assert!(!names.contains(&"lc_discover"));
+
+    // id 3: lc_observe
+    assert_eq!(responses[2]["result"]["isError"], false);
+    assert!(obs_out.join("summary.json").is_file());
+    assert!(obs_out.join("report.html").is_file());
+
+    // id 4: lc_plan
+    assert_eq!(responses[3]["result"]["isError"], false);
+    let plan_payload: Value = serde_json::from_str(
+        responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan_payload["status"], "ready");
+    assert!(plan_out.join("plan.json").is_file());
+
+    // id 5: lc_diagnose
+    assert_eq!(responses[4]["result"]["isError"], false);
+    assert!(diag_out.join("diagnosis.json").is_file());
+    let diag_doc = read_json_file(&diag_out.join("diagnosis.json"));
+    assert!(!diag_doc["facts"]["profile"]["top_functions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // id 6: lc_report
+    assert_eq!(responses[5]["result"]["isError"], false);
+    let rep_html = fs::read_to_string(rep_out.join("report.html")).unwrap();
+    assert_safe_html(&rep_html);
+
+    // id 7: lc_compare
+    assert_eq!(responses[6]["result"]["isError"], false);
+    assert!(cmp_out.join("comparison.json").is_file());
+    assert!(cmp_out.join("comparison.md").is_file());
+
+    // id 8: lc_profile
+    assert_eq!(responses[7]["result"]["isError"], false);
+    assert!(prof_out.join("profile.json").is_file());
+
+    // id 9: existing out dir rejected
+    assert_eq!(responses[8]["result"]["isError"], true);
+    assert!(responses[8]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("already exists"));
+
+    // id 10: unknown/disallowed tool rejected
+    assert_eq!(responses[9]["result"]["isError"], true);
+    assert!(responses[9]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("unknown tool"));
+}

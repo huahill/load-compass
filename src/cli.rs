@@ -524,6 +524,8 @@ enum Commands {
     },
     /// Verify 6-dimension comparability and compare baseline vs. candidate diagnoses (L1-L3)
     Compare(Box<CompareCmdArgs>),
+    /// Run a read-only / offline stdio JSON-RPC 2.0 MCP server for coding agents
+    Mcp,
 }
 
 fn parse_guard_rate(s: &str) -> Result<f64, String> {
@@ -700,6 +702,15 @@ where
             out,
         } => cmd_report(diagnosis, discovery, metrics, out, lang),
         Commands::Compare(args) => cmd_compare(*args, lang),
+        Commands::Mcp => cmd_mcp(),
+    }
+}
+
+#[inline(never)]
+fn cmd_mcp() -> u8 {
+    match crate::mcp::serve_mcp_stdio() {
+        Ok(()) => 0,
+        Err(e) => cli_err(&format!("MCP stdio error: {e}")),
     }
 }
 

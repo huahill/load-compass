@@ -38,7 +38,7 @@ LoadCompass 将性能观测与容量验证划分为四个显式等级，避免�
 | `M3.3` | `v0.2.0` | 原生 HTTP/2 与 gRPC 发压 | `src/grpc.rs`, `src/planning.rs`, `src/engine.rs` | 回环 HTTP/2 与 gRPC 测试保留阶段计时与 W3C `traceparent` 透传 | `[x]` |
 | `M3.4` | `v0.2.0` | 可选只读应用 CPU Profiling 摘要联动（`pprof` / Pyroscope / 折叠栈） | `src/profiling.rs`, `src/cli.rs`, `src/diagnosis.rs`, `src/report.rs` | 纯应用 CPU 饱和时离线火焰图夹具正确挂接热点函数排行 | `[x]` |
 | `M4.1` | `v0.3.0` | 多副本扩展线性度审计（`1 -> 2 -> N` 副本对比） | `src/regression.rs`, `src/cli.rs`, `src/report.rs`, `templates/comparison.html` | 合成单/双副本对比可识别亚线性扩展与共享热点并发争用 | `[x]` |
-| `M4.2` | `v0.3.0` | 内置 MCP Server 模式（`lc mcp`） | `src/cli.rs`, `src/mcp.rs` | 离线 stdio JSON-RPC 集成测试覆盖 `observe`/`plan`/`diagnose`/`compare` | `[ ]` |
+| `M4.2` | `v0.3.0` | 内置 MCP Server 模式（`lc mcp`） | `src/cli.rs`, `src/mcp.rs` | 离线 stdio JSON-RPC 集成测试覆盖 `observe`/`plan`/`diagnose`/`compare` | `[x]` |
 | `M4.3` | `v0.3.0` | 开箱即用 GitHub Actions / GitLab CI 回归门禁模板 | `examples/`, `docs/` | 合成回归流程在性能退化时非零退出并生成 PR/MR 摘要 | `[ ]` |
 | `M5.1` | `v0.4.0` | 无状态分片分布式发压（`lc run --shard i/N`）与 `lc merge` | `src/cli.rs`, `src/engine.rs`, `src/compare.rs` | 多分片离线合并与单机四层口径及延迟分位精度一致 | `[ ]` |
 | `M5.2` | `v0.4.0` | 渐进式去 Mock 与影子流量 L3 全链路手册与示例 | `examples/`, `docs/`, `skills/load-compass/` | 合成 L3 影子路由与重试风暴夹具通过 `lc plan`/`diagnose` | `[ ]` |
