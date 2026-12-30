@@ -3,6 +3,7 @@ pub mod cluster;
 pub mod diagnosis;
 pub mod discover;
 pub mod engine;
+pub mod grpc;
 pub mod i18n;
 pub mod middleware;
 pub mod observations;

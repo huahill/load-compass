@@ -535,7 +535,7 @@ fn validate_assertion(val: &Value, label: &str) -> Result<Value> {
     let kind = non_empty_string(map.get("kind"), &format!("{label}.kind"))?;
     if !matches!(
         kind.as_str(),
-        "status" | "json_type" | "json_value" | "body_non_empty" | "body_contains"
+        "status" | "grpc_status" | "json_type" | "json_value" | "body_non_empty" | "body_contains"
     ) {
         return fail(format!("{label}.kind is unsupported"));
     }
@@ -549,6 +549,15 @@ fn validate_assertion(val: &Value, label: &str) -> Result<Value> {
             .ok_or_else(|| PlanInputError(format!("{label}.equals must be an HTTP status")))?;
         if !(100..=599).contains(&code) {
             return fail(format!("{label}.equals must be an HTTP status"));
+        }
+        return Ok(json!({"kind": kind, "equals": code}));
+    }
+    if kind == "grpc_status" {
+        let code = eq.as_i64().filter(|_| !eq.is_boolean()).ok_or_else(|| {
+            PlanInputError(format!("{label}.equals must be a gRPC status code (0-16)"))
+        })?;
+        if !(0..=16).contains(&code) {
+            return fail(format!("{label}.equals must be a gRPC status code (0-16)"));
         }
         return Ok(json!({"kind": kind, "equals": code}));
     }
@@ -1139,12 +1148,33 @@ fn validate_chain(val: &Value, label: &str) -> Result<Value> {
     Ok(out)
 }
 
-fn validate_step(val: &Value, label: &str, selection: &str, level: &str) -> Result<Value> {
+fn validate_protocol(val: Option<&Value>, label: &str, default_proto: &str) -> Result<String> {
+    let raw = match val.filter(|v| !v.is_null()) {
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| PlanInputError(format!("{label} must be http1, http2, or grpc")))?,
+        None => default_proto,
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if !matches!(lower.as_str(), "http1" | "http2" | "grpc") {
+        return fail(format!("{label} must be http1, http2, or grpc"));
+    }
+    Ok(lower)
+}
+
+fn validate_step(
+    val: &Value,
+    label: &str,
+    selection: &str,
+    level: &str,
+    default_proto: &str,
+) -> Result<Value> {
     let map = as_object(Some(val), label)?;
     check_keys(
         map,
         &[
             "name",
+            "protocol",
             "method",
             "path",
             "query",
@@ -1155,22 +1185,48 @@ fn validate_step(val: &Value, label: &str, selection: &str, level: &str) -> Resu
             "headers",
             "headers_from_env",
             "body",
+            "body_base64",
             "extract",
             "poll",
         ],
         label,
     )?;
+    let protocol = validate_protocol(
+        map.get("protocol"),
+        &format!("{label}.protocol"),
+        default_proto,
+    )?;
+    let is_grpc = protocol == "grpc";
     let is_write_lvl = matches!(level, "L2" | "L3");
+    if !is_grpc && map.get("body_base64").filter(|v| !v.is_null()).is_some() {
+        return fail(format!(
+            "{label}.body_base64 is only supported when protocol is grpc"
+        ));
+    }
+    if is_grpc
+        && map.get("body").filter(|v| !v.is_null()).is_some()
+        && map.get("body_base64").filter(|v| !v.is_null()).is_some()
+    {
+        return fail(format!("{label} cannot specify both body and body_base64"));
+    }
     if !is_write_lvl {
-        for f in ["body", "extract", "poll"] {
+        for f in ["extract", "poll"] {
             if map.get(f).filter(|v| !v.is_null()).is_some() {
                 return fail(format!("{label}.{f} is only supported in L2/L3 plans"));
             }
+        }
+        if !is_grpc && map.get("body").filter(|v| !v.is_null()).is_some() {
+            return fail(format!("{label}.body is only supported in L2/L3 plans"));
         }
     }
     let name = safe_label(map.get("name"), &format!("{label}.name"))?;
     let method = non_empty_string(map.get("method"), &format!("{label}.method"))?.to_uppercase();
     let path = relative_path(map.get("path"), &format!("{label}.path"))?;
+    if is_grpc && !crate::grpc::validate_grpc_path(&path) {
+        return fail(format!(
+            "{label}.path must use canonical gRPC /<Service>/<Method> format"
+        ));
+    }
     if is_write_lvl {
         validate_placeholders(&path, &format!("{label}.path"), true, true)?;
     }
@@ -1241,6 +1297,9 @@ fn validate_step(val: &Value, label: &str, selection: &str, level: &str) -> Resu
         "assertions": assertions,
         "evidence": evidence,
     });
+    if protocol != "http1" {
+        out["protocol"] = json!(protocol);
+    }
     if let Some(w) = weight {
         out["weight"] = json!(w);
     }
@@ -1250,10 +1309,22 @@ fn validate_step(val: &Value, label: &str, selection: &str, level: &str) -> Resu
     if !headers.is_empty() {
         out["headers_from_env"] = json!(headers);
     }
-    if is_write_lvl {
+    if is_write_lvl || is_grpc {
         if let Some(b) = map.get("body").filter(|v| !v.is_null()) {
             out["body"] = validate_body_value(b, &format!("{label}.body"), 0)?;
         }
+    }
+    if is_grpc {
+        if let Some(b64) = map.get("body_base64").filter(|v| !v.is_null()) {
+            let s = b64.as_str().ok_or_else(|| {
+                PlanInputError(format!("{label}.body_base64 must be a base64 string"))
+            })?;
+            crate::grpc::decode_base64(s)
+                .map_err(|e| PlanInputError(format!("{label}.body_base64: {e}")))?;
+            out["body_base64"] = json!(s.trim());
+        }
+    }
+    if is_write_lvl {
         if let Some(e) = map.get("extract").filter(|v| !v.is_null()) {
             out["extract"] = Value::Object(validate_extract(e, &format!("{label}.extract"))?);
         }
@@ -1410,6 +1481,7 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
             smap,
             &[
                 "name",
+                "protocol",
                 "steps",
                 "workloads",
                 "phases",
@@ -1419,6 +1491,7 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
             &slbl,
         )?;
         let sname = safe_label(smap.get("name"), &format!("{slbl}.name"))?;
+        let sproto = validate_protocol(smap.get("protocol"), &format!("{slbl}.protocol"), "http1")?;
         let shdrs = match smap.get("headers_from_env").filter(|v| !v.is_null()) {
             Some(v) => validate_headers_from_env(v, &format!("{slbl}.headers_from_env"))?,
             None => BTreeMap::new(),
@@ -1435,6 +1508,9 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
         }
 
         let mut sobj = json!({"name": sname});
+        if sproto != "http1" {
+            sobj["protocol"] = json!(sproto);
+        }
         if !shdrs.is_empty() {
             sobj["headers_from_env"] = json!(shdrs);
         }
@@ -1459,7 +1535,8 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
             let mut steps = Vec::with_capacity(raw_steps.len());
             let mut step_names = HashSet::new();
             for (i, st) in raw_steps.iter().enumerate() {
-                let norm = validate_step(st, &format!("{slbl}.steps[{i}]"), selection, level)?;
+                let norm =
+                    validate_step(st, &format!("{slbl}.steps[{i}]"), selection, level, &sproto)?;
                 if selection == "weighted" {
                     let n = norm["name"].as_str().unwrap_or("").to_string();
                     if !step_names.insert(n) {
@@ -1557,7 +1634,8 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
                 let mut w_steps = Vec::with_capacity(raw_steps.len());
                 let mut w_step_names = HashSet::new();
                 for (i, st) in raw_steps.iter().enumerate() {
-                    let norm = validate_step(st, &format!("{wlbl}.steps[{i}]"), w_sel, level)?;
+                    let norm =
+                        validate_step(st, &format!("{wlbl}.steps[{i}]"), w_sel, level, &sproto)?;
                     if w_sel == "weighted" {
                         let n = norm["name"].as_str().unwrap_or("").to_string();
                         if !w_step_names.insert(n) {
@@ -1696,7 +1774,8 @@ pub fn validate_spec_doc(spec: &Value) -> Result<Value> {
                 let mut p_step_names = HashSet::new();
                 let mut phase_extracts = HashSet::new();
                 for (i, st) in raw_steps.iter().enumerate() {
-                    let norm = validate_step(st, &format!("{plbl}.steps[{i}]"), p_sel, level)?;
+                    let norm =
+                        validate_step(st, &format!("{plbl}.steps[{i}]"), p_sel, level, &sproto)?;
                     if p_sel == "weighted" {
                         let n = norm["name"].as_str().unwrap_or("").to_string();
                         if !p_step_names.insert(n) {
@@ -2007,7 +2086,10 @@ pub fn review_plan(spec: &Value) -> Result<Value> {
         let mut max_poll_ms = 0_i64;
         for st in steps {
             let method = st["method"].as_str().unwrap_or("");
-            let method_ok = if is_write_lvl {
+            let proto = st["protocol"].as_str().unwrap_or("http1");
+            let method_ok = if proto == "grpc" {
+                method == "POST"
+            } else if is_write_lvl {
                 matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
             } else {
                 matches!(method, "GET" | "HEAD")

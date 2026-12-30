@@ -5532,3 +5532,366 @@ fn m3_2_multilanguage_runtime_profiles_classify_go_nodejs_rust_and_clear_jvm_bli
     assert!(html_go_ok.contains("Runtime <code>go</code> healthy"));
     assert!(!html_go_ok.contains("JVM Runtime Metrics"));
 }
+
+#[test]
+fn m3_3_native_http2_and_grpc_load_preserves_multiplexing_timing_and_traceparent() {
+    use http::{HeaderMap, HeaderValue};
+    use http_body_util::BodyExt;
+    use hyper::body::{Bytes, Frame, Incoming};
+    use hyper::server::conn::http2;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode, Version};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Tiny zero-dependency hyper::body::Body yielding data + trailers frames
+    struct FrameBody(std::collections::VecDeque<Result<Frame<Bytes>, Infallible>>);
+    impl hyper::body::Body for FrameBody {
+        type Data = Bytes;
+        type Error = Infallible;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(self.0.pop_front())
+        }
+    }
+    fn frame_body(items: Vec<Result<Frame<Bytes>, Infallible>>) -> FrameBody {
+        FrameBody(items.into())
+    }
+
+    let tmp = TempDir::new("m3-3-h2-grpc");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // 1. Spin up a real loopback HTTP/2 (h2c) server that serves both plain HTTP/2 and gRPC unary RPCs with HTTP/2 TRAILERS
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let traceparent_seen = Arc::new(AtomicUsize::new(0));
+    let grpc_raw_seen = Arc::new(AtomicUsize::new(0));
+    let grpc_json_seen = Arc::new(AtomicUsize::new(0));
+
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cc = conn_count.clone();
+        let tp = traceparent_seen.clone();
+        let gr = grpc_raw_seen.clone();
+        let gj = grpc_json_seen.clone();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                cc.fetch_add(1, Ordering::Relaxed);
+                let tp = tp.clone();
+                let gr = gr.clone();
+                let gj = gj.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let tp = tp.clone();
+                        let gr = gr.clone();
+                        let gj = gj.clone();
+                        async move {
+                            assert_eq!(req.version(), Version::HTTP_2);
+                            if let Some(hdr) = req.headers().get("traceparent") {
+                                if hdr.to_str().unwrap_or("").starts_with("00-") {
+                                    tp.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            let path = req.uri().path().to_string();
+                            let ct = req
+                                .headers()
+                                .get("content-type")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes().to_vec())
+                                .unwrap_or_default();
+
+                            if path == "/api/h2/items" {
+                                let payload =
+                                    Bytes::from_static(br#"{"items":[{"id":1}],"proto":"h2"}"#);
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(frame_body(vec![Ok(Frame::data(payload))]))
+                                        .unwrap(),
+                                );
+                            }
+
+                            if path == "/orders.v1.OrderService/GetOrder" {
+                                let decoded = loadcompass::grpc::decode_grpc_frame(&body_bytes)
+                                    .expect("valid incoming gRPC 5-byte frame");
+                                let reply_payload = if ct.contains("grpc+json") {
+                                    gj.fetch_add(1, Ordering::Relaxed);
+                                    let _: Value = serde_json::from_slice(&decoded)
+                                        .expect("valid JSON inside grpc+json frame");
+                                    br#"{"order_id":"ord-1","status":"READY"}"#.to_vec()
+                                } else {
+                                    gr.fetch_add(1, Ordering::Relaxed);
+                                    assert_eq!(decoded, b"\x08\x2a");
+                                    b"\x08\x2a\x12\x02ok".to_vec()
+                                };
+                                let framed =
+                                    loadcompass::grpc::encode_grpc_frame(&reply_payload).unwrap();
+                                let mut trailers = HeaderMap::new();
+                                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                                trailers.insert("grpc-message", HeaderValue::from_static("OK"));
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", ct)
+                                    .body(frame_body(vec![
+                                        Ok(Frame::data(Bytes::from(framed))),
+                                        Ok(Frame::trailers(trailers)),
+                                    ]))
+                                    .unwrap());
+                            }
+
+                            if path == "/orders.v1.OrderService/FailRpc" {
+                                let mut trailers = HeaderMap::new();
+                                trailers.insert("grpc-status", HeaderValue::from_static("13"));
+                                trailers.insert(
+                                    "grpc-message",
+                                    HeaderValue::from_static("internal error"),
+                                );
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/grpc")
+                                    .body(frame_body(vec![Ok(Frame::trailers(trailers))]))
+                                    .unwrap());
+                            }
+
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(frame_body(vec![Ok(Frame::data(Bytes::from_static(
+                                    b"not found",
+                                )))]))
+                                .unwrap())
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+        (addr, handle)
+    });
+
+    let base_url = format!("http://{addr}");
+
+    // 2. Plan & run HTTP/2 scenario (multiplexed)
+    let h2_spec = tmp.path().join("h2-spec.json");
+    write_json_file(
+        &h2_spec,
+        &json!({
+            "schema": 1,
+            "level": "L1",
+            "target": {"service": "h2-api", "environment": "lab", "revision": "v1"},
+            "load": {"iterations_per_second": 10, "duration_seconds": 2, "max_total_requests": 50, "max_concurrency": 8},
+            "scenarios": [{
+                "name": "h2_read",
+                "protocol": "http2",
+                "steps": [{
+                    "name": "list_items",
+                    "method": "GET",
+                    "path": "/api/h2/items",
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "json_value", "path": "$.proto", "equals": "h2"}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let h2_plan_dir = tmp.path().join("h2-plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            h2_spec.to_str().unwrap(),
+            "--out",
+            h2_plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let h2_run_dir = tmp.path().join("h2-run");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "run",
+            "--plan",
+            h2_plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "h2_read",
+            "--base-url",
+            &base_url,
+            "--out",
+            h2_run_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let h2_exec = read_json_file(&h2_run_dir.join("execution.json"));
+    let h2_reqs = h2_exec["summary"]["actual_requests"].as_u64().unwrap();
+    assert!(
+        h2_reqs >= 10,
+        "expected >=10 HTTP/2 requests, got {h2_reqs}"
+    );
+    assert_eq!(h2_exec["summary"]["business_failed_requests"], 0);
+    assert_eq!(h2_exec["summary"]["business_ok_requests"], h2_reqs);
+    assert!(h2_exec["summary"]["timing_breakdown_ms"]["waiting"]["p95"]
+        .as_f64()
+        .is_some());
+    assert!(
+        conn_count.load(Ordering::Relaxed) <= 4,
+        "HTTP/2 should multiplex requests over very few TCP connections"
+    );
+    assert!(traceparent_seen.load(Ordering::Relaxed) >= h2_reqs as usize);
+
+    // 3. Plan & run gRPC L1 read scenario (both raw base64 Protobuf and application/grpc+json)
+    let raw_proto_b64 = loadcompass::grpc::encode_base64(b"\x08\x2a");
+    let grpc_spec = tmp.path().join("grpc-spec.json");
+    write_json_file(
+        &grpc_spec,
+        &json!({
+            "schema": 1,
+            "level": "L1",
+            "target": {"service": "orders-grpc", "environment": "lab", "revision": "v1"},
+            "load": {"iterations_per_second": 5, "duration_seconds": 2, "max_total_requests": 50, "max_concurrency": 4},
+            "scenarios": [{
+                "name": "grpc_read",
+                "protocol": "grpc",
+                "steps": [
+                    {
+                        "name": "get_order_proto",
+                        "method": "POST",
+                        "path": "/orders.v1.OrderService/GetOrder",
+                        "effect": "read",
+                        "body_base64": raw_proto_b64,
+                        "assertions": [
+                            {"kind": "status", "equals": 200},
+                            {"kind": "grpc_status", "equals": 0},
+                            {"kind": "body_non_empty", "equals": true}
+                        ]
+                    },
+                    {
+                        "name": "get_order_json",
+                        "method": "POST",
+                        "path": "/orders.v1.OrderService/GetOrder",
+                        "effect": "read",
+                        "body": {"order_id": "ord-1"},
+                        "assertions": [
+                            {"kind": "status", "equals": 200},
+                            {"kind": "grpc_status", "equals": 0},
+                            {"kind": "json_value", "path": "$.status", "equals": "READY"}
+                        ]
+                    }
+                ]
+            }]
+        }),
+    );
+    let grpc_plan_dir = tmp.path().join("grpc-plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            grpc_spec.to_str().unwrap(),
+            "--out",
+            grpc_plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let grpc_run_dir = tmp.path().join("grpc-run");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "run",
+            "--plan",
+            grpc_plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "grpc_read",
+            "--base-url",
+            &base_url,
+            "--out",
+            grpc_run_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let grpc_exec = read_json_file(&grpc_run_dir.join("execution.json"));
+    assert_eq!(grpc_exec["summary"]["business_failed_requests"], 0);
+    assert!(
+        grpc_exec["summary"]["business_ok_requests"]
+            .as_u64()
+            .unwrap()
+            >= 10
+    );
+    assert!(grpc_raw_seen.load(Ordering::Relaxed) >= 5);
+    assert!(grpc_json_seen.load(Ordering::Relaxed) >= 5);
+
+    // 4. Non-zero gRPC status (grpc-status: 13 in trailers despite HTTP 200) fails business assertion
+    let fail_resp = rt.block_on(loadcompass::engine::send_timed_http_protocol(
+        "grpc",
+        "POST",
+        &format!("{base_url}/orders.v1.OrderService/FailRpc"),
+        &[("content-type".into(), "application/grpc".into())],
+        Some(loadcompass::grpc::encode_grpc_frame(&[]).unwrap()),
+        std::time::Duration::from_secs(5),
+        None,
+    ));
+    assert_eq!(fail_resp.status, Some(200));
+    assert_eq!(fail_resp.grpc_status, Some(13));
+    assert_eq!(fail_resp.grpc_message.as_deref(), Some("internal error"));
+
+    // 5. L1 safety gates still block gRPC writes (effect != read) and invalid gRPC paths
+    let grpc_write_spec = tmp.path().join("grpc-write-l1.json");
+    write_json_file(
+        &grpc_write_spec,
+        &json!({
+            "schema": 1,
+            "level": "L1",
+            "target": {"service": "orders-grpc", "environment": "lab", "revision": "v1"},
+            "load": {"iterations_per_second": 5, "duration_seconds": 2, "max_total_requests": 20},
+            "scenarios": [{
+                "name": "bad_write",
+                "protocol": "grpc",
+                "steps": [{
+                    "name": "create_order",
+                    "method": "POST",
+                    "path": "/orders.v1.OrderService/CreateOrder",
+                    "effect": "write",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "grpc_status", "equals": 0}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let grpc_write_plan = tmp.path().join("grpc-write-plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            grpc_write_spec.to_str().unwrap(),
+            "--out",
+            grpc_write_plan.to_str().unwrap(),
+        ]),
+        3
+    );
+
+    server_handle.abort();
+}

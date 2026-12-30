@@ -6,8 +6,8 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use hyper::client::conn::{http1, http2};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -798,10 +798,11 @@ struct PooledConn {
     last_used: Instant,
 }
 
-/// Thread-safe HTTP/1.1 Keep-Alive connection pool keyed by origin (`scheme + host + port`).
+/// Thread-safe HTTP/1.1 Keep-Alive and HTTP/2 multiplexed connection pool keyed by origin.
 #[derive(Clone)]
 pub struct HttpConnPool {
     inner: Arc<Mutex<HashMap<PoolKey, Vec<PooledConn>>>>,
+    h2_inner: Arc<Mutex<HashMap<PoolKey, http2::SendRequest<Full<Bytes>>>>>,
     max_idle_per_origin: usize,
     idle_ttl: Duration,
 }
@@ -810,6 +811,7 @@ impl HttpConnPool {
     pub fn new(max_idle_per_origin: usize, idle_ttl: Duration) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
+            h2_inner: Arc::new(Mutex::new(HashMap::new())),
             max_idle_per_origin: max_idle_per_origin.max(1),
             idle_ttl,
         }
@@ -840,11 +842,37 @@ impl HttpConnPool {
             });
         }
     }
+
+    fn get_h2(&self, key: &PoolKey) -> Option<http2::SendRequest<Full<Bytes>>> {
+        let mut map = self.h2_inner.lock().unwrap();
+        if let Some(sender) = map.get(key) {
+            if !sender.is_closed() {
+                return Some(sender.clone());
+            }
+            map.remove(key);
+        }
+        None
+    }
+
+    fn put_h2(&self, key: PoolKey, sender: http2::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut map = self.h2_inner.lock().unwrap();
+        map.insert(key, sender);
+    }
+
+    fn drop_h2(&self, key: &PoolKey) {
+        let mut map = self.h2_inner.lock().unwrap();
+        map.remove(key);
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: Option<u16>,
+    pub grpc_status: Option<i32>,
+    pub grpc_message: Option<String>,
     pub body: Vec<u8>,
     pub blocked_ms: f64,
     pub connecting_ms: f64,
@@ -864,6 +892,68 @@ fn tls_connector() -> TlsConnector {
             TlsConnector::from(inner)
         })
         .clone()
+}
+
+fn tls_h2_connector() -> TlsConnector {
+    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let mut builder = native_tls::TlsConnector::builder();
+            builder.request_alpns(&["h2"]);
+            let inner = builder
+                .build()
+                .or_else(|_| native_tls::TlsConnector::new())
+                .expect("valid native TLS h2 connector");
+            TlsConnector::from(inner)
+        })
+        .clone()
+}
+
+/// Dispatch a timed request over `"http1"`, `"http2"`, or `"grpc"` while preserving
+/// exact microsecond phase timing, connection pooling/multiplexing, and zero redirects.
+pub async fn send_timed_http_protocol(
+    protocol: &str,
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    pool: Option<&HttpConnPool>,
+) -> HttpResponse {
+    match protocol {
+        "http2" | "grpc" => {
+            let is_grpc = protocol == "grpc";
+            let t_start = Instant::now();
+            let res = tokio::time::timeout(
+                timeout,
+                send_timed_http2_inner(
+                    method_str, full_url, headers, body_bytes, is_grpc, t_start, pool,
+                ),
+            )
+            .await;
+            match res {
+                Ok(resp) => resp,
+                Err(_) => HttpResponse {
+                    status: None,
+                    grpc_status: None,
+                    grpc_message: None,
+                    body: Vec::new(),
+                    blocked_ms: 0.0,
+                    connecting_ms: 0.0,
+                    tls_ms: 0.0,
+                    sending_ms: 0.0,
+                    waiting_ms: 0.0,
+                    receiving_ms: 0.0,
+                    duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    error: Some("timeout".into()),
+                },
+            }
+        }
+        _ => {
+            send_timed_http_with_pool(method_str, full_url, headers, body_bytes, timeout, pool)
+                .await
+        }
+    }
 }
 
 /// Low-level HTTP/1.1 request with exact microsecond phase timing & zero redirects (short connection).
@@ -897,6 +987,8 @@ pub async fn send_timed_http_with_pool(
         Ok(resp) => resp,
         Err(_) => HttpResponse {
             status: None,
+            grpc_status: None,
+            grpc_message: None,
             body: Vec::new(),
             blocked_ms: 0.0,
             connecting_ms: 0.0,
@@ -973,6 +1065,8 @@ async fn send_timed_http_inner(
 ) -> HttpResponse {
     let err_resp = |msg: String, conn: f64, tls: f64| HttpResponse {
         status: None,
+        grpc_status: None,
+        grpc_message: None,
         body: Vec::new(),
         blocked_ms: 0.0,
         connecting_ms: conn,
@@ -1131,6 +1225,8 @@ async fn execute_http1(
             return (
                 HttpResponse {
                     status: None,
+                    grpc_status: None,
+                    grpc_message: None,
                     body: Vec::new(),
                     blocked_ms: 0.0,
                     connecting_ms,
@@ -1156,6 +1252,8 @@ async fn execute_http1(
             return (
                 HttpResponse {
                     status: Some(status),
+                    grpc_status: None,
+                    grpc_message: None,
                     body: Vec::new(),
                     blocked_ms: 0.0,
                     connecting_ms,
@@ -1176,6 +1274,8 @@ async fn execute_http1(
     (
         HttpResponse {
             status: Some(status),
+            grpc_status: None,
+            grpc_message: None,
             body,
             blocked_ms: 0.0,
             connecting_ms,
@@ -1187,6 +1287,295 @@ async fn execute_http1(
             error: None,
         },
         reusable,
+        false,
+    )
+}
+
+fn build_http2_request(
+    method: &Method,
+    full_uri: &Uri,
+    headers: &[(String, String)],
+    payload: Bytes,
+    is_grpc: bool,
+) -> Option<Request<Full<Bytes>>> {
+    let mut req_builder = Request::builder()
+        .version(http::Version::HTTP_2)
+        .method(method.clone())
+        .uri(full_uri.clone())
+        .header(
+            http::header::USER_AGENT,
+            concat!("LoadCompass/", env!("CARGO_PKG_VERSION")),
+        );
+    if is_grpc {
+        req_builder = req_builder.header(http::header::TE, "trailers");
+    }
+    for (k, v) in headers {
+        // RFC 9113 forbids connection-specific headers on HTTP/2 requests.
+        if k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("keep-alive")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("upgrade")
+            || k.eq_ignore_ascii_case("host")
+            || (is_grpc && k.eq_ignore_ascii_case("te"))
+        {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            req_builder = req_builder.header(hn, hv);
+        }
+    }
+    req_builder.body(Full::new(payload)).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_timed_http2_inner(
+    method_str: &str,
+    full_url: &str,
+    headers: &[(String, String)],
+    body_bytes: Option<Vec<u8>>,
+    is_grpc: bool,
+    t_start: Instant,
+    pool: Option<&HttpConnPool>,
+) -> HttpResponse {
+    let err_resp = |msg: String, conn: f64, tls: f64| HttpResponse {
+        status: None,
+        grpc_status: None,
+        grpc_message: None,
+        body: Vec::new(),
+        blocked_ms: 0.0,
+        connecting_ms: conn,
+        tls_ms: tls,
+        sending_ms: 0.0,
+        waiting_ms: 0.0,
+        receiving_ms: 0.0,
+        duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+        error: Some(msg),
+    };
+
+    let Ok(parsed) = Url::parse(full_url) else {
+        return err_resp("invalid_url".into(), 0.0, 0.0);
+    };
+    let is_https = parsed.scheme() == "https";
+    let Some(host_raw) = parsed.host_str() else {
+        return err_resp("missing_host".into(), 0.0, 0.0);
+    };
+    let host_clean = host_raw.trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if is_https { 443 } else { 80 });
+    let Ok(full_uri) = full_url.parse::<Uri>() else {
+        return err_resp("invalid_uri".into(), 0.0, 0.0);
+    };
+    let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
+        return err_resp("invalid_method".into(), 0.0, 0.0);
+    };
+
+    let payload = body_bytes.map(Bytes::from).unwrap_or_default();
+    let pool_key = PoolKey {
+        is_https,
+        host: host_clean.clone(),
+        port,
+    };
+
+    // 0. Reuse an active multiplexed HTTP/2 connection if pooled
+    if let Some(p) = pool {
+        if let Some(mut sender) = p.get_h2(&pool_key) {
+            if sender.ready().await.is_ok() {
+                let Some(request) =
+                    build_http2_request(&method, &full_uri, headers, payload.clone(), is_grpc)
+                else {
+                    return err_resp("request_build_failed".into(), 0.0, 0.0);
+                };
+                let (resp, stale_closed) =
+                    execute_http2(&mut sender, request, is_grpc, t_start, 0.0, 0.0).await;
+                if !stale_closed {
+                    return resp;
+                }
+                p.drop_h2(&pool_key);
+                if !is_idempotent_read(&method) && !is_grpc {
+                    return resp;
+                }
+            } else {
+                p.drop_h2(&pool_key);
+            }
+        }
+    }
+
+    // 1. Dial fresh TCP connection
+    let t_conn0 = Instant::now();
+    let tcp = match TcpStream::connect((host_clean.as_str(), port)).await {
+        Ok(s) => s,
+        Err(e) => {
+            return err_resp(
+                format!("connect:{e}"),
+                t_conn0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+            )
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    let connecting_ms = t_conn0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. TLS (ALPN h2) or h2c prior-knowledge HTTP/2 handshake
+    let (mut sender, tls_ms) = if is_https {
+        let t_tls0 = Instant::now();
+        let tls_stream = match tls_h2_connector().connect(&host_clean, tcp).await {
+            Ok(s) => s,
+            Err(e) => {
+                return err_resp(
+                    format!("tls:{e}"),
+                    connecting_ms,
+                    t_tls0.elapsed().as_secs_f64() * 1000.0,
+                )
+            }
+        };
+        let tls_ms = t_tls0.elapsed().as_secs_f64() * 1000.0;
+        let io = TokioIo::new(tls_stream);
+        let Ok((sender, conn)) = http2::handshake(TokioExecutor::new(), io).await else {
+            return err_resp("http2_handshake".into(), connecting_ms, tls_ms);
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (sender, tls_ms)
+    } else {
+        let io = TokioIo::new(tcp);
+        let Ok((sender, conn)) = http2::handshake(TokioExecutor::new(), io).await else {
+            return err_resp("http2_handshake".into(), connecting_ms, 0.0);
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (sender, 0.0)
+    };
+
+    if sender.ready().await.is_err() {
+        return err_resp("http2_not_ready".into(), connecting_ms, tls_ms);
+    }
+    if let Some(p) = pool {
+        p.put_h2(pool_key, sender.clone());
+    }
+    let Some(request) = build_http2_request(&method, &full_uri, headers, payload, is_grpc) else {
+        return err_resp("request_build_failed".into(), connecting_ms, tls_ms);
+    };
+    let (resp, _) = execute_http2(
+        &mut sender,
+        request,
+        is_grpc,
+        t_start,
+        connecting_ms,
+        tls_ms,
+    )
+    .await;
+    resp
+}
+
+async fn execute_http2(
+    sender: &mut http2::SendRequest<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+    is_grpc: bool,
+    t_start: Instant,
+    connecting_ms: f64,
+    tls_ms: f64,
+) -> (HttpResponse, bool) {
+    let t_wait0 = Instant::now();
+    let resp = match sender.send_request(request).await {
+        Ok(r) => r,
+        Err(e) => {
+            let stale_closed = e.is_closed() || e.is_incomplete_message();
+            return (
+                HttpResponse {
+                    status: None,
+                    grpc_status: None,
+                    grpc_message: None,
+                    body: Vec::new(),
+                    blocked_ms: 0.0,
+                    connecting_ms,
+                    tls_ms,
+                    sending_ms: 0.0,
+                    waiting_ms: t_wait0.elapsed().as_secs_f64() * 1000.0,
+                    receiving_ms: 0.0,
+                    duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(format!("http2:{e}")),
+                },
+                stale_closed,
+            );
+        }
+    };
+    let waiting_ms = t_wait0.elapsed().as_secs_f64() * 1000.0;
+    let status = resp.status().as_u16();
+    let resp_headers = resp.headers().clone();
+    let t_recv0 = Instant::now();
+    let collected = match resp.into_body().collect().await {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                HttpResponse {
+                    status: Some(status),
+                    grpc_status: None,
+                    grpc_message: None,
+                    body: Vec::new(),
+                    blocked_ms: 0.0,
+                    connecting_ms,
+                    tls_ms,
+                    sending_ms: 0.0,
+                    waiting_ms,
+                    receiving_ms: t_recv0.elapsed().as_secs_f64() * 1000.0,
+                    duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(format!("body:{e}")),
+                },
+                false,
+            );
+        }
+    };
+    let receiving_ms = t_recv0.elapsed().as_secs_f64() * 1000.0;
+    let trailers = collected.trailers().cloned();
+    let raw_bytes = collected.to_bytes().to_vec();
+
+    if is_grpc {
+        let grpc_status = crate::grpc::extract_grpc_status(&resp_headers, trailers.as_ref());
+        let grpc_message = crate::grpc::extract_grpc_message(&resp_headers, trailers.as_ref());
+        let (body, frame_err) = match crate::grpc::decode_grpc_frame(&raw_bytes) {
+            Ok(decoded) => (decoded, None),
+            Err(e) => (Vec::new(), Some(format!("grpc_frame:{e}"))),
+        };
+        return (
+            HttpResponse {
+                status: Some(status),
+                grpc_status,
+                grpc_message,
+                body,
+                blocked_ms: 0.0,
+                connecting_ms,
+                tls_ms,
+                sending_ms: 0.0,
+                waiting_ms,
+                receiving_ms,
+                duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                error: frame_err,
+            },
+            false,
+        );
+    }
+
+    (
+        HttpResponse {
+            status: Some(status),
+            grpc_status: None,
+            grpc_message: None,
+            body: raw_bytes,
+            blocked_ms: 0.0,
+            connecting_ms,
+            tls_ms,
+            sending_ms: 0.0,
+            waiting_ms,
+            receiving_ms,
+            duration_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            error: None,
+        },
         false,
     )
 }
@@ -1311,6 +1700,13 @@ fn check_assertions(resp: &HttpResponse, assertions: &[Value]) -> bool {
         let kind = a["kind"].as_str().unwrap_or("");
         if kind == "status" {
             if a["equals"].as_i64() != Some(status as i64) {
+                return false;
+            }
+            continue;
+        }
+        if kind == "grpc_status" {
+            let want = a["equals"].as_i64().map(|v| v as i32);
+            if resp.grpc_status != want {
                 return false;
             }
             continue;
@@ -2924,9 +3320,39 @@ async fn execute_step(
     } else {
         None
     };
-    let body_bytes = if is_write_lvl {
+    let protocol = step["protocol"].as_str().unwrap_or("http1");
+    let has_ct = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let body_bytes = if protocol == "grpc" {
+        let (raw_payload, default_ct) =
+            if let Some(b64) = step.get("body_base64").and_then(|v| v.as_str()) {
+                (
+                    crate::grpc::decode_base64(b64).unwrap_or_default(),
+                    "application/grpc",
+                )
+            } else if let Some(b) = step.get("body").filter(|v| !v.is_null()) {
+                let payload_val = if is_write_lvl {
+                    fill_template(b, run_id, iter, vu_id, trace_id, extracted)
+                } else {
+                    b.clone()
+                };
+                (
+                    serde_json::to_vec(&payload_val).unwrap_or_default(),
+                    "application/grpc+json",
+                )
+            } else {
+                (Vec::new(), "application/grpc")
+            };
+        if !has_ct {
+            headers.push(("content-type".into(), default_ct.into()));
+        }
+        Some(crate::grpc::encode_grpc_frame(&raw_payload).unwrap_or_default())
+    } else if is_write_lvl {
         step.get("body").filter(|v| !v.is_null()).map(|b| {
-            headers.push(("Content-Type".into(), "application/json".into()));
+            if !has_ct {
+                headers.push(("Content-Type".into(), "application/json".into()));
+            }
             let filled = fill_template(b, run_id, iter, vu_id, trace_id, extracted);
             serde_json::to_vec(&filled).unwrap_or_default()
         })
@@ -2935,7 +3361,8 @@ async fn execute_step(
     };
 
     let t_submit = Instant::now();
-    let resp = send_timed_http_with_pool(
+    let resp = send_timed_http_protocol(
+        protocol,
         method_str,
         &url,
         &headers,
@@ -4155,6 +4582,8 @@ mod tests {
             let tid = format!("{:032x}", i + 1);
             let resp = super::HttpResponse {
                 status: Some(202),
+                grpc_status: None,
+                grpc_message: None,
                 body: Vec::new(),
                 error: None,
                 blocked_ms: 0.0,
@@ -4224,6 +4653,8 @@ mod tests {
         let mut agg = AggState::new(std::time::Instant::now());
         let resp = HttpResponse {
             status: Some(200),
+            grpc_status: None,
+            grpc_message: None,
             body: Vec::new(),
             blocked_ms: 0.0,
             connecting_ms: 0.0,
