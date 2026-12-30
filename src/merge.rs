@@ -913,6 +913,47 @@ pub fn merge_shards(inputs: &[PathBuf], allow_non_overlapping: bool) -> Result<M
         summary["slow_traces"] = Value::Array(merged_slow);
     }
 
+    // Merge sanitized transport/HTTP error_breakdown across shards (sum counts, top 10).
+    let mut err_counts: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for s in &shards {
+        if let Some(arr) = s.execution["summary"]["error_breakdown"].as_array() {
+            for item in arr {
+                let Some(code) = item["code"].as_str() else {
+                    continue;
+                };
+                let cnt = item["count"].as_u64().unwrap_or(0);
+                if cnt == 0 {
+                    continue;
+                }
+                let sample = item["sample"].as_str().unwrap_or("").to_string();
+                let entry = err_counts
+                    .entry(code.to_string())
+                    .or_insert_with(|| (0, sample.clone()));
+                entry.0 = entry.0.saturating_add(cnt);
+                if entry.1.is_empty() && !sample.is_empty() {
+                    entry.1 = sample;
+                }
+            }
+        }
+    }
+    if !err_counts.is_empty() {
+        let mut items: Vec<(String, (u64, String))> = err_counts.into_iter().collect();
+        items.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+        summary["error_breakdown"] = Value::Array(
+            items
+                .into_iter()
+                .take(10)
+                .map(|(code, (count, sample))| {
+                    json!({
+                        "code": code,
+                        "count": count,
+                        "sample": sample,
+                    })
+                })
+                .collect(),
+        );
+    }
+
     // Merge l2_metrics if present.
     let (l2m_opt, l2_sub_h, l2_comp_h) = merge_l2_metrics(&shards);
     if let Some(l2m) = l2m_opt {

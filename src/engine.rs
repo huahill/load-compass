@@ -3180,6 +3180,7 @@ struct AggState {
     dropped_iterations: u64,
     actual_requests: u64,
     http_failed_requests: u64,
+    error_counts: BTreeMap<String, (u64, String)>,
     biz_ok_reqs: u64,
     biz_fail_reqs: u64,
     biz_ok_iters: u64,
@@ -3223,6 +3224,7 @@ impl AggState {
             dropped_iterations: 0,
             actual_requests: 0,
             http_failed_requests: 0,
+            error_counts: BTreeMap::new(),
             biz_ok_reqs: 0,
             biz_fail_reqs: 0,
             biz_ok_iters: 0,
@@ -3336,6 +3338,13 @@ impl AggState {
         self.actual_requests += 1;
         if failed {
             self.http_failed_requests += 1;
+            if let Some((code, sample)) = classify_request_error(resp) {
+                if let Some(entry) = self.error_counts.get_mut(&code) {
+                    entry.0 += 1;
+                } else if self.error_counts.len() < 64 {
+                    self.error_counts.insert(code, (1, sample));
+                }
+            }
         }
         self.latencies.push(resp.duration_ms);
         if self.recent_latencies.len() == 200 {
@@ -3680,6 +3689,22 @@ impl AggState {
                 "receiving": latency_summary(&self.receiving),
             },
         });
+        if !self.error_counts.is_empty() {
+            let mut items: Vec<(&String, &(u64, String))> = self.error_counts.iter().collect();
+            items.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
+            let breakdown: Vec<Value> = items
+                .into_iter()
+                .take(10)
+                .map(|(code, (count, sample))| {
+                    json!({
+                        "code": code,
+                        "count": count,
+                        "sample": sample,
+                    })
+                })
+                .collect();
+            summary["error_breakdown"] = Value::Array(breakdown);
+        }
         if !self.steps_order.is_empty() {
             let by_step: Vec<Value> = self
                 .steps_order
@@ -5560,5 +5585,157 @@ mod tests {
         .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn sanitize_error_sample(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut safe = compact;
+    for marker in ["http://", "https://", "Bearer ", "bearer ", "Basic "] {
+        if let Some(idx) = safe.find(marker) {
+            safe.truncate(idx);
+            safe.push_str("[redacted]");
+        }
+    }
+    const MAX_LEN: usize = 160;
+    if safe.chars().count() > MAX_LEN {
+        let mut out: String = safe.chars().take(MAX_LEN).collect();
+        out.push_str("...");
+        out
+    } else {
+        safe
+    }
+}
+
+fn classify_request_error(resp: &HttpResponse) -> Option<(String, String)> {
+    if let Some(ref raw) = resp.error {
+        let sample = sanitize_error_sample(raw);
+        let lower = sample.to_ascii_lowercase();
+        if lower.contains("noapplicationprotocol") || lower.contains("no application protocol") {
+            return Some((
+                "tls_alpn_mismatch".into(),
+                format!("{sample} (server rejected requested ALPN protocol)"),
+            ));
+        }
+        if lower.contains("unknownissuer")
+            || lower.contains("invalidcertificate")
+            || lower.contains("badsignature")
+            || lower.contains("notvalidforname")
+            || lower.contains("certificate verify")
+            || lower.contains("unknown certificate")
+            || (lower.contains("tls")
+                && (lower.contains("expired") || lower.contains("notvalidyet")))
+        {
+            return Some((
+                "tls_certificate_error".into(),
+                format!(
+                    "{sample} (pass --ca-cert <PEM> for internal non-prod CAs; verification is never skipped)"
+                ),
+            ));
+        }
+        if lower.contains("handshakefailure")
+            || lower.contains("handshake_failure")
+            || lower.contains("protocolversion")
+            || lower.contains("insufficientsecurity")
+            || lower.contains("unexpectedmessage")
+        {
+            return Some((
+                "tls_handshake_failure".into(),
+                format!(
+                    "{sample} (server may only support legacy non-AEAD TLS 1.2 CBC ciphers or incompatible TLS/ALPN)"
+                ),
+            ));
+        }
+        let code = if lower.starts_with("timeout") {
+            "timeout"
+        } else if lower.starts_with("dns:") {
+            "dns_error"
+        } else if lower.starts_with("connect:") {
+            "connect_error"
+        } else if lower.starts_with("quic_") || lower.starts_with("http3_handshake:") {
+            "quic_handshake_error"
+        } else if lower.starts_with("http3_") {
+            "http3_error"
+        } else if lower.starts_with("http2_") {
+            "http2_error"
+        } else if lower.starts_with("tls:") {
+            "tls_error"
+        } else {
+            "transport_error"
+        };
+        return Some((code.into(), sample));
+    }
+    if let Some(status) = resp.status {
+        if status >= 400 {
+            return Some((format!("http_{status}"), format!("HTTP {status}")));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod error_classification_tests {
+    use super::*;
+
+    fn mk_resp(status: Option<u16>, error: Option<&str>) -> HttpResponse {
+        HttpResponse {
+            status,
+            grpc_status: None,
+            grpc_message: None,
+            body: Vec::new(),
+            blocked_ms: 0.0,
+            connecting_ms: 0.0,
+            tls_ms: 0.0,
+            sending_ms: 0.0,
+            waiting_ms: 0.0,
+            receiving_ms: 0.0,
+            duration_ms: 1.0,
+            error: error.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn classify_request_error_sanitizes_and_categorizes_tls_and_http_errors() {
+        let (c1, s1) = classify_request_error(&mk_resp(
+            None,
+            Some("tls: received fatal alert: HandshakeFailure"),
+        ))
+        .unwrap();
+        assert_eq!(c1, "tls_handshake_failure");
+        assert!(s1.contains("CBC"));
+
+        let (c2, s2) = classify_request_error(&mk_resp(
+            None,
+            Some("quic_tls: invalid peer certificate: UnknownIssuer"),
+        ))
+        .unwrap();
+        assert_eq!(c2, "tls_certificate_error");
+        assert!(s2.contains("--ca-cert"));
+
+        let (c3, _) = classify_request_error(&mk_resp(
+            None,
+            Some("tls: received fatal alert: NoApplicationProtocol"),
+        ))
+        .unwrap();
+        assert_eq!(c3, "tls_alpn_mismatch");
+
+        let (c4, s4) = classify_request_error(&mk_resp(
+            None,
+            Some("connect: failed calling https://secret.example/token?a=1"),
+        ))
+        .unwrap();
+        assert_eq!(c4, "connect_error");
+        assert!(!s4.contains("secret.example"));
+        assert!(s4.contains("[redacted]"));
+
+        let (c5, s5) = classify_request_error(&mk_resp(Some(503), None)).unwrap();
+        assert_eq!(c5, "http_503");
+        assert_eq!(s5, "HTTP 503");
+
+        assert!(classify_request_error(&mk_resp(Some(200), None)).is_none());
     }
 }

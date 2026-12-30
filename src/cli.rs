@@ -725,7 +725,7 @@ where
         Commands::Collect(args) => cmd_collect(*args, lang),
         Commands::Plan { spec, out } => cmd_plan(spec, out, lang),
         Commands::Quick(args) => cmd_quick(*args, show_progress, cli.quiet),
-        Commands::Run(args) => cmd_run(*args, show_progress),
+        Commands::Run(args) => cmd_run(*args, show_progress, cli.quiet),
         Commands::Merge(args) => cmd_merge(*args),
         Commands::Discover(args) => cmd_discover(*args, lang, show_progress),
         Commands::Traces(args) => cmd_traces(*args, lang),
@@ -1087,6 +1087,7 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         eprintln!(
             "[lc quick] {reqs} reqs in {dur_s:.1}s ({rps:.1} rps) | P50 {p50:.1}ms · P95 {p95:.1}ms · P99 {p99:.1}ms | err {err_pct:.2}% | ok {ok_pct:.1}%"
         );
+        print_error_breakdown_summary(sum);
     }
     let status = outcome.descriptor["status"].as_str().unwrap_or("");
     println!(
@@ -1096,8 +1097,24 @@ fn cmd_quick(args: QuickCmdArgs, show_progress: bool, quiet: bool) -> u8 {
     outcome.exit_code
 }
 
+fn print_error_breakdown_summary(summary: &Value) {
+    let Some(arr) = summary.get("error_breakdown").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for item in arr.iter().take(3) {
+        let code = item["code"].as_str().unwrap_or("error");
+        let count = item["count"].as_u64().unwrap_or(0);
+        let sample = item["sample"].as_str().unwrap_or("");
+        if sample.is_empty() {
+            eprintln!("[lc errors] {code} x{count}");
+        } else {
+            eprintln!("[lc errors] {code} x{count}: {sample}");
+        }
+    }
+}
+
 #[inline(never)]
-fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
+fn cmd_run(args: RunCmdArgs, show_progress: bool, quiet: bool) -> u8 {
     let out = args.out;
     if let Err(m) = ensure_new_out_dir(&out) {
         return cli_err(m);
@@ -1195,6 +1212,9 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool) -> u8 {
     }
     if let Err(m) = write_json_file(&out.join("execution.json"), &outcome.descriptor) {
         return cli_err(m);
+    }
+    if !args.dry_run && !quiet {
+        print_error_breakdown_summary(&outcome.descriptor["summary"]);
     }
     let status = outcome.descriptor["status"].as_str().unwrap_or("");
     let stage = outcome.descriptor["level"].as_str().unwrap_or("L1");

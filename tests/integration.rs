@@ -7205,6 +7205,17 @@ fn http3_native_quic_and_unified_rustls_ca_cert_end_to_end() {
             .unwrap_or(0)
             > 0
     );
+    let err_breakdown = untrusted_exec["summary"]["error_breakdown"]
+        .as_array()
+        .expect("untrusted QUIC run must populate summary.error_breakdown");
+    assert!(
+        err_breakdown
+            .iter()
+            .any(|e| e["code"] == "tls_certificate_error"
+                && e["count"].as_u64().unwrap_or(0) >= 1
+                && e["sample"].as_str().unwrap_or("").contains("--ca-cert")),
+        "expected tls_certificate_error with --ca-cert hint in error_breakdown: {err_breakdown:?}"
+    );
 
     // 7. `lc quick --protocol http3 --ca-cert ...` succeeds end-to-end; plain http:// rejected
     let quick_bad = tmp.path().join("quick-h3-bad");
