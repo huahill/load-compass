@@ -2770,3 +2770,565 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
     .render()
     .expect("Comparison askama template rendering must not fail")
 }
+
+struct DiscoveryTierRow<'a> {
+    tier: String,
+    target_rps: String,
+    achieved_rps: String,
+    error_pct: String,
+    p50_ms: String,
+    p95_ms: String,
+    p99_ms: String,
+    host_cpu: String,
+    pod_mem: String,
+    health_tone: &'a str,
+    health_label: &'a str,
+    reason: &'a str,
+}
+
+struct SizingRow {
+    profile: String,
+    note: String,
+    replicas: String,
+    cpu_req: String,
+    cpu_lim: String,
+    mem_req: String,
+    mem_lim: String,
+    capacity: String,
+}
+
+#[derive(Template)]
+#[template(path = "discovery.html")]
+struct DiscoveryReportTemplate<'a> {
+    html_lang: &'a str,
+    title: String,
+    brand: &'a str,
+    level: String,
+    subtitle: &'a str,
+    status_tone: &'a str,
+    status_label: &'a str,
+    service: String,
+    scenario: String,
+    subline: String,
+    hero_tone: &'a str,
+    hero_kicker: &'a str,
+    hero_title: String,
+    hero_desc: String,
+    card1_label: &'a str,
+    card1_value: String,
+    card1_detail: String,
+    card2_label: &'a str,
+    card2_tone: &'a str,
+    card2_value: String,
+    card2_detail: String,
+    card3_label: &'a str,
+    card3_value: String,
+    card3_detail: String,
+    disclosure_text: String,
+    curves_heading: &'a str,
+    throughput_chart_title: &'a str,
+    throughput_svg: String,
+    resource_chart_title: &'a str,
+    resource_svg: String,
+    sizing_heading: &'a str,
+    sz_col_profile: &'a str,
+    sz_col_replicas: &'a str,
+    sz_col_cpu_req: &'a str,
+    sz_col_cpu_lim: &'a str,
+    sz_col_mem_req: &'a str,
+    sz_col_mem_lim: &'a str,
+    sz_col_capacity: &'a str,
+    sizing_rows: Vec<SizingRow>,
+    tiers_heading: &'a str,
+    col_tier: &'a str,
+    col_target_rps: &'a str,
+    col_achieved_rps: &'a str,
+    col_error_pct: &'a str,
+    col_p50: &'a str,
+    col_p95: &'a str,
+    col_p99: &'a str,
+    col_host_cpu: &'a str,
+    col_pod_mem: &'a str,
+    col_health: &'a str,
+    col_reason: &'a str,
+    tier_rows: Vec<DiscoveryTierRow<'a>>,
+    footer_note: &'a str,
+    discovery_id_label: &'a str,
+    discovery_id: String,
+}
+
+fn build_discovery_throughput_svg(
+    tiers: &[Value],
+    sweet_tier: Option<u64>,
+    knee_tier: Option<u64>,
+    lang: Lang,
+) -> String {
+    let pts: Vec<(u64, f64, f64, f64)> = tiers
+        .iter()
+        .filter_map(|t| {
+            let num = t["tier"].as_u64()?;
+            let target = t["target_rps"].as_f64()?;
+            let achieved = t["achieved_rps"].as_f64().unwrap_or(0.0);
+            let p95 = t["p95_ms"].as_f64().unwrap_or(0.0);
+            Some((num, target, achieved, p95))
+        })
+        .collect();
+    if pts.is_empty() {
+        return format!(
+            "<p><small>{}</small></p>",
+            escape_html(i18n::disc_rpt("no_data", lang))
+        );
+    }
+    let w = 620.0_f64;
+    let h = 240.0_f64;
+    let pad_l = 48.0_f64;
+    let pad_r = 52.0_f64;
+    let pad_t = 24.0_f64;
+    let pad_b = 34.0_f64;
+    let plot_w = w - pad_l - pad_r;
+    let plot_h = h - pad_t - pad_b;
+
+    let max_rps = pts
+        .iter()
+        .map(|(_, t, a, _)| t.max(*a))
+        .fold(1.0_f64, f64::max)
+        * 1.1;
+    let max_p95 = pts.iter().map(|(_, _, _, p)| *p).fold(1.0_f64, f64::max) * 1.15;
+    let n = pts.len();
+    let x_pos = |i: usize| -> f64 {
+        if n == 1 {
+            pad_l + plot_w / 2.0
+        } else {
+            pad_l + (i as f64 / (n - 1) as f64) * plot_w
+        }
+    };
+    let y_rps = |v: f64| -> f64 { pad_t + plot_h * (1.0 - (v / max_rps).clamp(0.0, 1.0)) };
+    let y_p95 = |v: f64| -> f64 { pad_t + plot_h * (1.0 - (v / max_p95).clamp(0.0, 1.0)) };
+
+    let mut rps_poly = Vec::new();
+    let mut p95_poly = Vec::new();
+    let mut markers = String::new();
+    let mut x_labels = String::new();
+
+    for (i, &(tnum, target, ach, p95)) in pts.iter().enumerate() {
+        let x = x_pos(i);
+        let yr = y_rps(ach);
+        let yp = y_p95(p95);
+        rps_poly.push(format!("{x:.1},{yr:.1}"));
+        p95_poly.push(format!("{x:.1},{yp:.1}"));
+        let fill = if sweet_tier == Some(tnum) {
+            "#0f8b7d"
+        } else if knee_tier == Some(tnum) {
+            "#c93b3b"
+        } else {
+            "#147a74"
+        };
+        let r = if sweet_tier == Some(tnum) || knee_tier == Some(tnum) {
+            5.5
+        } else {
+            3.5
+        };
+        markers.push_str(&format!(
+            "<circle cx=\"{x:.1}\" cy=\"{yr:.1}\" r=\"{r}\" fill=\"{fill}\" stroke=\"#fff\" stroke-width=\"1.5\"/>\
+             <circle cx=\"{x:.1}\" cy=\"{yp:.1}\" r=\"3.2\" fill=\"#d2962c\"/>"
+        ));
+        if sweet_tier == Some(tnum) {
+            markers.push_str(&format!(
+                "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"700\" fill=\"#0b564e\">{}</text>",
+                (yr - 10.0).max(12.0),
+                escape_html(i18n::disc_rpt("legend_sweet", lang))
+            ));
+        } else if knee_tier == Some(tnum) {
+            markers.push_str(&format!(
+                "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10.5\" font-weight=\"700\" fill=\"#8a1c1c\">{}</text>",
+                (yr - 10.0).max(12.0),
+                escape_html(i18n::disc_rpt("legend_knee", lang))
+            ));
+        }
+        x_labels.push_str(&format!(
+            "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"#51687a\">T{tnum} ({target:.0})</text>",
+            h - 10.0
+        ));
+    }
+
+    format!(
+        "<svg viewBox=\"0 0 {w:.0} {h:.0}\" width=\"100%\" height=\"240\" role=\"img\">\
+         <line x1=\"{pad_l:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#dce5ea\" stroke-width=\"1\"/>\
+         <line x1=\"{pad_l:.1}\" y1=\"{pad_t:.1}\" x2=\"{pad_l:.1}\" y2=\"{:.1}\" stroke=\"#dce5ea\" stroke-width=\"1\"/>\
+         <polyline fill=\"none\" stroke=\"#147a74\" stroke-width=\"2.5\" points=\"{}\"/>\
+         <polyline fill=\"none\" stroke=\"#d2962c\" stroke-width=\"2\" stroke-dasharray=\"5 3\" points=\"{}\"/>\
+         {markers}{x_labels}\
+         <text x=\"{pad_l:.1}\" y=\"14\" font-size=\"10.5\" fill=\"#147a74\">max {max_rps:.0} rps</text>\
+         <text x=\"{:.1}\" y=\"14\" text-anchor=\"end\" font-size=\"10.5\" fill=\"#9c6b15\">max {max_p95:.0} ms</text>\
+         </svg>",
+        pad_t + plot_h,
+        w - pad_r,
+        pad_t + plot_h,
+        pad_t + plot_h,
+        rps_poly.join(" "),
+        p95_poly.join(" "),
+        w - pad_r,
+    )
+}
+
+fn build_discovery_resource_svg(tiers: &[Value], guards: &Value, lang: Lang) -> String {
+    let has_any = tiers
+        .iter()
+        .any(|t| t["peak_host_cpu_ratio"].is_number() || t["peak_pod_memory_ratio"].is_number());
+    if !has_any || tiers.is_empty() {
+        return format!(
+            "<p><small>{}</small></p>",
+            escape_html(i18n::disc_rpt("no_data", lang))
+        );
+    }
+    let w = 620.0_f64;
+    let h = 240.0_f64;
+    let pad_l = 48.0_f64;
+    let pad_r = 36.0_f64;
+    let pad_t = 24.0_f64;
+    let pad_b = 34.0_f64;
+    let plot_w = w - pad_l - pad_r;
+    let plot_h = h - pad_t - pad_b;
+    let n = tiers.len();
+    let x_pos = |i: usize| -> f64 {
+        if n == 1 {
+            pad_l + plot_w / 2.0
+        } else {
+            pad_l + (i as f64 / (n - 1) as f64) * plot_w
+        }
+    };
+    let y_pct = |ratio: f64| -> f64 { pad_t + plot_h * (1.0 - ratio.clamp(0.0, 1.0)) };
+
+    let mut host_pts = Vec::new();
+    let mut mem_pts = Vec::new();
+    let mut markers = String::new();
+    let mut x_labels = String::new();
+
+    for (i, t) in tiers.iter().enumerate() {
+        let tnum = t["tier"].as_u64().unwrap_or((i + 1) as u64);
+        let target = t["target_rps"].as_f64().unwrap_or(0.0);
+        let x = x_pos(i);
+        if let Some(hc) = t["peak_host_cpu_ratio"].as_f64() {
+            let y = y_pct(hc);
+            host_pts.push(format!("{x:.1},{y:.1}"));
+            markers.push_str(&format!(
+                "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4\" fill=\"#c93b3b\" stroke=\"#fff\" stroke-width=\"1.2\"/>"
+            ));
+        }
+        if let Some(pm) = t["peak_pod_memory_ratio"].as_f64() {
+            let y = y_pct(pm);
+            mem_pts.push(format!("{x:.1},{y:.1}"));
+            markers.push_str(&format!(
+                "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"3.5\" fill=\"#3b5ccc\"/>"
+            ));
+        }
+        x_labels.push_str(&format!(
+            "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10.5\" fill=\"#51687a\">T{tnum} ({target:.0})</text>",
+            h - 10.0
+        ));
+    }
+
+    let mut guard_lines = String::new();
+    if let Some(max_h) = guards["max_host_cpu_ratio"].as_f64() {
+        let y = y_pct(max_h);
+        guard_lines.push_str(&format!(
+            "<line x1=\"{pad_l:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#c93b3b\" stroke-width=\"1.4\" stroke-dasharray=\"6 4\"/>\
+             <text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"10\" fill=\"#8a1c1c\">{} {:.0}%</text>",
+            w - pad_r,
+            w - pad_r,
+            (y - 4.0).max(12.0),
+            escape_html(i18n::disc_rpt("legend_guard", lang)),
+            max_h * 100.0,
+        ));
+    }
+    if let Some(max_m) = guards["max_pod_memory_ratio"].as_f64() {
+        let y = y_pct(max_m);
+        guard_lines.push_str(&format!(
+            "<line x1=\"{pad_l:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#3b5ccc\" stroke-width=\"1.2\" stroke-dasharray=\"3 4\"/>",
+            w - pad_r
+        ));
+    }
+
+    let host_poly = if host_pts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<polyline fill=\"none\" stroke=\"#c93b3b\" stroke-width=\"2.4\" points=\"{}\"/>",
+            host_pts.join(" ")
+        )
+    };
+    let mem_poly = if mem_pts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<polyline fill=\"none\" stroke=\"#3b5ccc\" stroke-width=\"2\" points=\"{}\"/>",
+            mem_pts.join(" ")
+        )
+    };
+
+    format!(
+        "<svg viewBox=\"0 0 {w:.0} {h:.0}\" width=\"100%\" height=\"240\" role=\"img\">\
+         <line x1=\"{pad_l:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#dce5ea\" stroke-width=\"1\"/>\
+         <line x1=\"{pad_l:.1}\" y1=\"{pad_t:.1}\" x2=\"{pad_l:.1}\" y2=\"{:.1}\" stroke=\"#dce5ea\" stroke-width=\"1\"/>\
+         {guard_lines}{host_poly}{mem_poly}{markers}{x_labels}\
+         <text x=\"{pad_l:.1}\" y=\"14\" font-size=\"10.5\" fill=\"#51687a\">100%</text>\
+         <text x=\"{pad_l:.1}\" y=\"{:.1}\" font-size=\"10.5\" fill=\"#51687a\">0%</text>\
+         </svg>",
+        pad_t + plot_h,
+        w - pad_r,
+        pad_t + plot_h,
+        pad_t + plot_h,
+        pad_t + plot_h - 4.0,
+    )
+}
+
+pub fn render_discovery(doc: &Value) -> String {
+    render_discovery_lang(doc, Lang::En)
+}
+
+pub fn render_discovery_lang(doc: &Value, lang: Lang) -> String {
+    let target = &doc["target"];
+    let service = target["service"].as_str().unwrap_or("unknown").to_string();
+    let env = target["environment"].as_str().unwrap_or("unknown");
+    let rev = target["revision"].as_str().unwrap_or("unknown");
+    let scenario = doc["scenario"].as_str().unwrap_or("unknown").to_string();
+    let level = doc["level"].as_str().unwrap_or("L1").to_string();
+    let status = doc["status"].as_str().unwrap_or("completed");
+    let stop_reason = doc["stop_reason"].as_str().unwrap_or("completed_all_tiers");
+
+    let (status_tone, hero_tone) = match status {
+        "knee_detected" => ("ok", "ok"),
+        "ceiling_not_reached" => ("warn", "warn"),
+        "breached_at_first_tier" => ("bad", "bad"),
+        _ => ("", ""),
+    };
+    let status_label = i18n::discover_status_label(status, lang);
+
+    let sweet = doc.get("sweet_spot").filter(|v| v.is_object());
+    let knee = doc.get("saturation_knee").filter(|v| v.is_object());
+    let sizing = &doc["sizing_basis"];
+    let tiers = doc["tiers"].as_array().cloned().unwrap_or_default();
+
+    let (card1_value, card1_detail) = match sweet {
+        Some(ss) => (
+            format!("{:.1} req/s", ss["achieved_rps"].as_f64().unwrap_or(0.0)),
+            format!(
+                "T{} · P95 {:.1} ms",
+                ss["tier"].as_u64().unwrap_or(0),
+                ss["p95_ms"].as_f64().unwrap_or(0.0)
+            ),
+        ),
+        None => (i18n::disc_rpt("none", lang).into(), "—".into()),
+    };
+
+    let (card2_tone, card2_value, card2_detail) = match knee {
+        Some(kn) => (
+            if kn["health"].as_str() == Some("breached") {
+                "bad"
+            } else {
+                "warn"
+            },
+            format!(
+                "T{} ({:.0} req/s)",
+                kn["tier"].as_u64().unwrap_or(0),
+                kn["target_rps"].as_f64().unwrap_or(0.0)
+            ),
+            i18n::discover_reason_label(kn["knee_reason"].as_str().unwrap_or(stop_reason), lang)
+                .to_string(),
+        ),
+        None => ("ok", i18n::disc_rpt("none", lang).into(), "—".into()),
+    };
+
+    let http_qps = sizing["throughput_mapping"]["http_qps"].as_f64();
+    let biz_tps = sizing["throughput_mapping"]["business_tps"].as_f64();
+    let single_rps = sizing["single_replica_sweet_spot_rps"].as_f64();
+    let card3_value = match (http_qps, biz_tps) {
+        (Some(q), Some(t)) => format!("{q:.1} QPS / {t:.1} TPS"),
+        _ => "—".into(),
+    };
+    let card3_detail = match single_rps {
+        Some(sr) => format!("1 pod ≈ {sr:.1} req/s"),
+        None => "—".into(),
+    };
+
+    let disclosure_text = sizing["mocked_dependencies"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .map(|arr| {
+            let names: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+            format!(
+                "{}{}{}",
+                i18n::disc_rpt("disclosure_prefix", lang),
+                names.join(", "),
+                i18n::disc_rpt("disclosure_suffix", lang),
+            )
+        })
+        .unwrap_or_default();
+
+    let fmt_opt_f = |v: &Value, decimals: usize, suffix: &str| -> String {
+        v.as_f64()
+            .map(|n| format!("{n:.decimals$}{suffix}"))
+            .unwrap_or_else(|| "—".into())
+    };
+    let fmt_opt_pct = |v: &Value| -> String {
+        v.as_f64()
+            .map(|n| format!("{:.1}%", n * 100.0))
+            .unwrap_or_else(|| "—".into())
+    };
+
+    let tier_rows: Vec<DiscoveryTierRow<'static>> = tiers
+        .iter()
+        .map(|t| {
+            let h = t["health"].as_str().unwrap_or("unknown");
+            let h_tone = match h {
+                "healthy" => "ok",
+                "degraded" => "warn",
+                "breached" => "bad",
+                _ => "",
+            };
+            DiscoveryTierRow {
+                tier: t["tier"].as_u64().unwrap_or(0).to_string(),
+                target_rps: fmt_opt_f(&t["target_rps"], 1, ""),
+                achieved_rps: fmt_opt_f(&t["achieved_rps"], 1, ""),
+                error_pct: t["error_rate"]
+                    .as_f64()
+                    .map(|v| format!("{:.2}%", v * 100.0))
+                    .unwrap_or_else(|| "—".into()),
+                p50_ms: fmt_opt_f(&t["p50_ms"], 1, ""),
+                p95_ms: fmt_opt_f(&t["p95_ms"], 1, ""),
+                p99_ms: fmt_opt_f(&t["p99_ms"], 1, ""),
+                host_cpu: fmt_opt_pct(&t["peak_host_cpu_ratio"]),
+                pod_mem: fmt_opt_pct(&t["peak_pod_memory_ratio"]),
+                health_tone: h_tone,
+                health_label: i18n::discover_tier_health_label(h, lang),
+                reason: t["knee_reason"]
+                    .as_str()
+                    .map(|r| i18n::discover_reason_label(r, lang))
+                    .unwrap_or("—"),
+            }
+        })
+        .collect();
+
+    let mut sizing_rows = Vec::new();
+    let obs_reps = sizing["observed_replicas"].as_i64().unwrap_or(1);
+    sizing_rows.push(SizingRow {
+        profile: i18n::disc_rpt("sz_single", lang).into(),
+        note: i18n::disc_rpt("sz_single_note", lang).into(),
+        replicas: format!("{obs_reps}"),
+        cpu_req: fmt_opt_f(&sizing["observed_peaks"]["pod_cpu_cores"], 2, " vCPU"),
+        cpu_lim: fmt_opt_f(&sizing["limits_per_replica"]["cpu"], 2, " vCPU"),
+        mem_req: fmt_opt_f(&sizing["observed_peaks"]["pod_memory_mib"], 0, " MiB"),
+        mem_lim: fmt_opt_f(&sizing["limits_per_replica"]["memory"], 0, " MiB"),
+        capacity: fmt_opt_f(&sizing["single_replica_sweet_spot_rps"], 1, " req/s"),
+    });
+    if let Some(ha) = sizing
+        .get("recommended_ha_baseline")
+        .filter(|v| v.is_object())
+    {
+        sizing_rows.push(SizingRow {
+            profile: i18n::disc_rpt("sz_ha", lang).into(),
+            note: i18n::disc_rpt("sz_ha_note", lang).into(),
+            replicas: ha["replicas"].as_i64().unwrap_or(2).to_string(),
+            cpu_req: fmt_opt_f(&ha["cpu_request_cores"], 2, " vCPU"),
+            cpu_lim: fmt_opt_f(&ha["cpu_limit_cores"], 2, " vCPU"),
+            mem_req: format!("{} MiB", ha["memory_request_mib"].as_i64().unwrap_or(512)),
+            mem_lim: format!("{} MiB", ha["memory_limit_mib"].as_i64().unwrap_or(1024)),
+            capacity: fmt_opt_f(&ha["estimated_cluster_sweet_spot_rps"], 1, " req/s"),
+        });
+    }
+    if let Some(hpa) = sizing.get("recommended_hpa_peak").filter(|v| v.is_object()) {
+        let ha = &sizing["recommended_ha_baseline"];
+        sizing_rows.push(SizingRow {
+            profile: i18n::disc_rpt("sz_hpa", lang).into(),
+            note: format!(
+                "{} ({}%)",
+                i18n::disc_rpt("sz_hpa_note", lang),
+                hpa["target_cpu_utilization_pct"].as_i64().unwrap_or(65)
+            ),
+            replicas: format!(
+                "{}–{}",
+                hpa["min_replicas"].as_i64().unwrap_or(2),
+                hpa["max_replicas"].as_i64().unwrap_or(4)
+            ),
+            cpu_req: fmt_opt_f(&ha["cpu_request_cores"], 2, " vCPU"),
+            cpu_lim: fmt_opt_f(&ha["cpu_limit_cores"], 2, " vCPU"),
+            mem_req: format!("{} MiB", ha["memory_request_mib"].as_i64().unwrap_or(512)),
+            mem_lim: format!("{} MiB", ha["memory_limit_mib"].as_i64().unwrap_or(1024)),
+            capacity: fmt_opt_f(&hpa["estimated_peak_envelope_rps"], 1, " req/s"),
+        });
+    }
+
+    let sweet_tier = sweet.and_then(|s| s["tier"].as_u64());
+    let knee_tier = knee.and_then(|k| k["tier"].as_u64());
+    let throughput_svg = build_discovery_throughput_svg(&tiers, sweet_tier, knee_tier, lang);
+    let resource_svg = build_discovery_resource_svg(&tiers, &doc["guards"], lang);
+
+    DiscoveryReportTemplate {
+        html_lang: lang.html_lang(),
+        title: format!(
+            "{BRAND} · {level} · {} · {service}",
+            i18n::disc_rpt("subtitle", lang)
+        ),
+        brand: BRAND,
+        level,
+        subtitle: i18n::disc_rpt("subtitle", lang),
+        status_tone,
+        status_label,
+        service,
+        scenario,
+        subline: format!(
+            "{env} · {rev} · {}",
+            i18n::discover_reason_label(stop_reason, lang)
+        ),
+        hero_tone,
+        hero_kicker: i18n::disc_rpt("hero_kicker", lang),
+        hero_title: format!("{status_label} — {card1_value}"),
+        hero_desc: i18n::discover_reason_label(stop_reason, lang).to_string(),
+        card1_label: i18n::disc_rpt("card1_label", lang),
+        card1_value,
+        card1_detail,
+        card2_label: i18n::disc_rpt("card2_label", lang),
+        card2_tone,
+        card2_value,
+        card2_detail,
+        card3_label: i18n::disc_rpt("card3_label", lang),
+        card3_value,
+        card3_detail,
+        disclosure_text,
+        curves_heading: i18n::disc_rpt("curves_h", lang),
+        throughput_chart_title: i18n::disc_rpt("tp_chart_h", lang),
+        throughput_svg,
+        resource_chart_title: i18n::disc_rpt("res_chart_h", lang),
+        resource_svg,
+        sizing_heading: i18n::disc_rpt("sizing_h", lang),
+        sz_col_profile: i18n::disc_rpt("sz_profile", lang),
+        sz_col_replicas: i18n::disc_rpt("sz_replicas", lang),
+        sz_col_cpu_req: i18n::disc_rpt("sz_cpu_req", lang),
+        sz_col_cpu_lim: i18n::disc_rpt("sz_cpu_lim", lang),
+        sz_col_mem_req: i18n::disc_rpt("sz_mem_req", lang),
+        sz_col_mem_lim: i18n::disc_rpt("sz_mem_lim", lang),
+        sz_col_capacity: i18n::disc_rpt("sz_capacity", lang),
+        sizing_rows,
+        tiers_heading: i18n::disc_rpt("tiers_h", lang),
+        col_tier: i18n::disc_rpt("col_tier", lang),
+        col_target_rps: i18n::disc_rpt("col_target_rps", lang),
+        col_achieved_rps: i18n::disc_rpt("col_achieved_rps", lang),
+        col_error_pct: i18n::disc_rpt("col_error_pct", lang),
+        col_p50: i18n::disc_rpt("col_p50", lang),
+        col_p95: i18n::disc_rpt("col_p95", lang),
+        col_p99: i18n::disc_rpt("col_p99", lang),
+        col_host_cpu: i18n::disc_rpt("col_host_cpu", lang),
+        col_pod_mem: i18n::disc_rpt("col_pod_mem", lang),
+        col_health: i18n::disc_rpt("col_health", lang),
+        col_reason: i18n::disc_rpt("col_reason", lang),
+        tier_rows,
+        footer_note: i18n::disc_rpt("footer", lang),
+        discovery_id_label: i18n::disc_rpt("disc_id", lang),
+        discovery_id: doc["discovery_id"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string(),
+    }
+    .render()
+    .expect("Discovery askama template rendering must not fail")
+}

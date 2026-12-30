@@ -4522,3 +4522,182 @@ fn m2_2_concurrent_mixed_l1_l2_workloads_and_stateful_multiphase_id_handoff() {
 
     server_handle.abort();
 }
+
+#[test]
+fn m2_3_discovery_capacity_curve_and_k8s_sizing_html_report_en_and_zh() {
+    let tmp = TempDir::new("m2-3-disc-report");
+    let discovery_doc = json!({
+        "schema": 1,
+        "kind": "discovery",
+        "discovery_id": "abcd1234abcd1234abcd1234abcd1234",
+        "level": "L2",
+        "scenario": "mixed_rw",
+        "target": {
+            "service": "order-api",
+            "environment": "staging",
+            "revision": "v2.0"
+        },
+        "target_scope": "loopback",
+        "status": "knee_detected",
+        "stop_reason": "host_cpu_guard",
+        "guards": {
+            "max_error_rate": 0.01,
+            "max_stale_seconds": 10.0,
+            "max_host_cpu_ratio": 0.85,
+            "max_pod_memory_ratio": 0.80
+        },
+        "sweet_spot": {
+            "tier": 2,
+            "target_rps": 140.0,
+            "achieved_rps": 139.2,
+            "p95_ms": 48.5,
+            "health": "healthy"
+        },
+        "saturation_knee": {
+            "tier": 3,
+            "target_rps": 220.0,
+            "achieved_rps": 198.0,
+            "p95_ms": 142.0,
+            "health": "breached",
+            "knee_reason": "host_cpu_guard"
+        },
+        "tiers": [
+            {
+                "tier": 1,
+                "target_rps": 60.0,
+                "achieved_rps": 59.8,
+                "error_rate": 0.0,
+                "p50_ms": 16.0,
+                "p95_ms": 28.0,
+                "p99_ms": 41.0,
+                "peak_host_cpu_ratio": 0.42,
+                "peak_pod_memory_ratio": 0.45,
+                "health": "healthy",
+                "knee_reason": null
+            },
+            {
+                "tier": 2,
+                "target_rps": 140.0,
+                "achieved_rps": 139.2,
+                "error_rate": 0.0,
+                "p50_ms": 24.0,
+                "p95_ms": 48.5,
+                "p99_ms": 72.0,
+                "peak_host_cpu_ratio": 0.69,
+                "peak_pod_memory_ratio": 0.56,
+                "health": "healthy",
+                "knee_reason": null
+            },
+            {
+                "tier": 3,
+                "target_rps": 220.0,
+                "achieved_rps": 198.0,
+                "error_rate": 0.002,
+                "p50_ms": 62.0,
+                "p95_ms": 142.0,
+                "p99_ms": 210.0,
+                "peak_host_cpu_ratio": 0.88,
+                "peak_pod_memory_ratio": 0.65,
+                "health": "breached",
+                "knee_reason": "host_cpu_guard"
+            }
+        ],
+        "sizing_basis": {
+            "observed_replicas": 1,
+            "limits_per_replica": {"cpu": 2.0, "memory": 2048.0},
+            "sweet_spot_rps": 139.2,
+            "peak_achieved_rps": 198.0,
+            "single_replica_sweet_spot_rps": 139.2,
+            "throughput_mapping": {
+                "http_qps": 139.2,
+                "business_tps": 69.6,
+                "requests_per_iteration": 2.0,
+                "level": "L2"
+            },
+            "observed_peaks": {
+                "pod_cpu_cores": 1.35,
+                "pod_memory_mib": 1146.0,
+                "host_cpu_ratio": 0.88
+            },
+            "recommended_ha_baseline": {
+                "replicas": 2,
+                "cpu_request_cores": 1.0,
+                "cpu_limit_cores": 2.0,
+                "memory_request_mib": 1536,
+                "memory_limit_mib": 2048,
+                "estimated_cluster_sweet_spot_rps": 278.4
+            },
+            "recommended_hpa_peak": {
+                "min_replicas": 2,
+                "max_replicas": 4,
+                "target_cpu_utilization_pct": 65,
+                "estimated_peak_envelope_rps": 556.8
+            },
+            "mocked_dependencies": ["external-gateway"]
+        }
+    });
+    let disc_path = tmp.path().join("discovery.json");
+    write_json_file(&disc_path, &discovery_doc);
+
+    // 1. EN report
+    let en_dir = tmp.path().join("report-en");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "report",
+            "--discovery",
+            disc_path.to_str().unwrap(),
+            "--out",
+            en_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let html_en = fs::read_to_string(en_dir.join("report.html")).unwrap();
+    assert_safe_html(&html_en);
+    assert!(
+        !html_en
+            .chars()
+            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+        "EN discovery report must contain zero Chinese characters"
+    );
+    assert!(html_en.contains("<svg"));
+    assert!(html_en.contains("Sweet Spot"));
+    assert!(html_en.contains("Saturation Knee"));
+    assert!(html_en.contains("Daily HA Baseline"));
+    assert!(html_en.contains("HPA Peak Envelope"));
+    assert!(html_en.contains("139.2 QPS / 69.6 TPS"));
+    assert!(html_en.contains("external-gateway"));
+
+    // 2. ZH report
+    let zh_dir = tmp.path().join("report-zh");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "zh",
+            "report",
+            "--discovery",
+            disc_path.to_str().unwrap(),
+            "--out",
+            zh_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let html_zh = fs::read_to_string(zh_dir.join("report.html")).unwrap();
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("阶梯摸顶容量报告"));
+    assert!(html_zh.contains("甜蜜点"));
+    assert!(html_zh.contains("饱和拐点"));
+    assert!(html_zh.contains("日常高可用基线"));
+    assert!(html_zh.contains("高峰期弹性包络（HPA）"));
+    assert!(html_zh.contains("边界披露"));
+
+    // 3. Invalid flag combinations rejected
+    let bad_dir = tmp.path().join("report-bad");
+    assert_eq!(
+        run_from_args(["lc", "report", "--out", bad_dir.to_str().unwrap()]),
+        2
+    );
+}

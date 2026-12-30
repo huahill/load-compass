@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block content %}
+<header>
+  <div class="line">
+    <div><b class="brand">{{ brand }}</b> / {{ level }} · {{ subtitle }}</div>
+    <span class="badge {{ status_tone }}">{{ status_label }}</span>
+  </div>
+  <h1>{{ service }} · {{ scenario }}</h1>
+  <small>{{ subline }}</small>
+</header>
+
+<section class="hero {{ hero_tone }}">
+  <div class="hero-kicker">{{ hero_kicker }}</div>
+  <div class="hero-title">{{ hero_title }}</div>
+  <p class="hero-desc">{{ hero_desc }}</p>
+  <div class="tri-grid">
+    <div>
+      <small>{{ card1_label }}</small><br>
+      <strong class="badge ok">{{ card1_value }}</strong><br>
+      <small>{{ card1_detail }}</small>
+    </div>
+    <div>
+      <small>{{ card2_label }}</small><br>
+      <strong class="badge {{ card2_tone }}">{{ card2_value }}</strong><br>
+      <small>{{ card2_detail }}</small>
+    </div>
+    <div>
+      <small>{{ card3_label }}</small><br>
+      <strong class="badge">{{ card3_value }}</strong><br>
+      <small>{{ card3_detail }}</small>
+    </div>
+  </div>
+  {% if !disclosure_text.is_empty() %}
+  <div class="hero-note">{{ disclosure_text }}</div>
+  {% endif %}
+</section>
+
+<h2>{{ curves_heading }}</h2>
+<div class="grid">
+  <div class="pane">
+    <h3>{{ throughput_chart_title }}</h3>
+    {{ throughput_svg|safe }}
+  </div>
+  <div class="pane">
+    <h3>{{ resource_chart_title }}</h3>
+    {{ resource_svg|safe }}
+  </div>
+</div>
+
+<h2>{{ sizing_heading }}</h2>
+<div class="pane">
+  <table>
+    <thead>
+      <tr>
+        <th>{{ sz_col_profile }}</th>
+        <th class="num">{{ sz_col_replicas }}</th>
+        <th class="num">{{ sz_col_cpu_req }}</th>
+        <th class="num">{{ sz_col_cpu_lim }}</th>
+        <th class="num">{{ sz_col_mem_req }}</th>
+        <th class="num">{{ sz_col_mem_lim }}</th>
+        <th class="num">{{ sz_col_capacity }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in sizing_rows %}
+      <tr>
+        <td><strong>{{ row.profile }}</strong><br><small>{{ row.note }}</small></td>
+        <td class="num">{{ row.replicas }}</td>
+        <td class="num">{{ row.cpu_req }}</td>
+        <td class="num">{{ row.cpu_lim }}</td>
+        <td class="num">{{ row.mem_req }}</td>
+        <td class="num">{{ row.mem_lim }}</td>
+        <td class="num">{{ row.capacity }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<h2>{{ tiers_heading }}</h2>
+<div class="pane">
+  <table>
+    <thead>
+      <tr>
+        <th class="num">{{ col_tier }}</th>
+        <th class="num">{{ col_target_rps }}</th>
+        <th class="num">{{ col_achieved_rps }}</th>
+        <th class="num">{{ col_error_pct }}</th>
+        <th class="num">{{ col_p50 }}</th>
+        <th class="num">{{ col_p95 }}</th>
+        <th class="num">{{ col_p99 }}</th>
+        <th class="num">{{ col_host_cpu }}</th>
+        <th class="num">{{ col_pod_mem }}</th>
+        <th>{{ col_health }}</th>
+        <th>{{ col_reason }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in tier_rows %}
+      <tr>
+        <td class="num">{{ row.tier }}</td>
+        <td class="num">{{ row.target_rps }}</td>
+        <td class="num">{{ row.achieved_rps }}</td>
+        <td class="num">{{ row.error_pct }}</td>
+        <td class="num">{{ row.p50_ms }}</td>
+        <td class="num">{{ row.p95_ms }}</td>
+        <td class="num">{{ row.p99_ms }}</td>
+        <td class="num">{{ row.host_cpu }}</td>
+        <td class="num">{{ row.pod_mem }}</td>
+        <td><span class="badge {{ row.health_tone }}">{{ row.health_label }}</span></td>
+        <td>{{ row.reason }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<footer>
+  {{ footer_note }}<br>
+  <span class="brand">{{ brand }}</span> · {{ discovery_id_label }} {{ discovery_id }}
+</footer>
+{% endblock %}

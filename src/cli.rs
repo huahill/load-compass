@@ -22,7 +22,9 @@ use crate::planning::{load_spec, review_markdown_lang, review_plan};
 use crate::regression::{
     compare_diagnoses_with_lang, comparison_markdown_lang, load_diagnosis, load_metrics_optional,
 };
-use crate::report::{render_comparison_lang, render_diagnosis_lang, render_l0_lang, BRAND};
+use crate::report::{
+    render_comparison_lang, render_diagnosis_lang, render_discovery_lang, render_l0_lang, BRAND,
+};
 use crate::tracing::{collect_traces, traces_markdown_lang, TraceBackend, TraceCollectArgs};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -334,12 +336,15 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Render a self-contained zero-JS offline HTML report from diagnosis.json
+    /// Render a self-contained zero-JS offline HTML report from diagnosis.json or discovery.json
     Report {
-        /// Offline diagnosis.json
+        /// Offline diagnosis.json (mutually exclusive with --discovery)
         #[arg(long)]
-        diagnosis: PathBuf,
-        /// Optional metrics.json from the same run (for per-second sparklines)
+        diagnosis: Option<PathBuf>,
+        /// Offline discovery.json from `lc discover` (renders stepped capacity curve & K8s sizing card)
+        #[arg(long)]
+        discovery: Option<PathBuf>,
+        /// Optional metrics.json from the same run (for per-second sparklines with --diagnosis)
         #[arg(long)]
         metrics: Option<PathBuf>,
         /// New output directory (refuses existing paths)
@@ -937,15 +942,17 @@ where
                 Err(e) => return cli_err(&e),
             };
             let md = format!("{}\n", discovery_markdown_lang(&doc, lang));
+            let html = render_discovery_lang(&doc, lang);
             if let Err(m) = write_json_file(&out.join("discovery.json"), &doc)
                 .and_then(|_| write_text_file(&out.join("discovery.md"), &md))
+                .and_then(|_| write_text_file(&out.join("report.html"), &html))
             {
                 return cli_err(m);
             }
             let status = doc["status"].as_str().unwrap_or("");
             println!(
                 "{BRAND} DISCOVER · {status} · {}",
-                out.join("discovery.md").display()
+                out.join("report.html").display()
             );
             0
         }
@@ -1053,53 +1060,93 @@ where
 
         Commands::Report {
             diagnosis,
+            discovery,
             metrics,
             out,
         } => {
             if let Err(m) = ensure_new_out_dir(&out) {
                 return cli_err(m);
             }
-            let diag = match load_diagnosis(&diagnosis) {
-                Ok(v) => v,
-                Err(_) => return cli_err("invalid report inputs or mismatched run ID"),
-            };
-            let metrics_doc = match metrics {
-                Some(p) => match load_metrics_optional(&p) {
-                    Ok(v) => Some(v),
-                    Err(_) => return cli_err("invalid report inputs or mismatched run ID"),
-                },
-                None => None,
-            };
-            if let Some(m) = &metrics_doc {
-                if !diag["run"].is_null() && !m["run"].is_null() && m["run"] != diag["run"] {
-                    return cli_err("invalid report inputs or mismatched run ID");
+            match (diagnosis, discovery) {
+                (Some(_), Some(_)) => {
+                    cli_err("specify either --diagnosis or --discovery, not both")
+                }
+                (None, None) => {
+                    cli_err("specify --diagnosis <diagnosis.json> or --discovery <discovery.json>")
+                }
+                (None, Some(disc_path)) => {
+                    if metrics.is_some() {
+                        return cli_err("--metrics is only supported with --diagnosis");
+                    }
+                    let disc = match read_json(&disc_path) {
+                        Ok(v)
+                            if v["schema"].as_i64() == Some(1)
+                                && v["kind"].as_str() == Some("discovery")
+                                && v["tiers"].is_array() =>
+                        {
+                            v
+                        }
+                        _ => return cli_err("invalid discovery.json input"),
+                    };
+                    let html = render_discovery_lang(&disc, lang);
+                    if let Err(m) = create_out_dir(&out)
+                        .and_then(|_| write_json_file(&out.join("discovery.json"), &disc))
+                        .and_then(|_| write_text_file(&out.join("report.html"), &html))
+                    {
+                        return cli_err(m);
+                    }
+                    let status = disc["status"].as_str().unwrap_or("");
+                    println!(
+                        "{BRAND} DISCOVER · {status} · {}",
+                        out.join("report.html").display()
+                    );
+                    0
+                }
+                (Some(diag_path), None) => {
+                    let diag = match load_diagnosis(&diag_path) {
+                        Ok(v) => v,
+                        Err(_) => return cli_err("invalid report inputs or mismatched run ID"),
+                    };
+                    let metrics_doc = match metrics {
+                        Some(p) => match load_metrics_optional(&p) {
+                            Ok(v) => Some(v),
+                            Err(_) => return cli_err("invalid report inputs or mismatched run ID"),
+                        },
+                        None => None,
+                    };
+                    if let Some(m) = &metrics_doc {
+                        if !diag["run"].is_null() && !m["run"].is_null() && m["run"] != diag["run"]
+                        {
+                            return cli_err("invalid report inputs or mismatched run ID");
+                        }
+                    }
+                    let html = render_diagnosis_lang(&diag, metrics_doc.as_ref(), lang);
+                    if let Err(m) = create_out_dir(&out)
+                        .and_then(|_| write_json_file(&out.join("diagnosis.json"), &diag))
+                        .and_then(|_| write_text_file(&out.join("report.html"), &html))
+                    {
+                        return cli_err(m);
+                    }
+                    let verdict = diag["verdict"].as_str().unwrap_or("");
+                    let stage = diag
+                        .pointer("/facts/planned/level")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| diag["level"].as_str())
+                        .map(|s| {
+                            if matches!(s, "L1" | "L2" | "L3") {
+                                s
+                            } else {
+                                "L1"
+                            }
+                        })
+                        .unwrap_or("L1");
+                    println!(
+                        "{BRAND} {stage} · {verdict} · {}",
+                        out.join("report.html").display()
+                    );
+                    0
                 }
             }
-            let html = render_diagnosis_lang(&diag, metrics_doc.as_ref(), lang);
-            if let Err(m) = create_out_dir(&out)
-                .and_then(|_| write_json_file(&out.join("diagnosis.json"), &diag))
-                .and_then(|_| write_text_file(&out.join("report.html"), &html))
-            {
-                return cli_err(m);
-            }
-            let verdict = diag["verdict"].as_str().unwrap_or("");
-            let stage = diag
-                .pointer("/facts/planned/level")
-                .and_then(|v| v.as_str())
-                .or_else(|| diag["level"].as_str())
-                .map(|s| {
-                    if matches!(s, "L1" | "L2" | "L3") {
-                        s
-                    } else {
-                        "L1"
-                    }
-                })
-                .unwrap_or("L1");
-            println!(
-                "{BRAND} {stage} · {verdict} · {}",
-                out.join("report.html").display()
-            );
-            0
         }
 
         Commands::Compare {
