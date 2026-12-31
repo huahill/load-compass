@@ -296,15 +296,39 @@ fn load_execution_plan_with_options(
     let max_tot = load["max_total_requests"].as_i64().unwrap_or(0);
     let rpi = rev_sc["requests_per_iteration"].as_i64().unwrap_or(0);
     let req_cnt = rev_sc["request_count"].as_i64().unwrap_or(0);
-    if ips > MAX_RATE
-        || dur > MAX_DURATION
-        || conc > MAX_CONCURRENCY
-        || max_tot > MAX_TOTAL_REQUESTS
-        || rpi > MAX_REQUESTS_PER_ITERATION
-        || req_cnt > MAX_TOTAL_REQUESTS
-        || req_cnt > max_tot
-    {
-        return fail("execution plan exceeds a local hard limit");
+    let mut local_exceeded = Vec::new();
+    if ips > MAX_RATE {
+        local_exceeded.push(format!("iterations_per_second ({ips} > {MAX_RATE})"));
+    }
+    if dur > MAX_DURATION {
+        local_exceeded.push(format!("duration_seconds ({dur} > {MAX_DURATION})"));
+    }
+    if conc > MAX_CONCURRENCY {
+        local_exceeded.push(format!("max_concurrency ({conc} > {MAX_CONCURRENCY})"));
+    }
+    if max_tot > MAX_TOTAL_REQUESTS {
+        local_exceeded.push(format!(
+            "max_total_requests ({max_tot} > {MAX_TOTAL_REQUESTS})"
+        ));
+    }
+    if rpi > MAX_REQUESTS_PER_ITERATION {
+        local_exceeded.push(format!(
+            "requests_per_iteration ({rpi} > {MAX_REQUESTS_PER_ITERATION})"
+        ));
+    }
+    if req_cnt > MAX_TOTAL_REQUESTS {
+        local_exceeded.push(format!("request_count ({req_cnt} > {MAX_TOTAL_REQUESTS})"));
+    }
+    if req_cnt > max_tot {
+        local_exceeded.push(format!(
+            "request_count ({req_cnt} > max_total_requests {max_tot})"
+        ));
+    }
+    if !local_exceeded.is_empty() {
+        return fail(format!(
+            "execution plan exceeds a local hard limit: {}",
+            local_exceeded.join(", ")
+        ));
     }
     let (base, scope) = validated_base_url(base_url, allow_remote_host)?;
     if scope == "remote_authorized" {
@@ -349,13 +373,27 @@ fn load_execution_plan_with_options(
             ),
             None => (ips, conc, max_tot, req_cnt),
         };
-        if eff_ips > r_rate
-            || dur > r_dur
-            || eff_conc > r_conc
-            || eff_max_tot > r_tot
-            || eff_req_cnt > r_tot
-        {
-            return fail("execution plan exceeds remote authorized hard limit");
+        let mut remote_exceeded = Vec::new();
+        if eff_ips > r_rate {
+            remote_exceeded.push(format!("iterations_per_second ({eff_ips} > {r_rate})"));
+        }
+        if dur > r_dur {
+            remote_exceeded.push(format!("duration_seconds ({dur} > {r_dur})"));
+        }
+        if eff_conc > r_conc {
+            remote_exceeded.push(format!("max_concurrency ({eff_conc} > {r_conc})"));
+        }
+        if eff_max_tot > r_tot {
+            remote_exceeded.push(format!("max_total_requests ({eff_max_tot} > {r_tot})"));
+        }
+        if eff_req_cnt > r_tot {
+            remote_exceeded.push(format!("request_count ({eff_req_cnt} > {r_tot})"));
+        }
+        if !remote_exceeded.is_empty() {
+            return fail(format!(
+                "execution plan exceeds remote authorized hard limit: {}",
+                remote_exceeded.join(", ")
+            ));
         }
     }
 
@@ -3113,6 +3151,10 @@ fn append_safe_headers(
 }
 
 pub async fn run_misrouting_probe(execution: &Value) -> Value {
+    run_misrouting_probe_with_tls(execution, &TlsContext::default_shared()).await
+}
+
+pub async fn run_misrouting_probe_with_tls(execution: &Value, tls: &TlsContext) -> Value {
     let iso = &execution["isolation"];
     let probe = &iso["misrouting_probe"];
     let marker_low = iso["marker_header"]
@@ -3146,12 +3188,15 @@ pub async fn run_misrouting_probe(execution: &Value) -> Value {
         probe["path"].as_str().unwrap_or(""),
         probe.get("query").and_then(|v| v.as_object()),
     );
-    let resp = send_timed_http(
+    let resp = send_timed_http_protocol_with_tls(
+        "http1",
         probe["method"].as_str().unwrap_or("POST"),
         &url,
         &headers,
         body,
         Duration::from_secs(10),
+        None,
+        tls,
     )
     .await;
     let expected: Vec<i64> = probe["expect_status"]
@@ -3174,6 +3219,10 @@ pub async fn run_misrouting_probe(execution: &Value) -> Value {
 }
 
 pub async fn run_late_callback_probe(execution: &Value) -> Value {
+    run_late_callback_probe_with_tls(execution, &TlsContext::default_shared()).await
+}
+
+pub async fn run_late_callback_probe_with_tls(execution: &Value, tls: &TlsContext) -> Value {
     let Some(probe) = execution
         .get("chain")
         .and_then(|c| c.get("late_callback_probe"))
@@ -3212,12 +3261,15 @@ pub async fn run_late_callback_probe(execution: &Value) -> Value {
         probe["path"].as_str().unwrap_or(""),
         probe.get("query").and_then(|v| v.as_object()),
     );
-    let resp = send_timed_http(
+    let resp = send_timed_http_protocol_with_tls(
+        "http1",
         probe["method"].as_str().unwrap_or("POST"),
         &url,
         &headers,
         body,
         Duration::from_secs(10),
+        None,
+        tls,
     )
     .await;
     let expected: Vec<i64> = probe["expect_status"]
@@ -3240,6 +3292,10 @@ pub async fn run_late_callback_probe(execution: &Value) -> Value {
 }
 
 pub async fn run_cleanup(execution: &Value, run_id: &str) -> Value {
+    run_cleanup_with_tls(execution, run_id, &TlsContext::default_shared()).await
+}
+
+pub async fn run_cleanup_with_tls(execution: &Value, run_id: &str, tls: &TlsContext) -> Value {
     let iso = &execution["isolation"];
     let cln = &iso["cleanup"];
     let empty_ext = HashMap::new();
@@ -3271,12 +3327,15 @@ pub async fn run_cleanup(execution: &Value, run_id: &str) -> Value {
         cln.get("query").and_then(|v| v.as_object()),
     );
     let t0 = Instant::now();
-    let resp = send_timed_http(
+    let resp = send_timed_http_protocol_with_tls(
+        "http1",
         cln["method"].as_str().unwrap_or("DELETE"),
         &url,
         &headers,
         body,
         Duration::from_secs(15),
+        None,
+        tls,
     )
     .await;
     let duration = (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
@@ -3300,6 +3359,14 @@ pub async fn run_cleanup(execution: &Value, run_id: &str) -> Value {
 }
 
 pub async fn run_residue_check(execution: &Value, run_id: &str) -> Value {
+    run_residue_check_with_tls(execution, run_id, &TlsContext::default_shared()).await
+}
+
+pub async fn run_residue_check_with_tls(
+    execution: &Value,
+    run_id: &str,
+    tls: &TlsContext,
+) -> Value {
     let iso = &execution["isolation"];
     let chk = &iso["residue_check"];
     let empty_ext = HashMap::new();
@@ -3325,12 +3392,15 @@ pub async fn run_residue_check(execution: &Value, run_id: &str) -> Value {
         &path,
         chk.get("query").and_then(|v| v.as_object()),
     );
-    let resp = send_timed_http(
+    let resp = send_timed_http_protocol_with_tls(
+        "http1",
         chk["method"].as_str().unwrap_or("GET"),
         &url,
         &headers,
         None,
         Duration::from_secs(10),
+        None,
+        tls,
     )
     .await;
     let expected = chk["expect_status"].as_i64().unwrap_or(200);
@@ -3364,6 +3434,14 @@ pub async fn run_residue_check(execution: &Value, run_id: &str) -> Value {
 }
 
 pub async fn collect_chain_traces(execution: &Value, run_id: &str) -> Value {
+    collect_chain_traces_with_tls(execution, run_id, &TlsContext::default_shared()).await
+}
+
+pub async fn collect_chain_traces_with_tls(
+    execution: &Value,
+    run_id: &str,
+    tls: &TlsContext,
+) -> Value {
     let iso = &execution["isolation"];
     let tq = &execution["chain"]["trace_query"];
     let empty_ext = HashMap::new();
@@ -3389,12 +3467,15 @@ pub async fn collect_chain_traces(execution: &Value, run_id: &str) -> Value {
         &path,
         tq.get("query").and_then(|v| v.as_object()),
     );
-    let resp = send_timed_http(
+    let resp = send_timed_http_protocol_with_tls(
+        "http1",
         tq["method"].as_str().unwrap_or("GET"),
         &url,
         &headers,
         None,
         Duration::from_secs(15),
+        None,
+        tls,
     )
     .await;
     let expected = tq["expect_status"].as_i64().unwrap_or(200);
@@ -5166,7 +5247,7 @@ pub async fn run_execution(
     let mut l2_lifecycle = Value::Null;
     let mut l3_chain = Value::Null;
     if is_l2 {
-        let probe = run_misrouting_probe(execution).await;
+        let probe = run_misrouting_probe_with_tls(execution, &tls_ctx).await;
         let drain_s = execution["load"]["drain_timeout_seconds"]
             .as_u64()
             .unwrap_or(30);
@@ -5190,7 +5271,7 @@ pub async fn run_execution(
         }
     }
     if is_l3 {
-        let late = run_late_callback_probe(execution).await;
+        let late = run_late_callback_probe_with_tls(execution, &tls_ctx).await;
         l3_chain = json!({
             "services": execution["chain"]["services"],
             "environment_diffs": execution["chain"].get("environment_diffs").cloned().unwrap_or_else(|| json!([])),
@@ -6030,7 +6111,7 @@ pub async fn run_execution(
 
     // L3 trace collection (after drain, before cleanup!)
     if is_l3 {
-        let collected = collect_chain_traces(execution, run_id).await;
+        let collected = collect_chain_traces_with_tls(execution, run_id, &tls_ctx).await;
         let mut tc = collected.clone();
         if let Some(m) = tc.as_object_mut() {
             m.remove("traces");
@@ -6051,8 +6132,9 @@ pub async fn run_execution(
             "drain_timeout_seconds": drain_secs,
             "drained_cleanly": drained_cleanly && term_tot >= sub_ok,
         });
-        l2_lifecycle["cleanup"] = run_cleanup(execution, run_id).await;
-        l2_lifecycle["residue_check"] = run_residue_check(execution, run_id).await;
+        l2_lifecycle["cleanup"] = run_cleanup_with_tls(execution, run_id, &tls_ctx).await;
+        l2_lifecycle["residue_check"] =
+            run_residue_check_with_tls(execution, run_id, &tls_ctx).await;
         descriptor["l2_lifecycle"] = l2_lifecycle;
     }
 

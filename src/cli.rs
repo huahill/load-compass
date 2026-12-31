@@ -1378,11 +1378,7 @@ fn cmd_run(args: RunCmdArgs, show_progress: bool, quiet: bool) -> u8 {
         args.shard,
     ) {
         Ok(v) => v,
-        Err(_) => {
-            return cli_err(
-                "invalid execution plan; only reviewed ready plans and loopback (or explicitly authorized non-prod) origins are allowed",
-            );
-        }
+        Err(e) => return cli_err(&e.to_string()),
     };
     if let Some(shard) = args.shard {
         if execution["load"]["warmup"].as_bool().unwrap_or(false) {
@@ -1805,11 +1801,7 @@ fn cmd_diagnose(args: DiagnoseCmdArgs, lang: Lang) -> u8 {
     };
     let result = match diagnose_run_with_options(&args.execution, &opts) {
         Ok(v) => v,
-        Err(_) => {
-            return cli_err(
-                "invalid diagnosis inputs or mismatched targets; check sanitized local JSON files",
-            );
-        }
+        Err(e) => return cli_err(&e.to_string()),
     };
     let md = format!("{}\n", diagnosis_markdown_lang(&result, lang));
     if let Err(m) = create_out_dir(&out)

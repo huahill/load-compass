@@ -191,27 +191,46 @@ where
     };
     let mut matches: BTreeSet<String> = BTreeSet::new();
     let mut non_headless: BTreeSet<String> = BTreeSet::new();
+    let mut named_matches: BTreeSet<String> = BTreeSet::new();
+    let mut named_non_headless: BTreeSet<String> = BTreeSet::new();
+    let mut port_9090_services: BTreeSet<String> = BTreeSet::new();
     for svc in services {
         let meta = &svc["metadata"];
         let spec = &svc["spec"];
         let name = identifier(meta["name"].as_str().unwrap_or(""))?;
         let labels = meta.get("labels").and_then(|v| v.as_object());
+        let selector = spec.get("selector").and_then(|v| v.as_object());
         if meta["namespace"].as_str() != Some(ns)
             || spec.get("type").and_then(|v| v.as_str()) == Some("ExternalName")
-            || spec
-                .get("selector")
-                .and_then(|v| v.as_object())
-                .map(|m| m.is_empty())
-                .unwrap_or(true)
+            || selector.map(|m| m.is_empty()).unwrap_or(true)
         {
             continue;
         }
+        let has_port_9090 = spec["ports"].as_array().into_iter().flatten().any(|port| {
+            port["port"].as_i64() == Some(9090)
+                && port
+                    .get("protocol")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("TCP")
+                    == "TCP"
+        });
+        if !has_port_9090 {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let is_headless = spec.get("clusterIP").and_then(|v| v.as_str()) == Some("None")
+            || lower.ends_with("-operated")
+            || lower.ends_with("-headless");
         if let Some(want) = &args.prom_service {
             if &name != want {
                 continue;
             }
+            matches.insert(name.clone());
+            if !is_headless {
+                non_headless.insert(name.clone());
+            }
         } else {
-            let lower = name.to_ascii_lowercase();
+            port_9090_services.insert(name.clone());
             if is_non_prometheus_server_service(&lower) {
                 continue;
             }
@@ -219,42 +238,64 @@ where
                 .and_then(|l| l.get("app.kubernetes.io/name"))
                 .and_then(|v| v.as_str());
             let app = labels.and_then(|l| l.get("app")).and_then(|v| v.as_str());
-            if app_k8s != Some("prometheus")
-                && !matches!(
+            let sel_app = selector.and_then(|s| s.get("app")).and_then(|v| v.as_str());
+            let label_matched = app_k8s == Some("prometheus")
+                || matches!(
                     app,
-                    Some("prometheus") | Some("kube-prometheus-stack-prometheus")
+                    Some("prometheus")
+                        | Some("prometheus-server")
+                        | Some("kube-prometheus-stack-prometheus")
                 )
-            {
-                continue;
-            }
-        }
-        let is_headless = spec.get("clusterIP").and_then(|v| v.as_str()) == Some("None")
-            || name.to_ascii_lowercase().ends_with("-operated")
-            || name.to_ascii_lowercase().ends_with("-headless");
-        for port in spec["ports"].as_array().into_iter().flatten() {
-            if port["port"].as_i64() == Some(9090)
-                && port
-                    .get("protocol")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("TCP")
-                    == "TCP"
-            {
+                || matches!(
+                    sel_app,
+                    Some("prometheus")
+                        | Some("prometheus-server")
+                        | Some("kube-prometheus-stack-prometheus")
+                );
+            if label_matched {
                 matches.insert(name.clone());
                 if !is_headless {
                     non_headless.insert(name.clone());
                 }
+            } else if lower.contains("prometheus") {
+                named_matches.insert(name.clone());
+                if !is_headless {
+                    named_non_headless.insert(name.clone());
+                }
             }
         }
     }
-    let resolved = if args.prom_service.is_none() && matches.len() > 1 && non_headless.len() == 1 {
-        non_headless
-    } else {
-        matches
+    let pick_unique = |all: BTreeSet<String>, nh: BTreeSet<String>| -> BTreeSet<String> {
+        if args.prom_service.is_none() && all.len() > 1 && nh.len() == 1 {
+            nh
+        } else {
+            all
+        }
     };
-    require(
-        resolved.len() == 1,
-        "unable to uniquely identify Prometheus HTTP 9090 service; check --prom-namespace and --prom-service",
-    )?;
+    let resolved = {
+        let primary = pick_unique(matches, non_headless);
+        if primary.is_empty() && args.prom_service.is_none() {
+            pick_unique(named_matches, named_non_headless)
+        } else {
+            primary
+        }
+    };
+    if resolved.len() != 1 {
+        let msg = if resolved.len() > 1 {
+            format!(
+                "unable to uniquely identify Prometheus HTTP 9090 service (candidates: {}); pass --prom-service <name>",
+                resolved.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        } else if !port_9090_services.is_empty() {
+            format!(
+                "unable to uniquely identify Prometheus HTTP 9090 service (port 9090 services in namespace: {}); pass --prom-service <name>",
+                port_9090_services.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        } else {
+            "unable to uniquely identify Prometheus HTTP 9090 service; check --prom-namespace and --prom-service".to_string()
+        };
+        return Err(InputError(msg));
+    }
     let chosen = resolved.into_iter().next().unwrap();
     Ok(format!("{path}/http:{chosen}:9090/proxy/api/v1"))
 }
@@ -1557,5 +1598,100 @@ mod tests {
             step,
         );
         assert!(empty_out.is_null());
+    }
+
+    #[test]
+    fn discover_proxy_base_supports_unlabeled_prometheus_server_and_lists_candidates() {
+        use std::path::PathBuf;
+
+        let base_args = CollectArgs {
+            kubeconfig: PathBuf::from("dummy.kubeconfig"),
+            context: None,
+            environment: "staging".into(),
+            namespace: "app-ns".into(),
+            deployment: Some("api".into()),
+            container: Some("api".into()),
+            days: None,
+            minutes: Some(5),
+            step_seconds: Some(10),
+            diagnostics: false,
+            prom_namespace: Some("monitoring".into()),
+            prom_service: None,
+            cluster: None,
+            service: None,
+            qps_counter: None,
+            backlog_gauge: None,
+            signal_profiles: Vec::new(),
+        };
+
+        // 1. Unlabeled Service named `prometheus-server` with matching selector is discovered
+        let svcs_unlabeled = json!({
+            "items": [{
+                "metadata": { "name": "prometheus-server", "namespace": "monitoring" },
+                "spec": {
+                    "selector": { "app": "prometheus-server" },
+                    "ports": [{ "port": 9090, "protocol": "TCP" }]
+                }
+            }]
+        });
+        let url = discover_proxy_base(&base_args, &|_, _, _| Ok(svcs_unlabeled.clone())).unwrap();
+        assert_eq!(
+            url,
+            "/api/v1/namespaces/monitoring/services/http:prometheus-server:9090/proxy/api/v1"
+        );
+
+        // 2. Unlabeled Service whose name contains `prometheus` (name fallback) is discovered
+        let svcs_name_fallback = json!({
+            "items": [{
+                "metadata": { "name": "lab-prometheus", "namespace": "monitoring" },
+                "spec": {
+                    "selector": { "component": "tsdb" },
+                    "ports": [{ "port": 9090, "protocol": "TCP" }]
+                }
+            }]
+        });
+        let url =
+            discover_proxy_base(&base_args, &|_, _, _| Ok(svcs_name_fallback.clone())).unwrap();
+        assert_eq!(
+            url,
+            "/api/v1/namespaces/monitoring/services/http:lab-prometheus:9090/proxy/api/v1"
+        );
+
+        // 3. Non-prometheus port-9090 service lists candidate name in error message
+        let svcs_other = json!({
+            "items": [{
+                "metadata": { "name": "custom-metrics", "namespace": "monitoring" },
+                "spec": {
+                    "selector": { "app": "custom-metrics" },
+                    "ports": [{ "port": 9090, "protocol": "TCP" }]
+                }
+            }]
+        });
+        let err = discover_proxy_base(&base_args, &|_, _, _| Ok(svcs_other.clone())).unwrap_err();
+        assert!(
+            err.0.contains("custom-metrics") && err.0.contains("--prom-service"),
+            "unexpected error: {}",
+            err.0
+        );
+
+        // 4. Multiple matching Prometheus services list candidates in error message
+        let svcs_multi = json!({
+            "items": [
+                {
+                    "metadata": { "name": "prom-a", "namespace": "monitoring", "labels": { "app": "prometheus" } },
+                    "spec": { "selector": { "app": "prometheus" }, "ports": [{ "port": 9090 }] }
+                },
+                {
+                    "metadata": { "name": "prom-b", "namespace": "monitoring", "labels": { "app": "prometheus" } },
+                    "spec": { "selector": { "app": "prometheus" }, "ports": [{ "port": 9090 }] }
+                }
+            ]
+        });
+        let err = discover_proxy_base(&base_args, &|_, _, _| Ok(svcs_multi.clone())).unwrap_err();
+        assert!(
+            err.0.contains("prom-a") && err.0.contains("prom-b"),
+            "unexpected error: {}",
+            err.0
+        );
     }
 }

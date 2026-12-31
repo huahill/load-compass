@@ -8011,3 +8011,310 @@ fn websocket_native_rustls_wss_rtt_assertions_and_quick_probe_e2e() {
 
     let _ = shutdown_tx.send(());
 }
+
+#[test]
+fn cli_run_and_diagnose_surface_exact_sanitized_validation_reasons() {
+    use std::process::Command;
+
+    let tmp = TempDir::new("cli-error-details");
+    let bin = env!("CARGO_BIN_EXE_lc");
+
+    // 1. `lc run` surfaces exact remote cap field & limit when exceeded (max_concurrency 60 > 50)
+    let spec_path = tmp.path().join("remote-cap-spec.json");
+    write_json_file(
+        &spec_path,
+        &json!({
+            "schema": 1,
+            "target": {"service": "catalog", "environment": "staging", "revision": "rev-1"},
+            "load": {
+                "iterations_per_second": 20,
+                "duration_seconds": 30,
+                "max_total_requests": 1000,
+                "max_concurrency": 60,
+                "retries": 0,
+                "redirects": 0
+            },
+            "scenarios": [{
+                "name": "browse",
+                "steps": [{
+                    "name": "list",
+                    "method": "GET",
+                    "path": "/api/items",
+                    "effect": "read",
+                    "assertions": [
+                        {"kind": "status", "equals": 200},
+                        {"kind": "body_contains", "equals": "ok"}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let plan_dir = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+
+    let run_out = Command::new(bin)
+        .args([
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "browse",
+            "--base-url",
+            "https://staging.example.test",
+            "--allow-remote-host",
+            "staging.example.test",
+            "--max-error-rate",
+            "0.05",
+            "--max-stale-seconds",
+            "10",
+            "--out",
+            tmp.path().join("run-cap").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(run_out.status.code(), Some(2));
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_stderr.contains("max_concurrency (60 > 50)"),
+        "expected exact remote cap reason in stderr, got: {run_stderr}"
+    );
+
+    // 2. `lc diagnose` surfaces exact revision mismatch between execution and prometheus-live deployment.revision
+    let exec_path = tmp.path().join("execution.json");
+    write_json_file(
+        &exec_path,
+        &json!({
+            "schema": 1,
+            "level": "L1",
+            "run_id": "run-rev-mismatch",
+            "status": "passed",
+            "target": {"service": "catalog", "environment": "staging", "revision": "rev-1"},
+            "scenario": "browse",
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "finished_at": "2026-01-01T00:00:30+00:00",
+            "load": {
+                "iterations_per_second": 10,
+                "duration_seconds": 30,
+                "iterations": 300,
+                "max_total_requests": 500,
+                "max_concurrency": 10,
+                "request_count": 300,
+                "requests_per_iteration": 1,
+                "retries": 0,
+                "redirects": 0
+            },
+            "summary": {
+                "planned_rps": 10.0,
+                "actual_rps": 10.0,
+                "steady_rps": 10.0,
+                "actual_requests": 300,
+                "actual_iterations": 300,
+                "dropped_iterations": 0,
+                "http_failed_requests": 0,
+                "http_success_rate": 1.0,
+                "business_failed_requests": 0,
+                "business_request_success_rate": 1.0,
+                "business_failed_iterations": 0,
+                "business_iteration_success_rate": 1.0,
+                "vu_peak": 1,
+                "latency_ms": {"p50": 5.0, "p95": 10.0, "p99": 12.0, "max": 15.0, "observed": 300}
+            }
+        }),
+    );
+    let svc_path = tmp.path().join("summary.json");
+    write_json_file(
+        &svc_path,
+        &json!({
+            "schema": 1,
+            "level": "L0",
+            "source": "prometheus-live",
+            "target": {"service": "catalog", "environment": "staging", "revision": "history"},
+            "deployment": {"revision": "1", "desired": 1, "ready": 1, "available": 1},
+            "replicas": [{"id": "P01"}],
+            "service": {}
+        }),
+    );
+
+    let diag_out = Command::new(bin)
+        .args([
+            "diagnose",
+            "--execution",
+            exec_path.to_str().unwrap(),
+            "--service",
+            svc_path.to_str().unwrap(),
+            "--out",
+            tmp.path().join("diag-rev").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diag_out.status.code(), Some(2));
+    let diag_stderr = String::from_utf8_lossy(&diag_out.stderr);
+    assert!(
+        diag_stderr.contains("deployment.revision=\"1\"")
+            && diag_stderr.contains("execution target revision (\"rev-1\")"),
+        "expected exact revision mismatch in stderr, got: {diag_stderr}"
+    );
+}
+
+#[test]
+fn l2_lifecycle_probes_cleanup_and_residue_respect_custom_ca_cert() {
+    use http_body_util::Full;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new("l2-custom-ca");
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    let ca_cert_path = tmp.path().join("l2-ca.pem");
+    fs::write(&ca_cert_path, certified.cert.pem()).unwrap();
+    let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+    let key_der =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (port, shutdown_tx) = rt.block_on(async move {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    Ok((stream, _)) = listener.accept() => {
+                        let acc = acceptor.clone();
+                        tokio::spawn(async move {
+                            let Ok(tls_stream) = acc.accept(stream).await else { return };
+                            let io = hyper_util::rt::TokioIo::new(tls_stream);
+                            let svc = hyper::service::service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                                let method = req.method().as_str().to_string();
+                                let path = req.uri().path().to_string();
+                                let has_marker = req.headers().contains_key("x-loadcompass-run");
+                                let (status, body) = match (method.as_str(), path.as_str()) {
+                                    ("POST", "/items") if !has_marker => (403_u16, r#"{"error":"forbidden"}"#),
+                                    ("POST", "/items") => (201_u16, r#"{"id":"it-1","ok":true}"#),
+                                    ("DELETE", p) if p.starts_with("/items/runs/") => (200_u16, r#"{"deleted":1}"#),
+                                    ("GET", p) if p.ends_with("/count") => (200_u16, r#"{"remaining":0}"#),
+                                    _ => (404_u16, r#"{"error":"not_found"}"#),
+                                };
+                                Ok::<_, Infallible>(
+                                    hyper::Response::builder()
+                                        .status(status)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(bytes::Bytes::from_static(body.as_bytes())))
+                                        .unwrap(),
+                                )
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+        (port, tx)
+    });
+
+    let spec = tmp.path().join("l2-ca-spec.json");
+    write_json_file(
+        &spec,
+        &json!({
+            "schema": 1,
+            "level": "L2",
+            "target": {"service": "items-api", "environment": "lab", "revision": "v1"},
+            "load": {"iterations_per_second": 3, "duration_seconds": 1, "max_total_requests": 20, "max_concurrency": 4, "drain_timeout_seconds": 5},
+            "isolation": {
+                "marker_header": "X-LoadCompass-Run",
+                "dependencies": {
+                    "credentials": "isolated",
+                    "database": "isolated",
+                    "cache": "isolated",
+                    "queue": "isolated",
+                    "scheduler": "blocked",
+                    "external_calls": "mock"
+                },
+                "misrouting_probe": {"method": "POST", "path": "/items", "body": {"probe": true}, "expect_status": [403]},
+                "cleanup": {"method": "DELETE", "path": "/items/runs/{{run_id}}", "expect_status": [200]},
+                "residue_check": {"method": "GET", "path": "/items/runs/{{run_id}}/count", "expect_status": 200, "expect_zero_path": "$.remaining"}
+            },
+            "scenarios": [{
+                "name": "write-items",
+                "steps": [{
+                    "name": "create",
+                    "method": "POST",
+                    "path": "/items",
+                    "effect": "write",
+                    "body": {"seq": "{{iter}}"},
+                    "assertions": [
+                        {"kind": "status", "equals": 201},
+                        {"kind": "json_value", "path": "$.ok", "equals": true}
+                    ]
+                }]
+            }]
+        }),
+    );
+    let plan_dir = tmp.path().join("plan");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "plan",
+            "--spec",
+            spec.to_str().unwrap(),
+            "--out",
+            plan_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let run_dir = tmp.path().join("run");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "-q",
+            "run",
+            "--plan",
+            plan_dir.join("plan.json").to_str().unwrap(),
+            "--scenario",
+            "write-items",
+            "--base-url",
+            &format!("https://127.0.0.1:{port}"),
+            "--ca-cert",
+            ca_cert_path.to_str().unwrap(),
+            "--out",
+            run_dir.to_str().unwrap(),
+        ]),
+        0
+    );
+    let exec = read_json_file(&run_dir.join("execution.json"));
+    assert_eq!(exec["status"], "passed");
+    assert_eq!(exec["l2_lifecycle"]["misrouting_probe"]["passed"], true);
+    assert_eq!(exec["l2_lifecycle"]["cleanup"]["passed"], true);
+    assert_eq!(exec["l2_lifecycle"]["residue_check"]["passed"], true);
+    assert_eq!(exec["l2_lifecycle"]["residue_check"]["remaining"], 0);
+
+    let _ = shutdown_tx.send(());
+}

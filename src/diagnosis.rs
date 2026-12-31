@@ -751,7 +751,13 @@ fn validate_service(path: &Path, expected_target: Option<&Value>) -> Result<Valu
     let target = validate_target(raw.get("target"), "service")?;
     if let Some(exp) = expected_target {
         if target["service"] != exp["service"] || target["environment"] != exp["environment"] {
-            return fail("service observation target does not match execution target");
+            return fail(format!(
+                "service observation target ({}/{}) does not match execution target ({}/{})",
+                target["service"].as_str().unwrap_or(""),
+                target["environment"].as_str().unwrap_or(""),
+                exp["service"].as_str().unwrap_or(""),
+                exp["environment"].as_str().unwrap_or("")
+            ));
         }
         if target["revision"] != exp["revision"] {
             let live_history_match = raw.get("source").and_then(|v| v.as_str())
@@ -759,7 +765,20 @@ fn validate_service(path: &Path, expected_target: Option<&Value>) -> Result<Valu
                 && target["revision"].as_str() == Some("history")
                 && raw.get("deployment").and_then(|d| d.get("revision")) == Some(&exp["revision"]);
             if !live_history_match {
-                return fail("service observation revision does not match execution target");
+                let obs_rev = target["revision"].as_str().unwrap_or("");
+                let exp_rev = exp["revision"].as_str().unwrap_or("");
+                let dep_rev = raw
+                    .get("deployment")
+                    .and_then(|d| d.get("revision"))
+                    .and_then(|v| v.as_str());
+                return match dep_rev {
+                    Some(dr) if obs_rev == "history" => fail(format!(
+                        "service observation revision (\"{obs_rev}\", deployment.revision=\"{dr}\") does not match execution target revision (\"{exp_rev}\")"
+                    )),
+                    _ => fail(format!(
+                        "service observation revision (\"{obs_rev}\") does not match execution target revision (\"{exp_rev}\")"
+                    )),
+                };
             }
         }
     }
@@ -3435,6 +3454,7 @@ pub fn diagnose_run_with_options(
         if total_tr > 0
             && (retry_ratio > 0.50 || (retry_ratio > 0.20 && (hop_to > 0 || hop_bp > 0)))
         {
+            let mut seen_svcs: HashSet<String> = HashSet::new();
             let affected_svcs: Vec<String> = ca["hops"]
                 .as_array()
                 .map(|rows| {
@@ -3445,6 +3465,7 @@ pub fn diagnose_run_with_options(
                                 || r["error_count"].as_i64().unwrap_or(0) > 0
                         })
                         .filter_map(|r| r["service"].as_str().map(String::from))
+                        .filter(|s| seen_svcs.insert(s.clone()))
                         .collect()
                 })
                 .unwrap_or_default();
