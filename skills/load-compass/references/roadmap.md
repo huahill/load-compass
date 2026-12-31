@@ -9,11 +9,12 @@
 
 当前已实现 L0–L3 全路线离线与受控执行能力。默认仅允许本机回环执行；面向非生产远程测试目标必须显式授权并开启停测保护。完成观测、计划审查、诊断或回归对比不会自动发起压测。L2/L3 优先在隔离环境验证，不要求生产发压。
 
-## 后续复用
+## 架构复用与核心能力
 
-- 复用 Kubernetes Metrics API 与 Prometheus 已有指标。KRR 可以作为历史配额分析参考，建议要结合限流和业务表现核对。
-- L1–L3 内置纯 Rust 原生异步发压引擎（`tokio` + `hyper` + `native-tls`），将离线计划审查与可发请求的验证步骤分离，并在同一进程内统一实现微秒级阶段计时、实时停测守卫与安全探针。
+- 复用 Kubernetes Metrics API 与 Prometheus 已有指标（同时支持裸机/虚拟机/Docker 直连 `--telemetry-url` 与外部声明式 `--signal-profile` JSON），覆盖多语言运行时、数据库、缓存、消息队列与网关信号。
+- L1–L3 内置纯 Rust 原生异步发压引擎（`tokio` + `hyper` + `quinn`/`h3` + `tokio-tungstenite` + 统一纯 Rust `rustls`，零 Python、零外部 `k6`、零 C OpenSSL），原生支持 HTTP/1.1、HTTP/2、HTTP/3、gRPC、SSE（含 TTFT）与 WebSocket（`ws://`/`wss://`），并集成自动稳态收敛预热（`--warmup`）、无状态分片发压与 HDR 离线归并（`--shard i/N` + `lc merge`）、脱敏 `error_breakdown`、微秒级阶段计时、实时停测守卫与安全探针。
 - L2 复用成熟的 HTTP 模拟工具。记录依赖类型、响应分布、失败比例和数据回收结果。
-- L3 复用可观测性基础设施，分别统计任务提交、成功完成、积压、端到端耗时和停测后排空时间。运行编号用于关联证据，不能充当访问凭证。
+- L3 复用可观测性基础设施（Tempo / Jaeger / Zipkin / Pyroscope），分别统计任务提交、成功完成、积压、逐跳耗时、重试风暴、端到端耗时和停测后排空时间。运行编号用于关联证据，不能充当访问凭证。
+- 提供严格只读/离线的原生 stdio JSON-RPC 2.0 MCP Server（`lc mcp`），不暴露远程发压与集群变更。
 
 每一阶段都保留独立结果。版本、环境、采样步长、流量构成或依赖变化时，先说明差异，再解释对比结果。

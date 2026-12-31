@@ -12,15 +12,18 @@
 | --- | --- | --- |
 | `lc demo --out <目录>` | 渲染合成 L0 基线 HTML + JSON | `0` 成功，`2` 参数/目录错误 |
 | `lc observe --config <配置> --data <目录> --out <目录>` | 离线分析脱敏 K8s/Prometheus 导出 | `0` 成功，`2` 输入错误 |
-| `lc collect --kubeconfig <文件> ... --out <目录>` | 在线只读采集 K8s 快照或 Prometheus 历史 | `0` 成功，`2` 权限/参数错误 |
+| `lc collect (--kubeconfig <文件> \| --telemetry-url <URL>) ... --out <目录>` | 在线只读采集 K8s 快照或 Prometheus 历史（支持 `--signal-profile <JSON>` 自定义中间件/运行时/网关信号） | `0` 成功，`2` 权限/参数错误 |
 | `lc plan --spec <JSON> --out <目录>` | 离线安全审查 L1 / L2 / L3 计划（零请求） | `0` ready/review，`3` blocked，`2` 无效输入 |
-| `lc quick --url <URL> [--rate <rps>] [--duration <秒>] [--out <目录>]` | 零配置只读快速探测（仅允许 `GET`/`HEAD`，省略 `--out` 直接终端输出汇总；指定 `--out` 则落盘标准 `plan.json` / `execution.json` / `metrics.json`） | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
-| `lc run --plan <plan.json> --scenario <名称> --base-url <origin> --out <目录>` | 经内置 Rust 原生异步引擎执行 `ready` 计划（支持单流 `steps`、并发混合 `workloads`、多阶段状态传递 `phases` 与终端实时进度刷新，`-q/--quiet` 可静默） | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
-| `lc discover --plan <plan.json> --scenario <名称> --base-url <origin> --rates <r1,r2,...> --out <目录>` | 带客户端守卫与宿主机/Pod 实时反压护栏的阶梯摸顶压测，自动标记甜蜜点与饱和拐点 | `0` 成功，`2` 输入无效 |
+| `lc quick <URL> [-r <rps>] [-d <秒>] [-p <协议>] [--warmup] [-o <目录>]` | 一行命令零配置只读快测（仅允许 `GET`/`HEAD`；省略 `-o/--out` 直接终端输出结构化卡片，指定则落盘 `plan.json` / `execution.json` / `metrics.json`） | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
+| `lc run --plan <plan.json> --scenario <名称> --base-url <origin> [--shard i/N] [--warmup] --out <目录>` | 经内置 Rust 原生异步引擎执行 `ready` 计划（支持 `http1`/`http2`/`http3`/`grpc`/`sse`/`websocket`、单流 `steps`、并发 `workloads`、状态化 `phases` 与实时进度，`-q` 可静默） | `0` 通过，`5` 守卫主动停测，`4` 失败/超时，`2` 输入无效 |
+| `lc merge --input <分片目录>... --out <目录>` | 离线归并完整 `1..=N` 无状态分片产物（HDR 延迟直方图、四层账本、`error_breakdown` 与最大发压机负载） | `0` 通过，`5` 停测，`4` 失败，`2` 输入无效 |
+| `lc discover --plan <plan.json> --scenario <名称> --base-url <origin> --rates <r1,r2,...> --out <目录>` | 带客户端守卫与宿主机/Pod 实时反压护栏（`--telemetry-url` 或 `--kubeconfig`）的阶梯摸顶压测，自动标记甜蜜点与饱和拐点 | `0` 成功，`2` 输入无效 |
 | `lc traces --execution <exec.json> (--kubeconfig <文件> --trace-namespace <ns> --trace-service <svc> \| --backend-url <url>) --out <目录>` | 只读拉取 Grafana Tempo / Jaeger / Zipkin 慢请求链路并聚合内部 Span | `0` 成功，`2` 权限/参数错误 |
-| `lc diagnose --execution <exec.json> [--service <sum.json>] [--dependencies <deps.json>] [--criteria <crit.json>] [--traces <traces.json>] --out <目录>` | 纯离线对齐时间窗、六层排障、内部 Span 瓶颈归因与容量下界 | `0` verified_lower_bound，`3` 未达标/失真/证据不足，`2` 无效输入 |
+| `lc profile (--input <文件> \| --backend-url <URL> \| --kubeconfig <文件> ...) --out <目录>` | 解析离线 Pyroscope / `pprof -top` / 折叠栈火焰图或只读查询 Pyroscope 历史 CPU 热点 | `0` 成功，`2` 权限/参数错误 |
+| `lc diagnose --execution <exec.json> [--service <sum.json>] [--dep-service <规格>] [--dependencies <deps.json>] [--criteria <crit.json>] [--traces <traces.json>] [--profile <prof.json>] --out <目录>` | 纯离线对齐时间窗、六层排障、内部 Span 与 CPU 热点归因、冷启动提示与容量下界 | `0` verified_lower_bound，`3` 未达标/失真/证据不足，`2` 无效输入 |
 | `lc report (--diagnosis <diag.json> [--metrics <metrics.json>] \| --discovery <discovery.json>) --out <目录>` | 渲染零 JS 单文件离线 HTML 诊断报告或阶梯容量曲线与资源核定报告 | `0` 成功，`2` 无效输入 |
-| `lc compare --baseline <基线> --candidate <候选> [选项] --out <目录>` | 六维可比性前置门禁与跨运行回归判定 | `0` no_regression，`3` 退化或不可比，`2` 无效输入 |
+| `lc compare --baseline <基线> --candidate <候选> [--mode regression\|scaling] --out <目录>` | 六维可比性前置门禁、回归判定与 `1 -> 2 -> N` 多副本扩展线性度审计 | `0` no_regression/scaling_linear，`3` 退化/亚线性/不可比，`2` 无效输入 |
+| `lc mcp` | 严格只读/离线的 stdio JSON-RPC 2.0 MCP Server（向 Agent 暴露 `lc_demo`/`lc_observe`/`lc_plan`/`lc_diagnose`/`lc_report`/`lc_compare`/`lc_profile`） | `0` 成功，`2` 错误 |
 
 > **输出语言（`--lang`）**：报告与诊断语言默认自动跟随操作系统与终端区域设置（中文环境默认输出简体中文，其余环境输出英文）。可随时通过 `--lang en|zh`（最高优先级）或环境变量 `LC_LANG=en|zh` 显式覆盖（完整优先级：`--lang` > `LC_LANG` > `LC_ALL` / `LC_MESSAGES` / `LANGUAGE` / `LANG` > 系统语言 > `en`）。
 
@@ -68,21 +71,19 @@ lc collect \
 
 ### 零配置只读快速探测（`lc quick`）
 
-无需手写 `spec.json`，一条命令即可对单个只读接口发起受护栏保护的快速压测：
+无需手写 `spec.json` 或先建目录，一条命令即可对单个只读接口发起受护栏保护的快速压测并直接在终端输出卡片：
 
 ```sh
+# 直接在终端输出结构化汇总卡片（支持位置参数 <URL> 或 --url <URL>）
+lc quick http://127.0.0.1:8080/api/items?page=1 -r 20 -d 10 --expect-contains '"items"'
+
+# 可选：传入 -o/--out 落盘标准产物，继续衔接 lc diagnose 与 lc report
 out=$(mktemp -d)
-lc quick \
-  --url http://127.0.0.1:8080/api/items?page=1 \
-  --rate 20 \
-  --duration 10 \
-  --expect-status 200 \
-  --expect-contains '"items"' \
-  --out "$out/quick"
+lc quick http://127.0.0.1:8080/api/items?page=1 -r 20 -d 10 --warmup -o "$out/quick"
 ```
 
-- **内置安全护栏**：`lc quick` 严格仅允许 `GET`/`HEAD`（拒绝任何写方法），支持 `--protocol http1|http2|http3|sse|websocket`（`http3` 强制要求 `https://`）、`--warmup`（自动稳态收敛预热，不计入正式稳态统计）与可选 `--ca-cert <PEM>`（向纯 Rust `rustls` 追加内部非生产 CA 证书，绝不跳过证书校验），默认开启 `--max-error-rate 0.05` 与 `--max-stale-seconds 10` 自动停测；默认仅允许本机回环，访问非生产远程目标必须显式指定 `--allow-remote-host` 与非生产 `--environment`，并支持通过 `--header-from-env HEADER=LC_ENV_VAR` 传入运行时鉴权头（零凭据落盘）。
-- **无缝衔接诊断报告**：自动输出标准的 `plan.json`、`execution.json`、`metrics.json` 与 W3C `slow_traces`，可直接交给 `lc diagnose`、`lc traces` 与 `lc report`。支持 `--expect-json-path <$.path> --expect-json-type <type>` 或 `--expect-contains <文本>` 业务断言（`GET` 默认校验响应体非空）。
+- **内置安全护栏**：`lc quick` 严格仅允许 `GET`/`HEAD`（拒绝任何写方法），支持 `-p/--protocol http1|http2|http3|sse|websocket`（`http3` 强制要求 `https://`）、`--warmup`（自动稳态收敛预热，不计入正式稳态统计）与可选 `--ca-cert <PEM>`（向纯 Rust `rustls` 追加内部非生产 CA 证书，绝不跳过证书校验），默认开启 `--max-error-rate 0.05` 与 `--max-stale-seconds 10` 自动停测；默认仅允许本机回环，访问非生产远程目标必须显式指定 `--allow-remote-host` 与非生产 `--environment`，并支持通过 `--header-from-env HEADER=LC_ENV_VAR` 传入运行时鉴权头（零凭据落盘）。
+- **终端即看或无缝衔接诊断报告**：省略 `-o/--out` 时直接打印中英文终端卡片且零文件落盘；指定 `-o/--out <目录>` 时输出标准的 `plan.json`、`execution.json`、`metrics.json` 与 W3C `slow_traces`，可直接交给 `lc diagnose`、`lc traces` 与 `lc report`。支持 `--expect-json-path <$.path> --expect-json-type <type>` 或 `--expect-contains <文本>` 业务断言。
 
 ### 运行时认证头（`headers_from_env`，零凭据落盘）
 

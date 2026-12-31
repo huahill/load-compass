@@ -71,39 +71,47 @@ cargo binstall load-compass
 docker run --rm ghcr.io/huahill/load-compass:latest --help
 ```
 
-### 2. 30 秒零配置只读快测（`lc quick`）
+### 2. 一行命令零配置快测（`lc quick`）
 
-想先对本机或授权非生产测试环境的单个接口（物理机、虚拟机、Docker 或 K8s 均可）做一次快速压测、不想一开始就手写 `spec.json`，直接使用 `lc quick`：严格限定只读 `GET`/`HEAD`、内置错误率/停滞守卫与终端实时进度，并产出标准 `plan.json`、`execution.json` 和 `metrics.json`：
+无需手写 `spec.json`，也无需先建输出目录，一行命令即可对本机接口（物理机、虚拟机、Docker 或 K8s 均可）发起受护栏保护的只读压测，并在终端直接输出结构化结果卡片：
+
+```sh
+# 1）最快 1 行直接测（默认 10 req/s × 10s，零配置文件、零文件落盘）
+lc quick http://127.0.0.1:8080/health
+
+# 2）按需调整速率 / 时长 / 自动预热 / 协议（http1|http2|http3|sse|websocket）与业务断言
+lc quick http://127.0.0.1:8080/api/items?page=1 -r 20 -d 10 --warmup \
+  --expect-json-path '$.items' --expect-json-type array
+```
+
+```text
+LoadCompass 快速探测 · 通过  [HTTP/1.1]
+────────────────────────────────────────────────────────────────
+  目标        GET http://127.0.0.1:8080/health
+  吞吐        100 次请求 · 耗时 10.0s · 10.0 req/s · 并发峰值 1
+  结果        业务通过 100.0% (100/100) · HTTP 失败 0.00% (0)
+  延迟        P50 1.8ms · P95 4.2ms · P99 5.1ms · 最大 6.3ms
+  阶段 P95    建连 0.4ms · TLS 0.0ms · 等待(TTFB) 3.6ms · 接收 0.2ms
+────────────────────────────────────────────────────────────────
+```
+
+需要探测授权的非生产远程服务，或把产物落盘衔接离线诊断与 HTML 报告时，加上 `--allow-remote-host <主机名>` 和 `-o <目录>`：
 
 ```sh
 out=$(mktemp -d)
-
-# 1）本机服务快测（省略 --out 直接终端输出汇总；如需落盘接诊断/HTML 报告再加 --out "$out/quick"）
-lc quick \
-  --url http://127.0.0.1:8080/api/items?page=1 \
-  --rate 20 \
-  --duration 10 \
-  --expect-json-path '$.items' \
-  --expect-json-type array
-
-# 2）授权非生产远程服务快测 + LC_* 运行时鉴权头（零密钥落盘）
 export LC_AUTH_TOKEN="Bearer <ephemeral-token>"
-lc quick \
-  --url https://staging-api.example.internal/api/items \
+
+lc quick https://staging-api.example.internal/api/items \
   --allow-remote-host staging-api.example.internal \
   --environment staging \
   --header-from-env Authorization=LC_AUTH_TOKEN \
-  --expect-contains '"items"' \
-  --rate 20 \
-  --duration 15 \
-  --out "$out/quick-remote"
+  -r 20 -d 15 -o "$out/quick"
 
-# 3）测完直接衔接离线诊断与零 JS HTML 报告
 lc diagnose --execution "$out/quick/execution.json" --out "$out/diag"
 lc report --diagnosis "$out/diag/diagnosis.json" --metrics "$out/quick/metrics.json" --out "$out/report"
 ```
 
-> `lc quick` 支持 `--protocol http1|http2|http3|sse|websocket`、`--warmup`（自动收敛稳态预热）与可选 `--ca-cert <PEM>`（信任非生产内部 CA，绝不跳过校验），在 CI 脚本中可传入 `-q` / `--quiet` 关闭终端实时进度刷新。如需 gRPC、`POST` SSE 流式压测、加权混合、分片发压或 L2/L3 写入验证，可平滑过渡到 `lc plan` → `lc run` / `lc discover`。
+> 同时支持位置参数 `<URL>` 与 `--url <URL>`。可按需传入 `-p http1|http2|http3|sse|websocket`、`--warmup`（自动收敛稳态预热）、`--ca-cert <PEM>`（信任非生产内部 CA，绝不跳过校验）或 `-q` / `--quiet`（脚本静默模式）。如需 gRPC、`POST` SSE 流式压测、加权混合、分片发压或 L2/L3 写入验证，可平滑过渡到 `lc plan` → `lc run` / `lc discover`。
 
 ### 3. 离线演示与合成报告体验（零网络请求）
 

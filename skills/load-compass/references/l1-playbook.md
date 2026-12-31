@@ -1,6 +1,6 @@
 # LoadCompass · L0 & L1 标准化操作手册
 
-本手册给出**任何 Kubernetes + HTTP 服务**可直接套用的 L0 基线观测与 L1 多接口混合阶梯压测标准流程。所有命令使用合成占位符，严禁在仓库中保存真实域名、kubeconfig、Token 或在线输出。
+本手册给出**任意环境（裸机、虚拟机、Docker 或 Kubernetes）+ HTTP/HTTP2/HTTP3/gRPC/SSE/WebSocket 服务**可直接套用的 L0 基线观测与 L1 多接口混合阶梯压测标准流程（也可直接使用 `lc discover` 自动阶梯摸顶，或在单接口场景先用一行 `lc quick <URL>` 快速探测）。所有命令使用合成占位符，严禁在仓库中保存真实域名、kubeconfig、Token 或在线输出。
 
 ---
 

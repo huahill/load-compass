@@ -6,6 +6,14 @@ This file records notable changes to LoadCompass. It follows
 
 ## [Unreleased]
 
+### Changed
+
+- `lc quick` now accepts a positional `<URL>` argument (in addition to `--url <URL>`) and short flags `-r`/`--rate`, `-d`/`--duration`, `-c`/`--max-concurrency`, `-p`/`--protocol`, and `-o`/`--out` for true one-line terminal probes, and prints a structured EN/ZH summary card.
+
+### Fixed
+
+- Updated the GitHub Actions regression gate template (`examples/ci/github-actions-regression.yml`) from `LC_VERSION: "0.1.0"` to `"0.3.0"` so the verified `.tar.gz` release archive downloads cleanly, and synchronized stale references across `README`, `docs/`, `SECURITY.md`, and `skills/load-compass/`.
+
 ## [0.3.0] - 2026-12-30
 
 ### Changed

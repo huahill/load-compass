@@ -71,39 +71,47 @@ cargo binstall load-compass
 docker run --rm ghcr.io/huahill/load-compass:latest --help
 ```
 
-### 2. Quick Read-Only Probe in 30 Seconds (`lc quick`, Zero Config File)
+### 2. One-Line Quick Read-Only Probe (`lc quick`, Zero Config File)
 
-Need a fast read-only check on any local or authorized non-production HTTP endpoint (bare-metal, VM, Docker, or Kubernetes) without writing a `spec.json` first? `lc quick` enforces read-only `GET`/`HEAD`, built-in error/staleness stop guards, live terminal progress, and writes standard `plan.json`, `execution.json`, and `metrics.json` artifacts:
+Check any local (or authorized non-production) endpoint in one line with no `spec.json` and no `--out` directory required — `lc quick` enforces read-only `GET`/`HEAD`, built-in error/staleness stop guards, live terminal progress, and prints a structured summary card directly in the terminal:
+
+```sh
+# 1) Fastest 1-liner (defaults to 10 req/s × 10s, terminal-only card, zero files written)
+lc quick http://127.0.0.1:8080/health
+
+# 2) Tune rate / duration / auto-warmup / protocol (http1|http2|http3|sse|websocket) & assertions
+lc quick http://127.0.0.1:8080/api/items?page=1 -r 20 -d 10 --warmup \
+  --expect-json-path '$.items' --expect-json-type array
+```
+
+```text
+LoadCompass Quick · PASS  [HTTP/1.1]
+────────────────────────────────────────────────────────────────
+  Target      GET http://127.0.0.1:8080/health
+  Throughput  100 reqs in 10.0s (10.0 req/s · peak 1 VUs)
+  Result      Biz OK 100.0% (100/100) · HTTP Error 0.00% (0)
+  Latency     P50 1.8ms · P95 4.2ms · P99 5.1ms · Max 6.3ms
+  Phases P95  connect 0.4ms · tls 0.0ms · wait(TTFB) 3.6ms · recv 0.2ms
+────────────────────────────────────────────────────────────────
+```
+
+Need to probe an authorized non-production remote host or save artifacts for `lc diagnose` / `lc report`? Pass `--allow-remote-host <host>` and `-o <dir>`:
 
 ```sh
 out=$(mktemp -d)
-
-# 1) Localhost probe (terminal-only output — omit --out for instant results, or add --out "$out/quick" to save artifacts)
-lc quick \
-  --url http://127.0.0.1:8080/api/items?page=1 \
-  --rate 20 \
-  --duration 10 \
-  --expect-json-path '$.items' \
-  --expect-json-type array
-
-# 2) Authorized non-production remote probe with runtime LC_* auth header (zero secrets on disk)
 export LC_AUTH_TOKEN="Bearer <ephemeral-token>"
-lc quick \
-  --url https://staging-api.example.internal/api/items \
+
+lc quick https://staging-api.example.internal/api/items \
   --allow-remote-host staging-api.example.internal \
   --environment staging \
   --header-from-env Authorization=LC_AUTH_TOKEN \
-  --expect-contains '"items"' \
-  --rate 20 \
-  --duration 15 \
-  --out "$out/quick-remote"
+  -r 20 -d 15 -o "$out/quick"
 
-# 3) Pipe straight into offline diagnosis & zero-JS HTML report
 lc diagnose --execution "$out/quick/execution.json" --out "$out/diag"
 lc report --diagnosis "$out/diag/diagnosis.json" --metrics "$out/quick/metrics.json" --out "$out/report"
 ```
 
-> Pass `--protocol http1|http2|http3|sse|websocket`, `--warmup` (auto-converging steady-state warmup), and optional `--ca-cert <PEM>` on `lc quick`, or `-q` / `--quiet` to suppress live `stderr` progress output in CI scripts. Graduate to `lc plan` → `lc run` / `lc discover` when you need gRPC, `POST` SSE streaming, weighted mixes, sharding, or L2/L3 write verification.
+> Both positional `<URL>` and `--url <URL>` are supported. Pass `-p http1|http2|http3|sse|websocket`, `--warmup`, and optional `--ca-cert <PEM>` on `lc quick`, or `-q` / `--quiet` in CI scripts. Graduate to `lc plan` → `lc run` / `lc discover` when you need gRPC, `POST` SSE streaming, weighted mixes, sharding, or L2/L3 write verification.
 
 ### 3. Try Offline Demo & Synthetic Reports (Zero Network Access)
 

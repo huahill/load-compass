@@ -1,6 +1,6 @@
 # LoadCompass · 只读采集
 
-`collect` 是唯一访问集群的命令。请先确认用户授权的环境、命名空间和目标，使用可信的 kubectl 及 kubeconfig。Kubernetes 客户端可能执行 kubeconfig 中的认证插件。不要读取、复制、上传凭据或输出 kubectl 原始响应。以下是合成示例，每个输出目录必须尚不存在。
+`collect`（以及只读的 `traces`、`profile` 与 `discover` 可选反压遥测）均严格只读访问观测后端；`collect` 支持经可信 `--kubeconfig` + `kubectl` 查询集群，也支持经 `--telemetry-url` 直连任意环境（裸机/虚拟机/Docker）的 Prometheus。Kubernetes 客户端可能执行 kubeconfig 中的认证插件。不要读取、复制、上传凭据或输出 kubectl 原始响应。以下是合成示例，每个输出目录必须尚不存在。
 
 ## 当前资源
 
@@ -25,7 +25,7 @@ lc collect --kubeconfig "$LAB_CONFIG" --context lab --environment lab \
 ```
 
 - `--days` 取 1 至 30。1 至 7 天每 5 分钟评估一次，8 至 30 天每 15 分钟一次，截止时间向下取整到最近的步长。CPU 为 5 分钟平均核数。采样峰值可能低于瞬时峰值。
-- 与 L1 压测主窗对齐时，可改用短窗口模式 `--minutes <5..120>`（与 `--days` 互斥）及可选 `--step-seconds <10..300>`（默认 15 秒），此时 CPU 使用 3 分钟 `rate` 窗口，并自动启用后端诊断采集（`--days` 模式可通过 `--diagnostics` 显式开启），补充历史容器限额、CFS CPU 限流比例、Pod 网络丢包、主窗重启、宿主机节点 CPU（不落盘节点名与 IP）以及 Prometheus 可选能力探测（Ingress、JVM/HikariCP、应用 HTTP、数据库/缓存 exporter）。注意上游 cAdvisor 实际抓取间隔若为 60 秒，细步长查询仍可能沿用最近一次抓取样本。
+- 与 L1 压测主窗对齐时，可改用短窗口模式 `--minutes <2..120>`（与 `--days` 互斥）及可选 `--step-seconds <5..300>`（默认 15 秒），使用至少 150 秒防抓取抖动的 `rate` 窗口，并自动启用后端诊断采集（`--days` 模式可通过 `--diagnostics` 显式开启），补充历史容器限额、CFS CPU 限流比例、Pod 网络丢包、主窗重启、宿主机节点 CPU（不落盘节点名与 IP）以及 Prometheus 可选能力探测（NGINX Ingress / Envoy、JVM/HikariCP 及 Go/Node.js/Python/Rust/.NET 运行时、多标准应用 HTTP 流量占比、MySQL/PostgreSQL、Redis、Kafka/RabbitMQ/RocketMQ、ES/MongoDB/Memcached，并支持 `--signal-profile <JSON>` 零代码扩展）。注意上游 cAdvisor 实际抓取间隔若为 60 秒，细步长查询仍可能沿用最近一次抓取样本。
 - 默认只在业务命名空间发现监控服务。可用 `--prom-namespace` 指定另一个授权命名空间。按 Service 标签 `app.kubernetes.io/name=prometheus` 或 `app=prometheus`、`app=kube-prometheus-stack-prometheus` 发现唯一候选。多个候选或标签不同时用 `--prom-service` 明确选择可信服务。限带 selector、HTTP 9090 的非 ExternalName 服务。需要 Kubernetes API 可代理到根路径下的 Prometheus。其他地址、认证网关或无法使用代理时，请用 [离线导入](baseline.md)。
 - 多集群 Prometheus 必须显式提供 `--cluster` 匹配实际 cluster 标签。没有可靠集群标签的共享数据源应先隔离查询范围，不能仅靠 namespace 推定集群。
 - 依赖 kube-state-metrics 的 kube_pod_owner、kube_replicaset_owner、kube_pod_status_phase 和 kube_deployment_spec_replicas，及 cAdvisor 的 container_cpu_usage_seconds_total、container_memory_working_set_bytes。历史关联使用每个时间点的控制器名称与运行状态。历史期间同名重建的 Deployment 或跨版本发布需分段解读。

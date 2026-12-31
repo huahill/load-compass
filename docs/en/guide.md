@@ -12,15 +12,18 @@ This guide covers all LoadCompass (`lc` / `loadcompass`) commands, plan schemas 
 | --- | --- | --- |
 | `lc demo --out <dir>` | Render synthetic L0 baseline HTML + JSON | `0` ok, `2` input/path error |
 | `lc observe --config <cfg> --data <dir> --out <dir>` | Analyze local sanitized K8s/Prometheus exports | `0` ok, `2` input error |
-| `lc collect --kubeconfig <file> ... --out <dir>` | Read-only live K8s snapshots or Prometheus range history | `0` ok, `2` auth/input error |
+| `lc collect (--kubeconfig <file> \| --telemetry-url <url>) ... --out <dir>` | Read-only live K8s snapshots or Prometheus range history (with optional `--signal-profile <json>` for custom middleware/runtime/gateway signals) | `0` ok, `2` auth/input error |
 | `lc plan --spec <json> --out <dir>` | Offline safety review for L1 / L2 / L3 specs (zero requests) | `0` ready/review, `3` blocked, `2` invalid |
-| `lc quick --url <url> [--rate <rps>] [--duration <s>] [--out <dir>]` | Zero-spec guarded read-only probe (`GET`/`HEAD` only; prints directly to terminal when `--out` is omitted, or writes standard `plan.json` + `execution.json` + `metrics.json`) | `0` passed, `5` stopped by guard, `4` failed/timeout, `2` invalid |
-| `lc run --plan <plan.json> --scenario <name> --base-url <origin> --out <dir>` | Execute `ready` plan via built-in native Rust engine (supports single-stream `steps`, concurrent `workloads`, stateful `phases`, and live stderr TTY progress; pass `-q/--quiet` to silence) | `0` passed, `5` stopped by guard, `4` failed/timeout, `2` invalid |
-| `lc discover --plan <plan.json> --scenario <name> --base-url <origin> --rates <r1,r2,...> --out <dir>` | Execute stepped ceiling discovery with client + live host/Pod backpressure guards and Sweet Spot / Saturation Knee detection | `0` ok, `2` invalid |
+| `lc quick <url> [-r <rps>] [-d <s>] [-p <proto>] [--warmup] [-o <dir>]` | One-line guarded read-only probe (`GET`/`HEAD`; prints a structured terminal card when `-o/--out` is omitted, or writes `plan.json` + `execution.json` + `metrics.json`) | `0` passed, `5` stopped by guard, `4` failed/timeout, `2` invalid |
+| `lc run --plan <plan.json> --scenario <name> --base-url <origin> [--shard i/N] [--warmup] --out <dir>` | Execute `ready` plan via built-in native Rust engine (`http1`/`http2`/`http3`/`grpc`/`sse`/`websocket`, single-stream `steps`, concurrent `workloads`, stateful `phases`, live progress; `-q` to silence) | `0` passed, `5` stopped by guard, `4` failed/timeout, `2` invalid |
+| `lc merge --input <shard-dir>... --out <dir>` | Offline merge of stateless `1..=N` sharded runs (HDR latency histograms, 4-layer traffic, `error_breakdown`, and worst-shard headroom) | `0` passed, `5` stopped, `4` failed, `2` invalid |
+| `lc discover --plan <plan.json> --scenario <name> --base-url <origin> --rates <r1,r2,...> --out <dir>` | Execute stepped ceiling discovery with client + live host/Pod backpressure guards (`--telemetry-url` or `--kubeconfig`) and Sweet Spot / Saturation Knee detection | `0` ok, `2` invalid |
 | `lc traces --execution <exec.json> (--kubeconfig <file> --trace-namespace <ns> --trace-service <svc> \| --backend-url <url>) --out <dir>` | Read-only distributed trace collection & Span aggregation from Grafana Tempo, Jaeger, or Zipkin | `0` ok, `2` auth/input error |
-| `lc diagnose --execution <exec.json> [--service <sum.json>] [--dependencies <deps.json>] [--criteria <crit.json>] [--traces <traces.json>] --out <dir>` | Pure-offline alignment, 6-layer elimination, internal Span attribution & capacity lower bound | `0` verified_lower_bound, `3` breached/invalid/inconclusive, `2` invalid |
+| `lc profile (--input <file> \| --backend-url <url> \| --kubeconfig <file> ...) --out <dir>` | Normalize offline Pyroscope/`pprof -top`/folded-stack CPU profiles or read-only query Pyroscope history | `0` ok, `2` auth/input error |
+| `lc diagnose --execution <exec.json> [--service <sum.json>] [--dep-service <spec>] [--dependencies <deps.json>] [--criteria <crit.json>] [--traces <traces.json>] [--profile <prof.json>] --out <dir>` | Pure-offline alignment, 6-layer elimination, internal Span & CPU profile attribution, cold-start hint & capacity lower bound | `0` verified_lower_bound, `3` breached/invalid/inconclusive, `2` invalid |
 | `lc report (--diagnosis <diag.json> [--metrics <metrics.json>] \| --discovery <discovery.json>) --out <dir>` | Render self-contained zero-JS offline HTML diagnosis or capacity-curve sizing report | `0` ok, `2` invalid |
-| `lc compare --baseline <base> --candidate <cand> [options] --out <dir>` | 6-dimension comparability gate & regression check | `0` no_regression, `3` regressed/not_comparable, `2` invalid |
+| `lc compare --baseline <base> --candidate <cand> [--mode regression\|scaling] --out <dir>` | 6-dimension comparability gate, regression check, and `1 -> 2 -> N` scaling linearity audit | `0` no_regression/scaling_linear, `3` regressed/sublinear/not_comparable, `2` invalid |
+| `lc mcp` | Strictly offline/read-only stdio JSON-RPC 2.0 MCP server for coding agents (`lc_demo`, `lc_observe`, `lc_plan`, `lc_diagnose`, `lc_report`, `lc_compare`, `lc_profile`) | `0` ok, `2` error |
 
 > **Output language (`--lang`)**: Report and diagnosis language automatically follows your OS/shell locale (Simplified Chinese in Chinese locales, English otherwise). Override anytime with `--lang en|zh` (highest priority) or `LC_LANG=en|zh` (`--lang` > `LC_LANG` > `LC_ALL` / `LC_MESSAGES` / `LANGUAGE` / `LANG` > OS locale > `en`).
 
@@ -68,21 +71,19 @@ See the single-endpoint example [examples/l1.1-plan.example.json](../../examples
 
 ### Zero-Config Read-Only Quick Probe (`lc quick`)
 
-For a fast single-URL read-only check without authoring a `spec.json` first:
+For a fast single-URL read-only check without authoring a `spec.json` or creating an output directory first:
 
 ```sh
+# Terminal-only structured summary card (positional <URL> or --url <URL>)
+lc quick http://127.0.0.1:8080/api/items?page=1 -r 20 -d 10 --expect-contains '"items"'
+
+# Optional: persist standard artifacts (-o/--out) for lc diagnose & lc report
 out=$(mktemp -d)
-lc quick \
-  --url http://127.0.0.1:8080/api/items?page=1 \
-  --rate 20 \
-  --duration 10 \
-  --expect-status 200 \
-  --expect-contains '"items"' \
-  --out "$out/quick"
+lc quick http://127.0.0.1:8080/api/items?page=1 -r 20 -d 10 --warmup -o "$out/quick"
 ```
 
-- **Built-in guardrails**: `lc quick` only permits `GET`/`HEAD` (refusing writes), supports `--protocol http1|http2|http3|sse|websocket` (`http3` requires `https://`), `--warmup` (automatic steady-state convergence warmup excluded from steady metrics), and optional `--ca-cert <PEM>` (extending `rustls` trust roots without ever disabling verification), enables `--max-error-rate 0.05` and `--max-stale-seconds 10` by default, enforces loopback-only unless `--allow-remote-host` and a non-production `--environment` alias are supplied, and supports `--header-from-env HEADER=LC_ENV_VAR` with zero credential persistence.
-- **Seamless handoff**: writes standard `plan.json`, `execution.json`, and `metrics.json` (plus W3C `slow_traces`) ready for `lc diagnose`, `lc traces`, and `lc report`. Use `--expect-json-path <$.path> --expect-json-type <type>` or `--expect-contains <text>` for business assertions (defaults to non-empty response body for `GET`).
+- **Built-in guardrails**: `lc quick` only permits `GET`/`HEAD` (refusing writes), supports `-p/--protocol http1|http2|http3|sse|websocket` (`http3` requires `https://`), `--warmup` (automatic steady-state convergence warmup excluded from steady metrics), and optional `--ca-cert <PEM>` (extending `rustls` trust roots without ever disabling verification), enables `--max-error-rate 0.05` and `--max-stale-seconds 10` by default, enforces loopback-only unless `--allow-remote-host` and a non-production `--environment` alias are supplied, and supports `--header-from-env HEADER=LC_ENV_VAR` with zero credential persistence.
+- **Terminal-first or artifact handoff**: omitting `-o/--out` prints a structured EN/ZH summary card directly to stdout with zero files written; passing `-o/--out <dir>` writes standard `plan.json`, `execution.json`, and `metrics.json` (plus W3C `slow_traces`) ready for `lc diagnose`, `lc traces`, and `lc report`. Use `--expect-json-path <$.path> --expect-json-type <type>` or `--expect-contains <text>` for business assertions.
 
 ### Runtime Authentication Headers (`headers_from_env`)
 

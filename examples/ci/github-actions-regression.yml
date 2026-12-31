@@ -24,7 +24,7 @@ permissions:
   pull-requests: write
 
 env:
-  LC_VERSION: "0.1.0"
+  LC_VERSION: "0.3.0"
   LC_SPEC: "examples/l1-weighted-mix.example.json"
   LC_SCENARIO: "readonly-weighted-mix"
   LC_BASE_URL: "http://127.0.0.1:8080"
