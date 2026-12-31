@@ -9,9 +9,12 @@ This file records notable changes to LoadCompass. It follows
 ### Changed
 
 - `lc quick` now accepts a positional `<URL>` argument (in addition to `--url <URL>`) and short flags `-r`/`--rate`, `-d`/`--duration`, `-c`/`--max-concurrency`, `-p`/`--protocol`, and `-o`/`--out` for true one-line terminal probes, and prints a structured EN/ZH summary card.
+- `lc run` and `lc diagnose` now surface exact sanitized validation reasons (such as which remote non-production cap was exceeded or which `target.service`/`environment`/`revision` mismatched `deployment.revision`) instead of generic catch-all error strings.
+- `lc collect` Prometheus auto-discovery now recognizes `prometheus-server` selectors/names when a Service omits `metadata.labels`, and lists candidate port-9090 Service names in error messages when manual `--prom-service` selection is needed.
 
 ### Fixed
 
+- Threaded custom `--ca-cert` `TlsContext` into all L2/L3 lifecycle HTTP helpers (`misrouting_probe`, `late_callback_probe`, `cleanup`, `residue_check`, and `collect_chain_traces`) so L2/L3 runs against internal non-production HTTPS endpoints with custom CAs no longer fail pre-flight probes with `UnknownIssuer`.
 - Updated the GitHub Actions regression gate template (`examples/ci/github-actions-regression.yml`) from `LC_VERSION: "0.1.0"` to `"0.3.0"` so the verified `.tar.gz` release archive downloads cleanly, and synchronized stale references across `README`, `docs/`, `SECURITY.md`, and `skills/load-compass/`.
 
 ## [0.3.0] - 2026-12-30
