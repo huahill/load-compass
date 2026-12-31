@@ -1617,10 +1617,6 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         "l0_ep_cols_reqs" => lang.t("Observed Requests", "窗内观测请求"),
         "l0_ep_cols_share" => lang.t("Share", "流量占比"),
         "l0_ep_cols_weight" => lang.t("Suggested Weight", "建议权重"),
-        "l0_ep_cols" => lang.t(
-            "<tr><th>Method</th><th>Route Template</th><th class=\"num\">Observed Requests</th><th class=\"num\">Share</th><th class=\"num\">Suggested Weight</th></tr>",
-            "<tr><th>方法</th><th>接口路径模板</th><th class=\"num\">窗内观测请求</th><th class=\"num\">流量占比</th><th class=\"num\">建议权重</th></tr>",
-        ),
         "l0_ep_note" => lang.t(
             "Derived from Prometheus HTTP metrics with health/Actuator routes filtered out, for configuring multi-endpoint mix weights.",
             "来自 Prometheus 应用 HTTP 指标，已过滤健康检查与 Actuator 路径，供配置多接口混合权重参考。",
@@ -1692,14 +1688,49 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         "lat_recv_lbl" => lang.t("Transfer", "响应传输"),
         "l3_heading" => lang.t("L3 Multi-Service Chain Attribution", "L3 多服务全链路瓶颈拆解"),
         "l3_bn_badge" => lang.t("● Chain Bottleneck", "● 链路瓶颈"),
-        "l3_hop_cols" => lang.t(
-            "<tr><th>Service</th><th>Stage</th><th>Mode</th><th class=\"num\">Hops</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">E2E Share</th><th class=\"num\">Errors</th></tr>",
-            "<tr><th>服务</th><th>阶段</th><th>模式</th><th class=\"num\">跳数</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">端到端占比</th><th class=\"num\">错误</th></tr>",
-        ),
-        "l3_empty_hops" => lang.t("<tr><td colspan=\"8\">No hop records collected.</td></tr>", "<tr><td colspan=\"8\">未采集到逐跳记录。</td></tr>"),
+        "l3_col_service" => lang.t("Service", "服务"),
+        "l3_col_stage" => lang.t("Stage", "阶段"),
+        "l3_col_mode" => lang.t("Mode", "模式"),
+        "l3_col_hops" => lang.t("Hops", "跳数"),
+        "l3_col_p50" => lang.t("P50 / ms", "P50 / ms"),
+        "l3_col_p95" => lang.t("P95 / ms", "P95 / ms"),
+        "l3_col_share" => lang.t("E2E Share", "端到端占比"),
+        "l3_col_errors" => lang.t("Errors", "错误"),
+        "l3_empty_hops_text" => lang.t("No hop records collected.", "未采集到逐跳记录。"),
+        "l3_late_probe_lbl" => lang.t("Late-callback probe", "晚到回调探针"),
+        "l3_m_retries" => lang.t("Retries", "累计重试"),
+        "l3_m_dups" => lang.t("Duplicate deliveries", "重复投递"),
+        "l3_m_restarts" => lang.t("Consumer restarts", "消费者重启"),
+        "l3_m_late_rej" => lang.t("Late callbacks rejected", "晚到回调拒绝"),
+        "l3_m_marker_rej" => lang.t("Unmarked rejected", "无标记拒绝"),
+        "l2_iso_col_domain" => lang.t("Isolation Domain", "隔离依赖域"),
+        "l2_iso_col_mode" => lang.t("Mode", "隔离模式"),
+        "l2_fairness_title" => lang.t("Async queue fairness alert: ", "异步队列公平性告警："),
+        "err_bd_h_text" => lang.t("Transport & HTTP Error Breakdown", "传输与 HTTP 错误分布"),
+        "err_bd_col_code" => lang.t("Error Code", "错误分类"),
+        "err_bd_col_count" => lang.t("Count", "次数"),
+        "err_bd_col_detail" => lang.t("Sanitized Detail / Hint", "脱敏详情与建议"),
+        "step_h_text" => lang.t("Per-Endpoint Traffic & Latency Breakdown", "分接口流量与延迟拆解"),
+        "step_col_name" => lang.t("Endpoint Step", "接口步骤"),
+        "step_col_reqs" => lang.t("Requests (Share)", "请求数（占比）"),
+        "step_col_biz" => lang.t("Biz Success", "业务成功率"),
+        "step_col_fail" => lang.t("HTTP Failed", "HTTP 失败"),
+        "step_col_ttfb" => lang.t("TTFB P95 / ms", "TTFB P95 / ms"),
+        "app_ce_col_code" => lang.t("Code", "编码"),
+        "app_ce_col_sev" => lang.t("Severity", "级别"),
+        "app_ce_col_desc" => lang.t("Description", "说明"),
+        "app_ce_empty_text" => lang.t("No distortion counterexamples or blocking gaps detected.", "未检出失真反例或阻断缺口。"),
+        "app_hyp_empty_text" => lang.t("No anomaly bottleneck hypotheses raised.", "当前无异常瓶颈假设。"),
+        "app_gaps_none_text" => lang.t("No recorded gaps.", "无记录缺口项。"),
+        "kpi_t_arrival" => lang.t("Actual Arrival", "实际到达"),
+        "kpi_t_biz" => lang.t("Business & HTTP", "业务与协议成功"),
+        "kpi_t_lat" => lang.t("Latency", "请求延迟"),
+        "kpi_t_res" => lang.t("Service Resources", "服务端资源"),
+        "kpi_u_biz" => lang.t("biz ok", "请求成功"),
+        "kpi_u_cpu" => lang.t("cores CPU", "核 CPU"),
         "l3_resil_title" => lang.t("Isolation Resilience & Events", "隔离韧性与事件统计"),
         "l3_disclosure_title" => lang.t("Mock Boundaries & Production Environment Differences:", "模拟边界与生产环境差异披露："),
-        "l2_heading" => lang.t("L2 Isolated Write &amp; Async Lifecycle Verification", "L2 隔离写入与异步生命周期核验"),
+        "l2_heading" => lang.t("L2 Isolated Write & Async Lifecycle Verification", "L2 隔离写入与异步生命周期核验"),
         "l2_s1" => lang.t("Misrouting Probe", "防误路由探针"),
         "l2_s2" => lang.t("Submit vs. Terminal", "受理 vs 终态完成"),
         "l2_s3" => lang.t("Post-Load Drain", "停压排空（Drain）"),
@@ -1707,21 +1738,8 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         "l2_pass" => lang.t("✓ Passed", "✓ 通过"),
         "l2_fail" => lang.t("✗ Failed", "✗ 未通过"),
         "l2_skip" => lang.t("○ Skipped", "○ 未执行"),
-        "l2_iso_cols" => lang.t("<tr><th>Isolation Domain</th><th>Mode</th></tr>", "<tr><th>隔离依赖域</th><th>隔离模式</th></tr>"),
         "step_sel_weighted" => lang.t("Weighted mix", "按权重混合发压"),
         "step_sel_seq" => lang.t("Sequential multi-step", "按多步顺序发压"),
-        "step_cols" => lang.t(
-            "<tr><th>Endpoint Step</th><th class=\"num\">Requests (Share)</th><th class=\"num\">Biz Success</th><th class=\"num\">HTTP Failed</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">TTFB P95 / ms</th></tr>",
-            "<tr><th>接口步骤</th><th class=\"num\">请求数（占比）</th><th class=\"num\">业务成功率</th><th class=\"num\">HTTP 失败</th><th class=\"num\">P50 / ms</th><th class=\"num\">P95 / ms</th><th class=\"num\">TTFB P95 / ms</th></tr>",
-        ),
-        "err_breakdown_heading" => lang.t(
-            "<h2>Transport &amp; HTTP Error Breakdown</h2>",
-            "<h2>传输与 HTTP 错误分布</h2>",
-        ),
-        "err_breakdown_cols" => lang.t(
-            "<tr><th>Error Code</th><th class=\"num\">Count</th><th>Sanitized Detail / Hint</th></tr>",
-            "<tr><th>错误分类</th><th class=\"num\">次数</th><th>脱敏详情与建议</th></tr>",
-        ),
         "step_breach" => lang.t("Latency Breached", "延迟超限"),
         "step_slowest" => lang.t("Slowest Step", "最慢接口"),
         "step_biz_bad" => lang.t("Biz Failure", "业务异常"),
@@ -1729,16 +1747,22 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
             "Distributed Trace Internal Span Breakdown",
             "分布式链路内部 Span 拆解",
         ),
-        "trace_cols" => lang.t(
-            "<tr><th>Operation / Span</th><th>Kind</th><th class=\"num\">Calls / Trace</th><th class=\"num\">Single P50 / ms</th><th class=\"num\">Single P95 / ms</th><th class=\"num\">Avg Total / Trace</th><th class=\"num\">Share</th></tr>",
-            "<tr><th>操作 / Span 名称</th><th>类型</th><th class=\"num\">单请求调用次数</th><th class=\"num\">单次 P50 / ms</th><th class=\"num\">单次 P95 / ms</th><th class=\"num\">单请求累计耗时</th><th class=\"num\">占比</th></tr>",
-        ),
+        "trace_col_op" => lang.t("Operation / Span", "操作 / Span 名称"),
+        "trace_col_kind" => lang.t("Kind", "类型"),
+        "trace_col_calls" => lang.t("Calls / Trace", "单请求调用次数"),
+        "trace_col_p50" => lang.t("Single P50 / ms", "单次 P50 / ms"),
+        "trace_col_p95" => lang.t("Single P95 / ms", "单次 P95 / ms"),
+        "trace_col_total" => lang.t("Avg Total / Trace", "单请求累计耗时"),
+        "trace_col_share" => lang.t("Share", "占比"),
+        "trace_s_col_id" => lang.t("Trace ID", "Trace ID"),
+        "trace_s_col_step" => lang.t("Step", "接口步骤"),
+        "trace_s_col_http" => lang.t("HTTP", "状态码"),
+        "trace_s_col_total" => lang.t("Total / ms", "总耗时 / ms"),
+        "trace_s_col_ttfb" => lang.t("TTFB / ms", "TTFB / ms"),
+        "trace_s_col_spans" => lang.t("Spans", "Span 数"),
+        "trace_s_col_top" => lang.t("Dominant Span", "最慢内部 Span"),
         "trace_n1_badge" => lang.t("N+1 Suspect", "疑似 N+1"),
         "trace_samples_heading" => lang.t("Slow Request Trace Samples (W3C trace_id)", "慢请求链路样本（W3C trace_id）"),
-        "trace_samples_cols" => lang.t(
-            "<tr><th>Trace ID</th><th>Step</th><th class=\"num\">HTTP</th><th class=\"num\">Total / ms</th><th class=\"num\">TTFB / ms</th><th class=\"num\">Spans</th><th>Dominant Span</th></tr>",
-            "<tr><th>Trace ID</th><th>接口步骤</th><th class=\"num\">状态码</th><th class=\"num\">总耗时 / ms</th><th class=\"num\">TTFB / ms</th><th class=\"num\">Span 数</th><th>最慢内部 Span</th></tr>",
-        ),
         "trace_uncollected_note" => lang.t(
             "W3C traceparent headers were injected automatically during load generation. Run `lc traces --execution execution.json ...` and pass `--traces traces.json` to `lc diagnose` to pull SQL and downstream RPC span breakdowns from Tempo, Jaeger, or Zipkin.",
             "发压期间已自动注入 W3C traceparent 请求头并记录慢请求 trace_id。可运行 `lc traces --execution execution.json ...` 拉取 Tempo / Jaeger / Zipkin 链路，并在 `lc diagnose` 中传入 `--traces traces.json` 解锁慢 SQL 与下游 RPC 逐 Span 拆解。",
@@ -1766,11 +1790,7 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         ),
         "app_toggle" => lang.t("Click to expand / collapse", "点击展开 / 收起"),
         "app_ce_h" => lang.t("Counterexamples & Gaps", "反例与缺口"),
-        "app_ce_cols" => lang.t("<tr><th>Code</th><th>Severity</th><th>Description</th></tr>", "<tr><th>编码</th><th>级别</th><th>说明</th></tr>"),
-        "app_ce_empty" => lang.t("<tr><td colspan=\"3\">No distortion counterexamples or blocking gaps detected.</td></tr>", "<tr><td colspan=\"3\">未检出失真反例或阻断缺口。</td></tr>"),
         "app_hyp_h" => lang.t("All Attribution Hypotheses (Non-Conclusive)", "全部归因假设（非定论）"),
-        "app_hyp_empty" => lang.t("<li>No anomaly bottleneck hypotheses raised.</li>", "<li>当前无异常瓶颈假设。</li>"),
-        "app_gaps_none" => lang.t("<small>No recorded gaps.</small>", "<small>无记录缺口项。</small>"),
         "diag_footer" => lang.t(
             "Rendered offline from diagnosis.json with zero JavaScript and zero external assets; does not imply scaling multipliers or resource quotas.",
             "本报告由 diagnosis.json 离线渲染，零脚本、零外链，不代表扩容倍数或资源配额建议。",
@@ -1808,13 +1828,8 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         "cmp_ref_nc_text" => lang.t("Not comparable; objective deltas below are informational only.", "条件不可比，下表客观差值仅供参考，不得用于回归判定。"),
         "cmp_ref_ok_text" => lang.t("Regression thresholds are evaluated only when all 6 dimensions are comparable.", "仅在六维条件可比时执行阈值判定。"),
         "cmp_imp_empty_text" => lang.t("No significant improvements detected.", "无显著改善项。"),
-        "cmp_dim_cols" => lang.t("<tr><th>Dimension</th><th>Status</th><th>Baseline</th><th>Candidate</th><th>Notes</th></tr>", "<tr><th>维度</th><th>状态</th><th>基线</th><th>候选</th><th>核验说明</th></tr>"),
         "cmp_dim_match" => lang.t("Match", "一致"),
         "cmp_param_h" => lang.t("Experiment Parameter Changes", "调参变更对照"),
-        "cmp_param_cols" => lang.t(
-            "<tr><th>Parameter</th><th>Baseline</th><th>Candidate</th><th>Change</th></tr>",
-            "<tr><th>参数名</th><th>基线</th><th>候选</th><th>变更状态</th></tr>",
-        ),
         "param_changed" => lang.t("Changed", "已变更"),
         "param_added" => lang.t("Added", "新增"),
         "param_removed" => lang.t("Removed", "移除"),
@@ -1843,14 +1858,7 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         "ctx_win_lbl" => lang.t("Window", "时间窗"),
         "ctx_load_lbl" => lang.t("Planned Load", "计划负载"),
         "cmp_delta_h" => lang.t("Key Metric Deltas", "关键指标对比"),
-        "cmp_delta_cols" => lang.t(
-            "<tr><th>Metric</th><th class=\"num\">Baseline</th><th class=\"num\">Candidate</th><th class=\"num\">Delta</th><th class=\"num\">Relative</th><th>Status</th></tr>",
-            "<tr><th>指标</th><th class=\"num\">基线</th><th class=\"num\">候选</th><th class=\"num\">差值</th><th class=\"num\">相对变化</th><th>状态</th></tr>",
-        ),
-        "cmp_ref_nc" => lang.t("<small>Not comparable; objective deltas below are informational only.</small>", "<small>条件不可比，下表客观差值仅供参考，不得用于回归判定。</small>"),
-        "cmp_ref_ok" => lang.t("<small>Regression thresholds are evaluated only when all 6 dimensions are comparable.</small>", "<small>仅在六维条件可比时执行阈值判定。</small>"),
         "cmp_imp_h" => lang.t("Improvements", "改善项"),
-        "cmp_imp_empty" => lang.t("<li>No significant improvements detected.</li>", "<li>无显著改善项。</li>"),
         "cmp_retest_h" => lang.t("Retest Recommendations", "复测建议"),
         "cmp_footer" => lang.t(
             "Rendered offline from comparison.json with zero external assets or scripts.",
@@ -1895,13 +1903,6 @@ pub fn rpt_l0_gaps_notice_text(gaps: &str, lang: Lang) -> String {
     }
 }
 
-pub fn rpt_l0_gaps_notice(gaps: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("<aside>Missing or incomplete metrics: {gaps}. Gaps are never zero-filled; true peaks may be higher.</aside>"),
-        Lang::Zh => format!("<aside>缺测或不完整的指标　{gaps}。空缺不计为零，实际峰值可能更高。</aside>"),
-    }
-}
-
 pub fn rpt_l0_replicas_sub(env: &str, rev: &str, count: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("{env} / {rev} / {count} replica(s)"),
@@ -1916,8 +1917,44 @@ pub fn rpt_l0_limits_note(order: &str, cpu: &str, mem: &str, lang: Lang) -> Stri
     }
 }
 
+pub struct SubcheckEntry {
+    pub cls: &'static str,
+    pub symbol: &'static str,
+    pub prefix: String,
+    pub code: String,
+    pub suffix: String,
+}
+
+impl SubcheckEntry {
+    fn plain(cls: &'static str, symbol: &'static str, text: String) -> Self {
+        Self {
+            cls,
+            symbol,
+            prefix: text,
+            code: String::new(),
+            suffix: String::new(),
+        }
+    }
+
+    fn coded(
+        cls: &'static str,
+        symbol: &'static str,
+        prefix: impl Into<String>,
+        code: impl Into<String>,
+        suffix: impl Into<String>,
+    ) -> Self {
+        Self {
+            cls,
+            symbol,
+            prefix: prefix.into(),
+            code: code.into(),
+            suffix: suffix.into(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn rpt_subchecks(
+pub fn rpt_subcheck_entries(
     gc: Option<f64>,
     blk: Option<f64>,
     wait: Option<f64>,
@@ -1929,84 +1966,102 @@ pub fn rpt_subchecks(
     missing: &[&str],
     fmt_pct: fn(Option<f64>) -> String,
     fmt_num: fn(Option<f64>) -> String,
-    esc: fn(&str) -> String,
     lang: Lang,
-) -> Vec<String> {
+) -> Vec<SubcheckEntry> {
     let mut items = Vec::new();
     if let Some(g) = gc {
         if g >= 0.10 {
-            items.push(match lang {
-                Lang::En => format!(
-                    r#"<li class="sub-bad">● High JVM GC pause ratio: {}</li>"#,
-                    fmt_pct(Some(g))
-                ),
-                Lang::Zh => format!(
-                    r#"<li class="sub-bad">● JVM GC 停顿偏高：{}</li>"#,
-                    fmt_pct(Some(g))
-                ),
-            });
+            items.push(SubcheckEntry::plain(
+                "sub-bad",
+                "●",
+                match lang {
+                    Lang::En => format!("High JVM GC pause ratio: {}", fmt_pct(Some(g))),
+                    Lang::Zh => format!("JVM GC 停顿偏高：{}", fmt_pct(Some(g))),
+                },
+            ));
         } else {
-            items.push(match lang {
-                Lang::En => format!(
-                    r#"<li class="sub-ok">✓ JVM GC pause healthy ({})</li>"#,
-                    fmt_pct(Some(g))
-                ),
-                Lang::Zh => format!(
-                    r#"<li class="sub-ok">✓ JVM GC 停顿正常（{}）</li>"#,
-                    fmt_pct(Some(g))
-                ),
-            });
+            items.push(SubcheckEntry::plain(
+                "sub-ok",
+                "✓",
+                match lang {
+                    Lang::En => format!("JVM GC pause healthy ({})", fmt_pct(Some(g))),
+                    Lang::Zh => format!("JVM GC 停顿正常（{}）", fmt_pct(Some(g))),
+                },
+            ));
         }
     }
     if let Some(b) = blk {
         if b > 0.0 {
-            items.push(match lang {
-                Lang::En => format!(
-                    r#"<li class="sub-bad">● JVM lock contention: {} BLOCKED thread(s)</li>"#,
-                    fmt_num(Some(b))
-                ),
-                Lang::Zh => format!(
-                    r#"<li class="sub-bad">● JVM 线程锁竞争：{} 个 BLOCKED 线程</li>"#,
-                    fmt_num(Some(b))
-                ),
-            });
+            items.push(SubcheckEntry::plain(
+                "sub-bad",
+                "●",
+                match lang {
+                    Lang::En => format!(
+                        "JVM lock contention: {} BLOCKED thread(s)",
+                        fmt_num(Some(b))
+                    ),
+                    Lang::Zh => format!("JVM 线程锁竞争：{} 个 BLOCKED 线程", fmt_num(Some(b))),
+                },
+            ));
         } else {
-            items.push(match lang {
-                Lang::En => r#"<li class="sub-ok">✓ JVM synchronized locks healthy (0 BLOCKED threads)</li>"#.into(),
-                Lang::Zh => r#"<li class="sub-ok">✓ JVM 同步锁正常（0 个 BLOCKED 线程）</li>"#.into(),
-            });
+            items.push(SubcheckEntry::plain(
+                "sub-ok",
+                "✓",
+                lang.t(
+                    "JVM synchronized locks healthy (0 BLOCKED threads)",
+                    "JVM 同步锁正常（0 个 BLOCKED 线程）",
+                )
+                .to_string(),
+            ));
         }
     }
     if h_pnd.is_some() || h_act.is_some() {
         if h_pnd.is_some_and(|p| p > 0.0) {
-            items.push(match lang {
-                Lang::En => format!(
-                    r#"<li class="sub-bad">● HikariCP pool queueing: {} pending thread(s)</li>"#,
-                    fmt_num(h_pnd)
-                ),
-                Lang::Zh => format!(
-                    r#"<li class="sub-bad">● HikariCP 连接池排队：{} 个等待线程</li>"#,
-                    fmt_num(h_pnd)
-                ),
-            });
+            items.push(SubcheckEntry::plain(
+                "sub-bad",
+                "●",
+                match lang {
+                    Lang::En => format!(
+                        "HikariCP pool queueing: {} pending thread(s)",
+                        fmt_num(h_pnd)
+                    ),
+                    Lang::Zh => format!("HikariCP 连接池排队：{} 个等待线程", fmt_num(h_pnd)),
+                },
+            ));
         } else if h_act.is_some_and(|a| a >= 0.80) {
-            items.push(match lang {
-                Lang::En => format!(
-                    r#"<li class="sub-warn">○ HikariCP DB pool high saturation (active {} · pending {})</li>"#,
-                    fmt_pct(h_act),
-                    fmt_num(h_pnd)
-                ),
-                Lang::Zh => format!(
-                    r#"<li class="sub-warn">○ HikariCP 数据库连接池高负载（活跃 {} · 排队 {}）</li>"#,
-                    fmt_pct(h_act),
-                    fmt_num(h_pnd)
-                ),
-            });
+            items.push(SubcheckEntry::plain(
+                "sub-warn",
+                "○",
+                match lang {
+                    Lang::En => format!(
+                        "HikariCP DB pool high saturation (active {} · pending {})",
+                        fmt_pct(h_act),
+                        fmt_num(h_pnd)
+                    ),
+                    Lang::Zh => format!(
+                        "HikariCP 数据库连接池高负载（活跃 {} · 排队 {}）",
+                        fmt_pct(h_act),
+                        fmt_num(h_pnd)
+                    ),
+                },
+            ));
         } else {
-            items.push(match lang {
-                Lang::En => format!(r#"<li class="sub-ok">✓ HikariCP DB pool healthy (active {} · pending {})</li>"#, fmt_pct(h_act), fmt_num(h_pnd)),
-                Lang::Zh => format!(r#"<li class="sub-ok">✓ HikariCP 数据库连接池充裕（活跃 {} · 排队 {}）</li>"#, fmt_pct(h_act), fmt_num(h_pnd)),
-            });
+            items.push(SubcheckEntry::plain(
+                "sub-ok",
+                "✓",
+                match lang {
+                    Lang::En => format!(
+                        "HikariCP DB pool healthy (active {} · pending {})",
+                        fmt_pct(h_act),
+                        fmt_num(h_pnd)
+                    ),
+                    Lang::Zh => format!(
+                        "HikariCP 数据库连接池充裕（活跃 {} · 排队 {}）",
+                        fmt_pct(h_act),
+                        fmt_num(h_pnd)
+                    ),
+                },
+            ));
         }
     }
     if let Some(w) = wait {
@@ -2015,16 +2070,20 @@ pub fn rpt_subchecks(
             Lang::Zh => format!(" · 服务端均耗时 {} ms", fmt_num(Some(v))),
         });
         if ingress_queued {
-            items.push(match lang {
-                Lang::En => format!(
-                    r#"<li class="sub-warn">○ Peak waiting threads: {} (pool idle + I/O){srv_tail}; client TTFB is far above server avg — inspect Ingress/gateway first</li>"#,
-                    fmt_num(Some(w))
-                ),
-                Lang::Zh => format!(
-                    r#"<li class="sub-warn">○ 等待状态线程峰值：{} 个（含线程池空闲与 I/O）{srv_tail}；服务端均值远低于客户端 TTFB，优先排查 Ingress/网关层</li>"#,
-                    fmt_num(Some(w))
-                ),
-            });
+            items.push(SubcheckEntry::plain(
+                "sub-warn",
+                "○",
+                match lang {
+                    Lang::En => format!(
+                        "Peak waiting threads: {} (pool idle + I/O){srv_tail}; client TTFB is far above server avg — inspect Ingress/gateway first",
+                        fmt_num(Some(w))
+                    ),
+                    Lang::Zh => format!(
+                        "等待状态线程峰值：{} 个（含线程池空闲与 I/O）{srv_tail}；服务端均值远低于客户端 TTFB，优先排查 Ingress/网关层",
+                        fmt_num(Some(w))
+                    ),
+                },
+            ));
         } else {
             let suffix = if app_layer_suspect && blk == Some(0.0) && h_pnd == Some(0.0) {
                 match lang {
@@ -2034,26 +2093,32 @@ pub fn rpt_subchecks(
             } else {
                 ""
             };
-            items.push(match lang {
-                Lang::En => format!(
-                    r#"<li class="sub-warn">○ Waiting-state thread peak: {} (includes idle pool threads &amp; I/O){srv_tail}{suffix}</li>"#,
-                    fmt_num(Some(w))
-                ),
-                Lang::Zh => format!(
-                    r#"<li class="sub-warn">○ 等待态线程峰值：{} 个（含线程池空闲与 I/O 等待）{srv_tail}{suffix}</li>"#,
-                    fmt_num(Some(w))
-                ),
-            });
+            items.push(SubcheckEntry::plain(
+                "sub-warn",
+                "○",
+                match lang {
+                    Lang::En => format!(
+                        "Waiting-state thread peak: {} (includes idle pool threads & I/O){srv_tail}{suffix}",
+                        fmt_num(Some(w))
+                    ),
+                    Lang::Zh => format!(
+                        "等待态线程峰值：{} 个（含线程池空闲与 I/O 等待）{srv_tail}{suffix}",
+                        fmt_num(Some(w))
+                    ),
+                },
+            ));
         }
     }
     if !missing.is_empty() {
-        let joined = esc(&missing.join(list_sep(lang)));
-        items.push(match lang {
-            Lang::En => {
-                format!(r#"<li class="sub-warn">○ Not instrumented in cluster: {joined}</li>"#)
-            }
-            Lang::Zh => format!(r#"<li class="sub-warn">○ 集群尚未接入：{joined}</li>"#),
-        });
+        let joined = missing.join(list_sep(lang));
+        items.push(SubcheckEntry::plain(
+            "sub-warn",
+            "○",
+            match lang {
+                Lang::En => format!("Not instrumented in cluster: {joined}"),
+                Lang::Zh => format!("集群尚未接入：{joined}"),
+            },
+        ));
     }
     items
 }
@@ -2074,14 +2139,137 @@ pub fn rpt_scale_desc(kind: &str, cpu: &str, mem: &str, thr: &str, lang: Lang) -
     }
 }
 
-pub fn rpt_lat_bar_hdr(p95: &str, p50: &str, p99: &str, max: &str, lang: Lang) -> String {
+pub fn rpt_lat_bar_parts(
+    p95: &str,
+    p50: &str,
+    p99: &str,
+    max: &str,
+    lang: Lang,
+) -> (String, String) {
     match lang {
-        Lang::En => format!(
-            r#"<div class="line"><strong>P95 Total Latency {p95} ms Phase Breakdown</strong><small>P50 {p50} ms · P99 {p99} ms · Max {max} ms</small></div>"#
+        Lang::En => (
+            format!("P95 Total Latency {p95} ms Phase Breakdown"),
+            format!("P50 {p50} ms · P99 {p99} ms · Max {max} ms"),
         ),
-        Lang::Zh => format!(
-            r#"<div class="line"><strong>P95 总延迟 {p95} ms 阶段拆解</strong><small>P50 {p50} ms · P99 {p99} ms · Max {max} ms</small></div>"#
+        Lang::Zh => (
+            format!("P95 总延迟 {p95} ms 阶段拆解"),
+            format!("P50 {p50} ms · P99 {p99} ms · Max {max} ms"),
         ),
+    }
+}
+
+pub fn rpt_server_cmp_note_text(
+    queued: bool,
+    srv_avg: &str,
+    ttfb_p50: &str,
+    ttfb_p95: &str,
+    lang: Lang,
+) -> String {
+    let client_txt = if !ttfb_p50.is_empty() {
+        format!("P50 {ttfb_p50} ms / P95 {ttfb_p95} ms")
+    } else {
+        format!("P95 {ttfb_p95} ms")
+    };
+    match (queued, lang) {
+        (true, Lang::En) => format!(
+            "Internal server average is only {srv_avg} ms, far below client TTFB ({client_txt}) → likely Ingress / gateway queueing."
+        ),
+        (true, Lang::Zh) => format!(
+            "服务端应用内部平均耗时仅 {srv_avg} ms，远低于客户端 TTFB（{client_txt}），耗时主要卡在 Ingress / 网关排队。"
+        ),
+        (false, Lang::En) => format!(
+            "Internal server average {srv_avg} ms vs. client TTFB ({client_txt}) → global Ingress/gateway queueing ruled out; delay occurs inside the app/downstream."
+        ),
+        (false, Lang::Zh) => format!(
+            "服务端应用内部平均耗时 {srv_avg} ms，对比客户端 TTFB（{client_txt}）→ 已排除全局 Ingress/网关排队，延迟发生在应用内部或慢接口下游。"
+        ),
+    }
+}
+
+pub fn rpt_l3_bar_parts(
+    e2e_p95: &str,
+    total: i64,
+    ok: i64,
+    fail: i64,
+    lang: Lang,
+) -> (String, String) {
+    match lang {
+        Lang::En => (
+            format!("Multi-Service E2E P95 Latency Breakdown (E2E P95 {e2e_p95} ms)"),
+            format!("{total} correlated traces · {ok} completed · {fail} failed"),
+        ),
+        Lang::Zh => (
+            format!("多服务端到端 P95 耗时分布（E2E P95 {e2e_p95} ms）"),
+            format!("关联链路 {total} 条 · 完成 {ok} · 失败 {fail}"),
+        ),
+    }
+}
+
+pub fn rpt_l2_mock_notice_parts(mocks: &str, lang: Lang) -> (String, String) {
+    match lang {
+        Lang::En => (
+            format!("Mocked dependencies ({mocks}): "),
+            "mocked downstream capacity cannot be extrapolated to production.".into(),
+        ),
+        Lang::Zh => (
+            format!("隔离声明包含模拟依赖（{mocks}）："),
+            "模拟下游的容量表现不能外推到真实生产环境。".into(),
+        ),
+    }
+}
+
+pub fn rpt_warmup_notice_parts(
+    converged: bool,
+    actual_s: f64,
+    reqs: u64,
+    lang: Lang,
+) -> (&'static str, String, String) {
+    match (lang, converged) {
+        (Lang::En, true) => (
+            "ok",
+            "Auto-Warmup Converged: ".into(),
+            format!("stabilized in {actual_s:.1}s ({reqs} warmup requests excluded from steady-state window)."),
+        ),
+        (Lang::En, false) => (
+            "warn",
+            "Auto-Warmup Cap Reached: ".into(),
+            format!("P95 did not fully stabilize within {actual_s:.1}s ({reqs} warmup requests excluded); check for overload or jitter."),
+        ),
+        (Lang::Zh, true) => (
+            "ok",
+            "自动稳态预热已收敛：".into(),
+            format!("耗时 {actual_s:.1}s 进入稳态（已剔除 {reqs} 次预热请求，仅统计稳态窗口）。"),
+        ),
+        (Lang::Zh, false) => (
+            "warn",
+            "自动预热触及上限：".into(),
+            format!("在 {actual_s:.1}s 内 P95 未完全收敛（已剔除 {reqs} 次预热请求），请关注目标是否已存在抖动或过载。"),
+        ),
+    }
+}
+
+pub fn rpt_cold_start_notice_parts(
+    open_ms: f64,
+    steady_ms: f64,
+    ratio: f64,
+    lang: Lang,
+) -> (String, String) {
+    match lang {
+        Lang::En => (
+            "Cold-Start Skew Detected: ".into(),
+            format!("opening P95 ({open_ms:.1}ms) was {ratio:.1}x steady P95 ({steady_ms:.1}ms). Enable --warmup (or load.warmup: true) for cleaner steady-state baselines."),
+        ),
+        Lang::Zh => (
+            "检测到冷启动延迟毛刺：".into(),
+            format!("起始窗口 P95（{open_ms:.1}ms）为稳态窗口（{steady_ms:.1}ms）的 {ratio:.1} 倍，建议开启 --warmup（或 load.warmup: true）自动剔除预热阶段。"),
+        ),
+    }
+}
+
+pub fn rpt_gaps_list_text(joined: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Recorded gaps: {joined}"),
+        Lang::Zh => format!("记录缺口项：{joined}"),
     }
 }
 
@@ -2094,48 +2282,6 @@ pub fn rpt_lat_seg_lbl(kind: &str, pct_val: f64, lang: Lang) -> String {
         ("recv", Lang::En) if pct_val >= 12.0 => format!("Transfer {pct_val:.0}%"),
         ("recv", Lang::Zh) if pct_val >= 12.0 => format!("传输 {pct_val:.0}%"),
         _ => String::new(),
-    }
-}
-
-pub fn rpt_server_cmp_note(
-    queued: bool,
-    srv_avg: &str,
-    ttfb_p50: &str,
-    ttfb_p95: &str,
-    lang: Lang,
-) -> String {
-    let client_txt = if !ttfb_p50.is_empty() {
-        match lang {
-            Lang::En => format!("P50 {ttfb_p50} ms / P95 {ttfb_p95} ms"),
-            Lang::Zh => format!("P50 {ttfb_p50} ms / P95 {ttfb_p95} ms"),
-        }
-    } else {
-        format!("P95 {ttfb_p95} ms")
-    };
-    match (queued, lang) {
-        (true, Lang::En) => format!(
-            r#"<div class="server-cmp">Internal server average is only <strong>{srv_avg} ms</strong>, far below client TTFB ({client_txt}) → likely <strong>Ingress / gateway queueing</strong>.</div>"#
-        ),
-        (true, Lang::Zh) => format!(
-            r#"<div class="server-cmp">服务端应用内部平均耗时仅 <strong>{srv_avg} ms</strong>，远低于客户端 TTFB（{client_txt}），耗时主要卡在 <strong>Ingress / 网关排队</strong>。</div>"#
-        ),
-        (false, Lang::En) => format!(
-            r#"<div class="server-cmp">Internal server average <strong>{srv_avg} ms</strong> vs. client TTFB ({client_txt}) → <strong>global Ingress/gateway queueing ruled out; delay occurs inside the app/downstream</strong>.</div>"#
-        ),
-        (false, Lang::Zh) => format!(
-            r#"<div class="server-cmp">服务端应用内部平均耗时 <strong>{srv_avg} ms</strong>，对比客户端 TTFB（{client_txt}）→ <strong>已排除全局 Ingress/网关排队，延迟发生在应用内部或慢接口下游</strong>。</div>"#
-        ),
-    }
-}
-
-pub fn rpt_l3_bar_hdr(e2e_p95: &str, total: i64, ok: i64, fail: i64, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!(
-            r#"<div class="line"><strong>Multi-Service E2E P95 Latency Breakdown (E2E P95 {e2e_p95} ms)</strong><small>{total} correlated traces · {ok} completed · {fail} failed</small></div>"#
-        ),
-        Lang::Zh => format!(
-            r#"<div class="line"><strong>多服务端到端 P95 耗时分布（E2E P95 {e2e_p95} ms）</strong><small>关联链路 {total} 条 · 完成 {ok} · 失败 {fail}</small></div>"#
-        ),
     }
 }
 
@@ -2152,25 +2298,6 @@ pub fn rpt_l3_late_probe_txt(
         (_, true, Lang::Zh) => format!("未通过（HTTP {status}）"),
         (_, false, Lang::En) => "Not configured".into(),
         (_, false, Lang::Zh) => "未配置".into(),
-    }
-}
-
-pub fn rpt_l3_resil_bar(
-    late_esc: &str,
-    retries: i64,
-    dups: i64,
-    restarts: i64,
-    late_rej: i64,
-    marker_rej: i64,
-    lang: Lang,
-) -> String {
-    match lang {
-        Lang::En => format!(
-            r#"<div class="bar-card" style="margin-top:12px"><div class="line"><strong>Isolation Resilience &amp; Events</strong><small>Late-callback probe: {late_esc}</small></div><div class="bar-legend"><span>Retries: <strong>{retries}</strong></span><span>Duplicate deliveries: <strong>{dups}</strong></span><span>Consumer restarts: <strong>{restarts}</strong></span><span>Late callbacks rejected: <strong>{late_rej}</strong></span><span>Unmarked rejected: <strong>{marker_rej}</strong></span></div></div>"#
-        ),
-        Lang::Zh => format!(
-            r#"<div class="bar-card" style="margin-top:12px"><div class="line"><strong>隔离韧性与事件统计</strong><small>晚到回调探针：{late_esc}</small></div><div class="bar-legend"><span>累计重试：<strong>{retries}</strong></span><span>重复投递：<strong>{dups}</strong></span><span>消费者重启：<strong>{restarts}</strong></span><span>晚到回调拒绝：<strong>{late_rej}</strong></span><span>无标记拒绝：<strong>{marker_rej}</strong></span></div></div>"#
-        ),
     }
 }
 
@@ -2214,17 +2341,6 @@ pub fn rpt_l2_stage_detail(
         (4, _, Lang::En) => format!("Cleanup HTTP {a} ({b}s) · Residue check remaining: {c}."),
         (4, _, Lang::Zh) => format!("清理状态 HTTP {a}（{b}s） · 残留核验剩余 {c} 条。"),
         _ => String::new(),
-    }
-}
-
-pub fn rpt_l2_mock_warn(mocks_esc: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!(
-            "<aside>Isolation contract includes mocked dependencies ({mocks_esc}): <strong>mocked downstream capacity cannot be extrapolated to production.</strong></aside>"
-        ),
-        Lang::Zh => format!(
-            "<aside>隔离声明包含模拟依赖（{mocks_esc}）：<strong>模拟下游的容量表现不能外推到真实生产环境。</strong></aside>"
-        ),
     }
 }
 
@@ -2647,7 +2763,7 @@ pub struct DepDbEngineSubcheck<'a> {
     pub degraded: bool,
 }
 
-pub fn rpt_dep_db_engine_li(d: &DepDbEngineSubcheck<'_>, lang: Lang) -> String {
+pub fn rpt_dep_db_engine_entry(d: &DepDbEngineSubcheck<'_>, lang: Lang) -> SubcheckEntry {
     let mut parts: Vec<String> = Vec::new();
     if let Some(v) = d.tmp_spill {
         parts.push(match lang {
@@ -2691,21 +2807,33 @@ pub fn rpt_dep_db_engine_li(d: &DepDbEngineSubcheck<'_>, lang: Lang) -> String {
         parts.join(" · ")
     };
     match (d.degraded, lang) {
-        (true, Lang::En) => format!(
-            r#"<li class="sub-bad">● DB engine <code>{}</code> ({}) bottleneck: {}</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (true, Lang::En) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "DB engine ",
+            d.name_esc,
+            format!(" ({}) bottleneck: {summary}", d.engine_esc),
         ),
-        (true, Lang::Zh) => format!(
-            r#"<li class="sub-bad">● 数据库引擎 <code>{}</code>（{}）内部瓶颈：{}</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (true, Lang::Zh) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "数据库引擎 ",
+            d.name_esc,
+            format!("（{}）内部瓶颈：{summary}", d.engine_esc),
         ),
-        (false, Lang::En) => format!(
-            r#"<li class="sub-ok">✓ DB engine <code>{}</code> ({}) healthy ({})</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (false, Lang::En) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "DB engine ",
+            d.name_esc,
+            format!(" ({}) healthy ({summary})", d.engine_esc),
         ),
-        (false, Lang::Zh) => format!(
-            r#"<li class="sub-ok">✓ 数据库引擎 <code>{}</code>（{}）健康（{}）</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (false, Lang::Zh) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "数据库引擎 ",
+            d.name_esc,
+            format!("（{}）健康（{summary}）", d.engine_esc),
         ),
     }
 }
@@ -2885,7 +3013,7 @@ pub struct DepCacheEngineSubcheck<'a> {
     pub degraded: bool,
 }
 
-pub fn rpt_dep_cache_engine_li(d: &DepCacheEngineSubcheck<'_>, lang: Lang) -> String {
+pub fn rpt_dep_cache_engine_entry(d: &DepCacheEngineSubcheck<'_>, lang: Lang) -> SubcheckEntry {
     let mut parts: Vec<String> = Vec::new();
     if let Some(v) = d.hit_ratio_min {
         parts.push(match lang {
@@ -2923,21 +3051,33 @@ pub fn rpt_dep_cache_engine_li(d: &DepCacheEngineSubcheck<'_>, lang: Lang) -> St
         parts.join(" · ")
     };
     match (d.degraded, lang) {
-        (true, Lang::En) => format!(
-            r#"<li class="sub-bad">● Cache engine <code>{}</code> ({}) bottleneck: {}</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (true, Lang::En) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "Cache engine ",
+            d.name_esc,
+            format!(" ({}) bottleneck: {summary}", d.engine_esc),
         ),
-        (true, Lang::Zh) => format!(
-            r#"<li class="sub-bad">● 缓存引擎 <code>{}</code>（{}）内部瓶颈：{}</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (true, Lang::Zh) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "缓存引擎 ",
+            d.name_esc,
+            format!("（{}）内部瓶颈：{summary}", d.engine_esc),
         ),
-        (false, Lang::En) => format!(
-            r#"<li class="sub-ok">✓ Cache engine <code>{}</code> ({}) healthy ({})</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (false, Lang::En) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "Cache engine ",
+            d.name_esc,
+            format!(" ({}) healthy ({summary})", d.engine_esc),
         ),
-        (false, Lang::Zh) => format!(
-            r#"<li class="sub-ok">✓ 缓存引擎 <code>{}</code>（{}）健康（{}）</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (false, Lang::Zh) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "缓存引擎 ",
+            d.name_esc,
+            format!("（{}）健康（{summary}）", d.engine_esc),
         ),
     }
 }
@@ -2953,7 +3093,7 @@ pub struct DepMqEngineSubcheck<'a> {
     pub degraded: bool,
 }
 
-pub fn rpt_dep_mq_engine_li(d: &DepMqEngineSubcheck<'_>, lang: Lang) -> String {
+pub fn rpt_dep_mq_engine_entry(d: &DepMqEngineSubcheck<'_>, lang: Lang) -> SubcheckEntry {
     let mut parts: Vec<String> = Vec::new();
     if let Some(v) = d.lag_peak {
         parts.push(match lang {
@@ -2992,21 +3132,33 @@ pub fn rpt_dep_mq_engine_li(d: &DepMqEngineSubcheck<'_>, lang: Lang) -> String {
         parts.join(" · ")
     };
     match (d.degraded, lang) {
-        (true, Lang::En) => format!(
-            r#"<li class="sub-bad">● MQ engine <code>{}</code> ({}) bottleneck: {}</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (true, Lang::En) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "MQ engine ",
+            d.name_esc,
+            format!(" ({}) bottleneck: {summary}", d.engine_esc),
         ),
-        (true, Lang::Zh) => format!(
-            r#"<li class="sub-bad">● 消息队列 <code>{}</code>（{}）内部瓶颈：{}</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (true, Lang::Zh) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "消息队列 ",
+            d.name_esc,
+            format!("（{}）内部瓶颈：{summary}", d.engine_esc),
         ),
-        (false, Lang::En) => format!(
-            r#"<li class="sub-ok">✓ MQ engine <code>{}</code> ({}) healthy ({})</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (false, Lang::En) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "MQ engine ",
+            d.name_esc,
+            format!(" ({}) healthy ({summary})", d.engine_esc),
         ),
-        (false, Lang::Zh) => format!(
-            r#"<li class="sub-ok">✓ 消息队列 <code>{}</code>（{}）健康（{}）</li>"#,
-            d.name_esc, d.engine_esc, summary
+        (false, Lang::Zh) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "消息队列 ",
+            d.name_esc,
+            format!("（{}）健康（{summary}）", d.engine_esc),
         ),
     }
 }
@@ -3098,50 +3250,98 @@ pub fn tuning_middleware_profile_guardrail(lang: Lang) -> String {
     }
 }
 
-pub fn rpt_signal_profile_li(
+pub fn rpt_signal_profile_entry(
     kind: &str,
-    name_esc: &str,
-    engine_esc: &str,
-    summary_esc: &str,
+    name: &str,
+    engine: &str,
+    summary: &str,
     degraded: bool,
     lang: Lang,
-) -> String {
+) -> SubcheckEntry {
     match (kind, degraded, lang) {
-        ("gateway", true, Lang::En) => format!(
-            r#"<li class="sub-bad">● Gateway <code>{name_esc}</code> ({engine_esc}) bottleneck: {summary_esc}</li>"#
+        ("gateway", true, Lang::En) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "Gateway ",
+            name,
+            format!(" ({engine}) bottleneck: {summary}"),
         ),
-        ("gateway", true, Lang::Zh) => format!(
-            r#"<li class="sub-bad">● 网关引擎 <code>{name_esc}</code>（{engine_esc}）瓶颈：{summary_esc}</li>"#
+        ("gateway", true, Lang::Zh) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "网关引擎 ",
+            name,
+            format!("（{engine}）瓶颈：{summary}"),
         ),
-        ("gateway", false, Lang::En) => format!(
-            r#"<li class="sub-ok">✓ Gateway <code>{name_esc}</code> ({engine_esc}) healthy ({summary_esc})</li>"#
+        ("gateway", false, Lang::En) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "Gateway ",
+            name,
+            format!(" ({engine}) healthy ({summary})"),
         ),
-        ("gateway", false, Lang::Zh) => format!(
-            r#"<li class="sub-ok">✓ 网关引擎 <code>{name_esc}</code>（{engine_esc}）健康（{summary_esc}）</li>"#
+        ("gateway", false, Lang::Zh) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "网关引擎 ",
+            name,
+            format!("（{engine}）健康（{summary}）"),
         ),
-        ("runtime", true, Lang::En) => format!(
-            r#"<li class="sub-bad">● Runtime <code>{engine_esc}</code> saturation: {summary_esc}</li>"#
+        ("runtime", true, Lang::En) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "Runtime ",
+            engine,
+            format!(" saturation: {summary}"),
         ),
-        ("runtime", true, Lang::Zh) => format!(
-            r#"<li class="sub-bad">● 运行时 <code>{engine_esc}</code> 饱和瓶颈：{summary_esc}</li>"#
+        ("runtime", true, Lang::Zh) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "运行时 ",
+            engine,
+            format!(" 饱和瓶颈：{summary}"),
         ),
-        ("runtime", false, Lang::En) => format!(
-            r#"<li class="sub-ok">✓ Runtime <code>{engine_esc}</code> healthy ({summary_esc})</li>"#
+        ("runtime", false, Lang::En) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "Runtime ",
+            engine,
+            format!(" healthy ({summary})"),
         ),
-        ("runtime", false, Lang::Zh) => format!(
-            r#"<li class="sub-ok">✓ 运行时 <code>{engine_esc}</code> 健康（{summary_esc}）</li>"#
+        ("runtime", false, Lang::Zh) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "运行时 ",
+            engine,
+            format!(" 健康（{summary}）"),
         ),
-        (_, true, Lang::En) => format!(
-            r#"<li class="sub-bad">● Middleware <code>{name_esc}</code> ({engine_esc}) bottleneck: {summary_esc}</li>"#
+        (_, true, Lang::En) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "Middleware ",
+            name,
+            format!(" ({engine}) bottleneck: {summary}"),
         ),
-        (_, true, Lang::Zh) => format!(
-            r#"<li class="sub-bad">● 中间件引擎 <code>{name_esc}</code>（{engine_esc}）内部瓶颈：{summary_esc}</li>"#
+        (_, true, Lang::Zh) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "中间件引擎 ",
+            name,
+            format!("（{engine}）内部瓶颈：{summary}"),
         ),
-        (_, false, Lang::En) => format!(
-            r#"<li class="sub-ok">✓ Middleware <code>{name_esc}</code> ({engine_esc}) healthy ({summary_esc})</li>"#
+        (_, false, Lang::En) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "Middleware ",
+            name,
+            format!(" ({engine}) healthy ({summary})"),
         ),
-        (_, false, Lang::Zh) => format!(
-            r#"<li class="sub-ok">✓ 中间件引擎 <code>{name_esc}</code>（{engine_esc}）健康（{summary_esc}）</li>"#
+        (_, false, Lang::Zh) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "中间件引擎 ",
+            name,
+            format!("（{engine}）健康（{summary}）"),
         ),
     }
 }
@@ -3168,19 +3368,25 @@ pub fn hyp_cpu_profile_summary(top_fns: &[serde_json::Value], lang: Lang) -> Str
     }
 }
 
-pub fn rpt_cpu_profile_li(source_esc: &str, top_esc: &str, dominant: bool, lang: Lang) -> String {
+pub fn rpt_cpu_profile_entry(source: &str, top: &str, dominant: bool, lang: Lang) -> SubcheckEntry {
     match (dominant, lang) {
-        (true, Lang::En) => {
-            format!(r#"<li class="sub-bad">● CPU profile ({source_esc}) hotspots: {top_esc}</li>"#)
-        }
-        (true, Lang::Zh) => {
-            format!(r#"<li class="sub-bad">● CPU 剖析（{source_esc}）热点函数：{top_esc}</li>"#)
-        }
-        (false, Lang::En) => {
-            format!(r#"<li class="sub-ok">✓ CPU profile ({source_esc}) attached: {top_esc}</li>"#)
-        }
+        (true, Lang::En) => SubcheckEntry::plain(
+            "sub-bad",
+            "●",
+            format!("CPU profile ({source}) hotspots: {top}"),
+        ),
+        (true, Lang::Zh) => SubcheckEntry::plain(
+            "sub-bad",
+            "●",
+            format!("CPU 剖析（{source}）热点函数：{top}"),
+        ),
+        (false, Lang::En) => SubcheckEntry::plain(
+            "sub-ok",
+            "✓",
+            format!("CPU profile ({source}) attached: {top}"),
+        ),
         (false, Lang::Zh) => {
-            format!(r#"<li class="sub-ok">✓ 已关联 CPU 剖析（{source_esc}）：{top_esc}</li>"#)
+            SubcheckEntry::plain("sub-ok", "✓", format!("已关联 CPU 剖析（{source}）：{top}"))
         }
     }
 }
@@ -3228,36 +3434,9 @@ pub fn scaling_signal_msg(code: &str, value: f64, lang: Lang) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn rpt_scaling_card(
-    br: i64,
-    cr: i64,
-    ratio: f64,
-    gain_s: &str,
-    eff_s: &str,
-    p95_s: &str,
-    cpu_eff_s: &str,
-    sigs_html: &str,
-    lang: Lang,
-) -> String {
-    let h = lang.t("Multi-Replica Scaling Linearity", "多副本水平扩展线性度");
-    let cols = lang.t(
-        "<tr><th>Replicas</th><th>Replica Ratio</th><th>Throughput Gain</th><th>Scaling Efficiency</th><th>P95 Amplification</th><th>Per-Core Efficiency</th></tr>",
-        "<tr><th>副本变化</th><th>副本倍数</th><th>吞吐增益</th><th>扩展效率</th><th>P95 放大倍数</th><th>单核效率比</th></tr>",
-    );
-    let sig_block = if sigs_html.is_empty() {
-        String::new()
-    } else {
-        format!(r#"<ul class="clean">{sigs_html}</ul>"#)
-    };
-    format!(
-        r#"<h2>{h}</h2><div class="pane"><table><thead>{cols}</thead><tbody><tr><td>{br} → {cr}</td><td class="num">{ratio:.2}x</td><td class="num">{gain_s}</td><td class="num"><strong>{eff_s}</strong></td><td class="num">{p95_s}</td><td class="num">{cpu_eff_s}</td></tr></tbody></table>{sig_block}</div>"#
-    )
-}
-
-pub fn rpt_dep_subcheck_li(d: &DepSubcheck<'_>, lang: Lang) -> String {
+pub fn rpt_dep_subcheck_entry(d: &DepSubcheck<'_>, lang: Lang) -> SubcheckEntry {
     let DepSubcheck {
-        name_esc,
+        name_esc: name,
         kind,
         is_mock,
         cpu_pct,
@@ -3266,29 +3445,61 @@ pub fn rpt_dep_subcheck_li(d: &DepSubcheck<'_>, lang: Lang) -> String {
         degraded,
     } = d;
     match (*is_mock, *degraded, lang) {
-        (true, true, Lang::En) => format!(
-            r#"<li class="sub-bad">● Mock fixture <code>{name_esc}</code> ({kind} · mock) overloaded (distorts measurement): CPU {cpu_pct} · CFS throttle {thr_pct} · Mem {mem_pct}</li>"#
+        (true, true, Lang::En) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "Mock fixture ",
+            *name,
+            format!(" ({kind} · mock) overloaded (distorts measurement): CPU {cpu_pct} · CFS throttle {thr_pct} · Mem {mem_pct}"),
         ),
-        (true, true, Lang::Zh) => format!(
-            r#"<li class="sub-bad">● Mock 夹具 <code>{name_esc}</code>（{kind} · mock）过载（导致测量失真）：CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}</li>"#
+        (true, true, Lang::Zh) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "Mock 夹具 ",
+            *name,
+            format!("（{kind} · mock）过载（导致测量失真）：CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}"),
         ),
-        (true, false, Lang::En) => format!(
-            r#"<li class="sub-ok">✓ Mock fixture <code>{name_esc}</code> ({kind} · mock) healthy (CPU {cpu_pct} · CFS {thr_pct} · Mem {mem_pct})</li>"#
+        (true, false, Lang::En) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "Mock fixture ",
+            *name,
+            format!(" ({kind} · mock) healthy (CPU {cpu_pct} · CFS {thr_pct} · Mem {mem_pct})"),
         ),
-        (true, false, Lang::Zh) => format!(
-            r#"<li class="sub-ok">✓ Mock 夹具 <code>{name_esc}</code>（{kind} · mock）健康（CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}）</li>"#
+        (true, false, Lang::Zh) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "Mock 夹具 ",
+            *name,
+            format!("（{kind} · mock）健康（CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}）"),
         ),
-        (false, true, Lang::En) => format!(
-            r#"<li class="sub-bad">● Dependency <code>{name_esc}</code> ({kind}) bottleneck: CPU {cpu_pct} · CFS throttle {thr_pct} · Mem {mem_pct}</li>"#
+        (false, true, Lang::En) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "Dependency ",
+            *name,
+            format!(" ({kind}) bottleneck: CPU {cpu_pct} · CFS throttle {thr_pct} · Mem {mem_pct}"),
         ),
-        (false, true, Lang::Zh) => format!(
-            r#"<li class="sub-bad">● 依赖 <code>{name_esc}</code>（{kind}）受限：CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}</li>"#
+        (false, true, Lang::Zh) => SubcheckEntry::coded(
+            "sub-bad",
+            "●",
+            "依赖 ",
+            *name,
+            format!("（{kind}）受限：CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}"),
         ),
-        (false, false, Lang::En) => format!(
-            r#"<li class="sub-ok">✓ Dependency <code>{name_esc}</code> ({kind}) healthy (CPU {cpu_pct} · CFS {thr_pct} · Mem {mem_pct})</li>"#
+        (false, false, Lang::En) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "Dependency ",
+            *name,
+            format!(" ({kind}) healthy (CPU {cpu_pct} · CFS {thr_pct} · Mem {mem_pct})"),
         ),
-        (false, false, Lang::Zh) => format!(
-            r#"<li class="sub-ok">✓ 依赖 <code>{name_esc}</code>（{kind}）健康（CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}）</li>"#
+        (false, false, Lang::Zh) => SubcheckEntry::coded(
+            "sub-ok",
+            "✓",
+            "依赖 ",
+            *name,
+            format!("（{kind}）健康（CPU {cpu_pct} · CFS 限流 {thr_pct} · 内存 {mem_pct}）"),
         ),
     }
 }
@@ -3422,15 +3633,6 @@ pub fn hyp_async_starvation_summary(
                 "同一接口 `{step}` 的异步完成顺序出现显著逆序超车（{ov_pct:.0}% 后提交任务比先提交任务更早完成）{spread_zh}，指向后台队列调度不公平、拉取排序偏向或热点分片饥饿。"
             ),
         }
-    }
-}
-
-pub fn rpt_l2_fairness_warn(summary_esc: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => {
-            format!("<aside><strong>Async queue fairness alert:</strong> {summary_esc}</aside>")
-        }
-        Lang::Zh => format!("<aside><strong>异步队列公平性告警：</strong>{summary_esc}</aside>"),
     }
 }
 
@@ -3677,44 +3879,6 @@ pub fn diag_cold_start_md_line(open_ms: f64, steady_ms: f64, ratio: f64, lang: L
     }
 }
 
-pub fn rpt_warmup_notice_html(converged: bool, actual_s: f64, reqs: u64, lang: Lang) -> String {
-    match lang {
-        Lang::En => {
-            if converged {
-                format!(
-                    "<div class=\"notice ok\"><strong>Auto-Warmup Converged</strong>: stabilized in {actual_s:.1}s ({reqs} warmup requests excluded from steady-state window).</div>"
-                )
-            } else {
-                format!(
-                    "<div class=\"notice warn\"><strong>Auto-Warmup Cap Reached</strong>: P95 did not fully stabilize within {actual_s:.1}s ({reqs} warmup requests excluded); check for overload or jitter.</div>"
-                )
-            }
-        }
-        Lang::Zh => {
-            if converged {
-                format!(
-                    "<div class=\"notice ok\"><strong>自动稳态预热已收敛</strong>：耗时 {actual_s:.1}s 进入稳态（已剔除 {reqs} 次预热请求，仅统计稳态窗口）。</div>"
-                )
-            } else {
-                format!(
-                    "<div class=\"notice warn\"><strong>自动预热触及上限</strong>：在 {actual_s:.1}s 内 P95 未完全收敛（已剔除 {reqs} 次预热请求），请关注目标是否已存在抖动或过载。</div>"
-                )
-            }
-        }
-    }
-}
-
-pub fn rpt_cold_start_notice_html(open_ms: f64, steady_ms: f64, ratio: f64, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!(
-            "<div class=\"notice warn\"><strong>Cold-Start Skew Detected</strong>: opening P95 ({open_ms:.1}ms) was {ratio:.1}x steady P95 ({steady_ms:.1}ms). Enable <code>--warmup</code> (or <code>load.warmup: true</code>) for cleaner steady-state baselines.</div>"
-        ),
-        Lang::Zh => format!(
-            "<div class=\"notice warn\"><strong>检测到冷启动延迟毛刺</strong>：起始窗口 P95（{open_ms:.1}ms）为稳态窗口（{steady_ms:.1}ms）的 {ratio:.1} 倍，建议开启 <code>--warmup</code>（或 <code>load.warmup: true</code>）自动剔除预热阶段。</div>"
-        ),
-    }
-}
-
 pub fn quick_term(key: &str, lang: Lang) -> &'static str {
     match key {
         "title" => lang.t("LoadCompass Quick", "LoadCompass 快速探测"),
@@ -3815,10 +3979,10 @@ pub fn quick_term_ws(recv: u64, comp_pct: f64, rtt50: f64, rtt95: f64, lang: Lan
     }
 }
 
-pub fn rpt_bystep_heading(sel_note: &str, count: usize, lang: Lang) -> String {
+pub fn rpt_bystep_sub(sel_note: &str, count: usize, lang: Lang) -> String {
     match lang {
-        Lang::En => format!("<h2>Per-Endpoint Traffic &amp; Latency Breakdown <small>{sel_note} · {count} endpoints</small></h2>"),
-        Lang::Zh => format!("<h2>分接口流量与延迟拆解 <small>{sel_note} · 共 {count} 个接口</small></h2>"),
+        Lang::En => format!("{sel_note} · {count} endpoints"),
+        Lang::Zh => format!("{sel_note} · 共 {count} 个接口"),
     }
 }
 
@@ -3909,56 +4073,41 @@ pub fn rpt_hero_hold_inc(steady_rps: &str, p95: &str, lang: Lang) -> String {
     }
 }
 
-pub fn rpt_hero_inv_explainer(p95: &str, max_conc: i64, dropped: i64, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!(
-            r#"<div class="hero-note"><strong>Why is the verdict marked "Invalid Measurement"?</strong> Latency surged to <strong>{p95} ms</strong> and saturated all {max_conc} generator concurrency slots, causing {dropped} dropped iterations. While the bottleneck above is exposed, strict accounting refuses to claim this throughput as a valid lower bound; address the bottleneck first and retest with a higher concurrency cap.</div>"#
-        ),
-        Lang::Zh => format!(
-            r#"<div class="hero-note"><strong>为什么顶部标注「测量失真」？</strong>本次接口延迟已飙升至 <strong>{p95} ms</strong>，同时把压测机 {max_conc} 个并发槽位全部占满导致掉迭代（{dropped} 次）。因此虽然已暴露上述核心瓶颈，但严格口径下不能将本次流量作为有效容量下界；建议先排查上述瓶颈，再以更高并发上限复测。</div>"#
-        ),
-    }
-}
-
-pub fn rpt_layers_heading(cleared: usize, suspect: usize, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("<h2>6-Layer Elimination &amp; Bottleneck Isolation <small>{cleared} cleared · {suspect} suspect</small></h2>"),
-        Lang::Zh => format!("<h2>分层排障与瓶颈定位 <small>已排除 {cleared} 层 · 高危聚焦 {suspect} 层</small></h2>"),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn rpt_kpi_cards(
-    planned_rps: &str,
-    steady_rps: &str,
-    arr_pct: &str,
-    dropped: i64,
-    peak_vus: &str,
-    max_conc: i64,
-    biz_req_pct: &str,
-    biz_iter_pct: &str,
-    http_ok_pct: &str,
-    http_fail: i64,
-    p95_cap_esc: &str,
-    p95_cls: &str,
+pub fn rpt_hero_inv_explainer_parts(
     p95: &str,
-    p50: &str,
-    p99: &str,
-    max_lat: &str,
-    lat_obs: i64,
-    cpu_pct_esc: &str,
-    cpu_peak: &str,
-    mem_pct_esc: &str,
-    deps_lbl: &str,
-    rec_lbl: &str,
+    max_conc: i64,
+    dropped: i64,
     lang: Lang,
-) -> String {
+) -> (&'static str, String) {
     match lang {
-        Lang::En => format!(
-            r#"<section class="kpi-grid"><article><strong>Actual Arrival <small>/ plan {planned_rps}</small></strong><p>{steady_rps} <small>req/s</small></p><div class="kpi-sub"><span>Ratio {arr_pct}</span><span>Drop {dropped} · VU {peak_vus}/{max_conc}</span></div></article><article><strong>Business &amp; HTTP</strong><p>{biz_req_pct} <small>biz ok</small></p><div class="kpi-sub"><span>Iter {biz_iter_pct}</span><span>HTTP {http_ok_pct} · Fail {http_fail}</span></div></article><article><strong>Latency <small>{p95_cap_esc}</small></strong><p class="{p95_cls}">{p95} <small>ms P95</small></p><div class="kpi-sub"><span>P50 {p50} · P99 {p99}</span><span>Max {max_lat} · n={lat_obs}</span></div></article><article><strong>Service Resources <small>/ {cpu_pct_esc}</small></strong><p>{cpu_peak} <small>cores CPU</small></p><div class="kpi-sub"><span>{mem_pct_esc}</span><span>Deps {deps_lbl} · Rec {rec_lbl}</span></div></article></section>"#
+        Lang::En => (
+            "Why is the verdict marked \"Invalid Measurement\"?",
+            format!(
+                "Latency surged to {p95} ms and saturated all {max_conc} generator concurrency slots, causing {dropped} dropped iterations. While the bottleneck above is exposed, strict accounting refuses to claim this throughput as a valid lower bound; address the bottleneck first and retest with a higher concurrency cap."
+            ),
         ),
-        Lang::Zh => format!(
-            r#"<section class="kpi-grid"><article><strong>实际到达 <small>/ 计划 {planned_rps}</small></strong><p>{steady_rps} <small>req/s</small></p><div class="kpi-sub"><span>达标 {arr_pct}</span><span>掉迭代 {dropped} · VU {peak_vus}/{max_conc}</span></div></article><article><strong>业务与协议成功</strong><p>{biz_req_pct} <small>请求成功</small></p><div class="kpi-sub"><span>终态/迭代 {biz_iter_pct}</span><span>HTTP {http_ok_pct} · 失败 {http_fail}</span></div></article><article><strong>请求延迟 <small>{p95_cap_esc}</small></strong><p class="{p95_cls}">{p95} <small>ms P95</small></p><div class="kpi-sub"><span>P50 {p50} · P99 {p99}</span><span>Max {max_lat} · 样本 {lat_obs}</span></div></article><article><strong>服务端资源 <small>/ {cpu_pct_esc}</small></strong><p>{cpu_peak} <small>核 CPU</small></p><div class="kpi-sub"><span>{mem_pct_esc}</span><span>依赖 {deps_lbl} · 恢复 {rec_lbl}</span></div></article></section>"#
+        Lang::Zh => (
+            "为什么顶部标注「测量失真」？",
+            format!(
+                "本次接口延迟已飙升至 {p95} ms，同时把压测机 {max_conc} 个并发槽位全部占满导致掉迭代（{dropped} 次）。因此虽然已暴露上述核心瓶颈，但严格口径下不能将本次流量作为有效容量下界；建议先排查上述瓶颈，再以更高并发上限复测。"
+            ),
+        ),
+    }
+}
+
+pub fn rpt_layers_heading_parts(
+    cleared: usize,
+    suspect: usize,
+    lang: Lang,
+) -> (&'static str, String) {
+    match lang {
+        Lang::En => (
+            "6-Layer Elimination & Bottleneck Isolation",
+            format!("{cleared} cleared · {suspect} suspect"),
+        ),
+        Lang::Zh => (
+            "分层排障与瓶颈定位",
+            format!("已排除 {cleared} 层 · 高危聚焦 {suspect} 层"),
         ),
     }
 }
@@ -4059,6 +4208,55 @@ pub fn rpt_mem_txt(peak: &str, pct_str: Option<&str>, lang: Lang) -> String {
     }
 }
 
+pub fn rpt_kpi_plan(planned: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("/ plan {planned}"),
+        Lang::Zh => format!("/ 计划 {planned}"),
+    }
+}
+
+pub fn rpt_kpi_ratio(ratio: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Ratio {ratio}"),
+        Lang::Zh => format!("达标 {ratio}"),
+    }
+}
+
+pub fn rpt_kpi_drop_vu(dropped: i64, peak_vus: &str, max_conc: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Drop {dropped} · VU {peak_vus}/{max_conc}"),
+        Lang::Zh => format!("掉迭代 {dropped} · VU {peak_vus}/{max_conc}"),
+    }
+}
+
+pub fn rpt_kpi_iter(iter_pct: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Iter {iter_pct}"),
+        Lang::Zh => format!("终态/迭代 {iter_pct}"),
+    }
+}
+
+pub fn rpt_kpi_http_fail(http_ok: &str, fail: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("HTTP {http_ok} · Fail {fail}"),
+        Lang::Zh => format!("HTTP {http_ok} · 失败 {fail}"),
+    }
+}
+
+pub fn rpt_kpi_max_samples(max_lat: &str, obs: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Max {max_lat} · n={obs}"),
+        Lang::Zh => format!("Max {max_lat} · 样本 {obs}"),
+    }
+}
+
+pub fn rpt_kpi_deps_rec(deps: &str, rec: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Deps {deps} · Rec {rec}"),
+        Lang::Zh => format!("依赖 {deps} · 恢复 {rec}"),
+    }
+}
+
 pub fn rpt_buckets_note(n: usize, lang: Lang) -> String {
     match lang {
         Lang::En => format!("{n} one-second buckets"),
@@ -4077,13 +4275,6 @@ pub fn rpt_appendix_summary(ces: usize, gaps: usize, hyps: usize, lang: Lang) ->
     }
 }
 
-pub fn rpt_gaps_list(joined_esc: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("<small>Recorded gaps: {joined_esc}</small>"),
-        Lang::Zh => format!("<small>记录缺口项：{joined_esc}</small>"),
-    }
-}
-
 pub fn exec_status_label(status: &str, lang: Lang) -> &str {
     match status {
         "passed" => lang.t("Run completed", "发压完整结束"),
@@ -4092,13 +4283,6 @@ pub fn exec_status_label(status: &str, lang: Lang) -> &str {
         "timeout" => lang.t("Run timed out", "发压超时中止"),
         "dry-run" => lang.t("Dry-run (no traffic)", "演练校验（未发压）"),
         other => other,
-    }
-}
-
-pub fn rpt_diag_subline(env_esc: &str, status_lbl: &str, win_esc: &str, lang: Lang) -> String {
-    match lang {
-        Lang::En => format!("Env <code>{env_esc}</code> · {status_lbl} · {win_esc}"),
-        Lang::Zh => format!("环境 <code>{env_esc}</code> · {status_lbl} · {win_esc}"),
     }
 }
 
@@ -4118,19 +4302,22 @@ pub fn rpt_trace_more_spans_summary(extra_count: usize, max_ms: &str, lang: Lang
     }
 }
 
-pub fn rpt_trace_step_hdr(
-    step_esc: &str,
+pub fn rpt_trace_step_parts(
     trace_count: usize,
     top_ms: &str,
     top_share: &str,
     lang: Lang,
-) -> String {
+) -> (&'static str, String, String) {
     match lang {
-        Lang::En => format!(
-            r#"<div class="line"><div><strong>Endpoint <code>{step_esc}</code></strong> <span class="badge">{trace_count} slow trace(s)</span></div><small>Top span {top_ms} ms ({top_share})</small></div>"#
+        Lang::En => (
+            "Endpoint ",
+            format!("{trace_count} slow trace(s)"),
+            format!("Top span {top_ms} ms ({top_share})"),
         ),
-        Lang::Zh => format!(
-            r#"<div class="line"><div><strong>接口 <code>{step_esc}</code></strong> <span class="badge">命中 {trace_count} 条慢链路</span></div><small>最慢 Span 占单请求 {top_ms} ms（{top_share}）</small></div>"#
+        Lang::Zh => (
+            "接口 ",
+            format!("命中 {trace_count} 条慢链路"),
+            format!("最慢 Span 占单请求 {top_ms} ms（{top_share}）"),
         ),
     }
 }
@@ -4269,18 +4456,24 @@ pub fn retest_trace_span_reason(
     }
 }
 
-pub fn rpt_cmp_subline(
-    env_esc: &str,
-    sc_esc: &str,
+pub fn rpt_cmp_subline_parts(
+    env: &str,
+    sc: &str,
     b_run: &str,
     b_v: &str,
     c_run: &str,
     c_v: &str,
     lang: Lang,
-) -> String {
+) -> (String, String) {
     match lang {
-        Lang::En => format!("{env_esc} / scenario {sc_esc}<br><small>Baseline {b_run} ({b_v}) vs. Candidate {c_run} ({c_v})</small>"),
-        Lang::Zh => format!("{env_esc}　/　场景 {sc_esc}<br><small>基线 {b_run} ({b_v})　vs　候选 {c_run} ({c_v})</small>"),
+        Lang::En => (
+            format!("{env} / scenario {sc}"),
+            format!("Baseline {b_run} ({b_v}) vs. Candidate {c_run} ({c_v})"),
+        ),
+        Lang::Zh => (
+            format!("{env}　/　场景 {sc}"),
+            format!("基线 {b_run} ({b_v})　vs　候选 {c_run} ({c_v})"),
+        ),
     }
 }
 
@@ -4383,20 +4576,24 @@ pub fn hyp_trace_span_summary(
     }
 }
 
-pub fn rpt_trace_bar_hdr(
+pub fn rpt_trace_bar_parts(
     backend: &str,
     found: u64,
     queried: u64,
     total_spans: u64,
     lang: Lang,
-) -> String {
+) -> (&'static str, String) {
     let b = if backend.is_empty() { "otlp" } else { backend };
     match lang {
-        Lang::En => format!(
-            r#"<div class="line"><strong>Top Internal Spans Share per Slow Trace</strong><small>Backend: {b} · {found}/{queried} traces found · {total_spans} spans aggregated</small></div>"#
+        Lang::En => (
+            "Top Internal Spans Share per Slow Trace",
+            format!(
+                "Backend: {b} · {found}/{queried} traces found · {total_spans} spans aggregated"
+            ),
         ),
-        Lang::Zh => format!(
-            r#"<div class="line"><strong>慢请求链路内部热点 Span 耗时占比</strong><small>追踪后端：{b} · 命中 {found}/{queried} 条链路 · 聚合 {total_spans} 个 Span</small></div>"#
+        Lang::Zh => (
+            "慢请求链路内部热点 Span 耗时占比",
+            format!("追踪后端：{b} · 命中 {found}/{queried} 条链路 · 聚合 {total_spans} 个 Span"),
         ),
     }
 }

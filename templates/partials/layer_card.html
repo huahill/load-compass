@@ -1,0 +1,15 @@
+<div class="layer-card {{ card.status_key }}{% if card.wide %} wide{% endif %}">
+  <div class="layer-head">
+    <div class="layer-title"><span class="layer-tag">{{ card.tag }}</span>{{ card.label }}</div>
+    <span class="badge {{ card.status_tone }}">{{ card.status_label }}</span>
+  </div>
+  <p class="layer-summary">{{ card.summary }}</p>
+  <div class="layer-ev">{{ card.evidence }}</div>
+  {% if !card.subchecks.is_empty() %}
+  <ul class="subchecks">
+    {% for sc in card.subchecks %}
+    <li class="{{ sc.cls }}">{{ sc.symbol }} {{ sc.prefix }}{% if !sc.code.is_empty() %}<code>{{ sc.code }}</code>{% endif %}{{ sc.suffix }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>

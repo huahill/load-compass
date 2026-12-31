@@ -35,7 +35,7 @@ flowchart LR
 | 无状态分片与离线 HDR 归并 | `src/merge.rs` | 速率/总迭代精确守恒（`--shard i/N`）、步长全局互斥 `{{iter}}`、纯 Rust 稀疏对数线性 HDR 直方图（最大相对误差 `< 0.4%`）、完整 `1..=N` 校验与按秒取 `max` 发压机余量防掩盖 |
 | 分布式链路与 CPU Profiling 联动 | `src/tracing.rs`、`src/profiling.rs` | 只读拉取 Tempo（OTLP JSON）/ Jaeger / Zipkin v2 链路 Span（含 `N+1` 检出）及 Pyroscope / `pprof -top` / 折叠栈热点函数摘要 |
 | 离线性能诊断 | `src/diagnosis.rs` | 四层流量口径、六层排障排除矩阵、数据库/缓存/MQ/网关/运行时及 Span/火焰图归因、五大通用机制调优杠杆（含异步队列公平性/饥饿检测）、L2 受理/终态双口径、L3 逐跳瓶颈与重试风暴/背压归因 |
-| 报告、回归、MCP 与国际化 | `src/report.rs`、`templates/*.html`、`templates/report.css`、`src/regression.rs`、`src/mcp.rs`、`src/i18n.rs` | 编译期 Askama 模板、零 JS 严格 CSP HTML、六维回归与多副本扩展线性度审计（`--mode scaling`）、严格只读/离线 stdio MCP Server（`lc mcp`）、集中式 `--lang en\|zh` 双语渲染 |
+| 报告、回归、MCP 与国际化 | `src/report.rs`、`templates/*.html`、`templates/partials/*.html`、`templates/report.css`、`src/regression.rs`、`src/mcp.rs`、`src/i18n.rs` | `src/report.rs` 仅组装强类型数据 ViewModel，所有卡片/表格/布局均由编译期 Askama 模板与局部模板渲染、零 JS 严格 CSP HTML、六维回归与多副本扩展线性度审计（`--mode scaling`）、严格只读/离线 stdio MCP Server（`lc mcp`）、集中式 `--lang en\|zh` 双语渲染 |
 
 ---
 

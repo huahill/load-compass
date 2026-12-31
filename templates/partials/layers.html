@@ -1,0 +1,28 @@
+{% if let Some(la) = layer_audit %}
+<h2>{{ la.heading }} <small>{{ la.subtitle }}</small></h2>
+{% if !la.cleared_cards.is_empty() %}
+<details class="cleared-bar">
+  <summary>
+    <div class="cleared-pills">
+      <strong>{{ la.cleared_prefix }}</strong>
+      {% for card in la.cleared_cards %}
+      <span class="cleared-pill" title="{{ card.evidence }}">{{ card.tag }} · {{ card.label }}</span>
+      {% endfor %}
+    </div>
+    <small>{{ la.cleared_toggle }}</small>
+  </summary>
+  <div class="layers-grid">
+    {% for card in la.cleared_cards %}
+    {% include "partials/layer_card.html" %}
+    {% endfor %}
+  </div>
+</details>
+{% endif %}
+{% if !la.focus_cards.is_empty() %}
+<div class="layers-grid">
+  {% for card in la.focus_cards %}
+  {% include "partials/layer_card.html" %}
+  {% endfor %}
+</div>
+{% endif %}
+{% endif %}

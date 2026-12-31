@@ -1,0 +1,170 @@
+{% if let Some(tm) = trace_main %}
+<h2>{{ tm.heading }}</h2>
+{% if !tm.notice_text.is_empty() %}
+<aside{% if tm.notice_danger %} class="danger"{% endif %}>{{ tm.notice_text }}</aside>
+{% endif %}
+{% if !tm.bar_segments.is_empty() %}
+<div class="bar-card">
+  <div class="line">
+    <strong>{{ tm.bar_title }}</strong>
+    <small>{{ tm.bar_subtitle }}</small>
+  </div>
+  <div class="bar-track">
+    {% for seg in tm.bar_segments %}
+    <div class="bar-seg" style="width:{{ seg.width_pct }}%;background:{{ seg.color }}" title="{{ seg.operation }}">{{ seg.short_label }}</div>
+    {% endfor %}
+  </div>
+  <div class="bar-legend">
+    {% for seg in tm.bar_segments %}
+    <span><i class="dot" style="background:{{ seg.color }}"></i><code title="{{ seg.operation }}">{{ seg.compact_op }}</code> ({{ seg.kind_label }}): {{ seg.total_ms }} ms ({{ seg.share_pct }})</span>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+{% if !tm.step_groups.is_empty() %}
+  {% for sg in tm.step_groups %}
+  <div class="step-trace-card">
+    <div class="line">
+      <div><strong>{{ sg.step_prefix }}<code>{{ sg.step_name }}</code></strong> <span class="badge">{{ sg.count_badge }}</span></div>
+      <small>{{ sg.top_summary }}</small>
+    </div>
+    <div class="pane">
+      <table class="wrap">
+        <thead>
+          <tr>
+            {% for col in tm.span_columns %}
+            <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+            {% endfor %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for sp in sg.primary_rows %}
+          <tr>
+            <td><code>{{ sp.operation }}</code>{% if sp.n_plus_one %} <span class="badge bad">{{ tm.n1_badge }}</span>{% endif %}{% if !sp.peer.is_empty() %}<small class="peer">{{ sp.peer }}</small>{% endif %}</td>
+            <td><span class="badge {{ sp.kind_tone }}">{{ sp.kind_label }}</span></td>
+            <td class="num">{{ sp.avg_calls }}</td>
+            <td class="num">{{ sp.p50_ms }}</td>
+            <td class="num">{{ sp.p95_ms }}</td>
+            <td class="num"><strong>{{ sp.total_ms }} ms</strong></td>
+            <td class="num"><strong>{{ sp.share }}</strong></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if !sg.extra_rows.is_empty() %}
+    <details class="sub-details">
+      <summary><span>{{ sg.extra_summary }}</span><small>{{ tm.toggle_label }}</small></summary>
+      <div class="pane">
+        <table class="wrap">
+          <thead>
+            <tr>
+              {% for col in tm.span_columns %}
+              <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+              {% endfor %}
+            </tr>
+          </thead>
+          <tbody>
+            {% for sp in sg.extra_rows %}
+            <tr>
+              <td><code>{{ sp.operation }}</code>{% if sp.n_plus_one %} <span class="badge bad">{{ tm.n1_badge }}</span>{% endif %}{% if !sp.peer.is_empty() %}<small class="peer">{{ sp.peer }}</small>{% endif %}</td>
+              <td><span class="badge {{ sp.kind_tone }}">{{ sp.kind_label }}</span></td>
+              <td class="num">{{ sp.avg_calls }}</td>
+              <td class="num">{{ sp.p50_ms }}</td>
+              <td class="num">{{ sp.p95_ms }}</td>
+              <td class="num"><strong>{{ sp.total_ms }} ms</strong></td>
+              <td class="num"><strong>{{ sp.share }}</strong></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else if !tm.flat_primary_rows.is_empty() %}
+<div class="pane">
+  <table class="wrap">
+    <thead>
+      <tr>
+        {% for col in tm.span_columns %}
+        <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for sp in tm.flat_primary_rows %}
+      <tr>
+        <td><code>{{ sp.operation }}</code>{% if sp.n_plus_one %} <span class="badge bad">{{ tm.n1_badge }}</span>{% endif %}{% if !sp.peer.is_empty() %}<small class="peer">{{ sp.peer }}</small>{% endif %}</td>
+        <td><span class="badge {{ sp.kind_tone }}">{{ sp.kind_label }}</span></td>
+        <td class="num">{{ sp.avg_calls }}</td>
+        <td class="num">{{ sp.p50_ms }}</td>
+        <td class="num">{{ sp.p95_ms }}</td>
+        <td class="num"><strong>{{ sp.total_ms }} ms</strong></td>
+        <td class="num"><strong>{{ sp.share }}</strong></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if !tm.flat_extra_rows.is_empty() %}
+<details class="sub-details">
+  <summary><span>{{ tm.flat_extra_summary }}</span><small>{{ tm.toggle_label }}</small></summary>
+  <div class="pane">
+    <table class="wrap">
+      <thead>
+        <tr>
+          {% for col in tm.span_columns %}
+          <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for sp in tm.flat_extra_rows %}
+        <tr>
+          <td><code>{{ sp.operation }}</code>{% if sp.n_plus_one %} <span class="badge bad">{{ tm.n1_badge }}</span>{% endif %}{% if !sp.peer.is_empty() %}<small class="peer">{{ sp.peer }}</small>{% endif %}</td>
+          <td><span class="badge {{ sp.kind_tone }}">{{ sp.kind_label }}</span></td>
+          <td class="num">{{ sp.avg_calls }}</td>
+          <td class="num">{{ sp.p50_ms }}</td>
+          <td class="num">{{ sp.p95_ms }}</td>
+          <td class="num"><strong>{{ sp.total_ms }} ms</strong></td>
+          <td class="num"><strong>{{ sp.share }}</strong></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% endif %}
+{% endif %}
+{% if !tm.sample_rows.is_empty() %}
+<details class="sub-details">
+  <summary><span>{{ tm.samples_summary }}</span><small>{{ tm.toggle_label }}</small></summary>
+  <div class="pane">
+    <table class="wrap trace-samples">
+      <thead>
+        <tr>
+          {% for col in tm.sample_columns %}
+          <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for tr in tm.sample_rows %}
+        <tr>
+          <td><code>{{ tr.trace_id }}</code></td>
+          <td>{{ tr.step }}</td>
+          <td class="num">{{ tr.status }}</td>
+          <td class="num">{{ tr.duration }}</td>
+          <td class="num">{{ tr.ttfb }}</td>
+          <td class="num">{{ tr.span_count }}</td>
+          <td>{% if !tr.top_span.is_empty() %}<code title="{{ tr.top_span }}">{{ tr.top_span_compact }}</code>{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% endif %}
+{% endif %}

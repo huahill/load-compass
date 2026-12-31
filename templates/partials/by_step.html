@@ -1,0 +1,30 @@
+{% if let Some(bs) = by_step %}
+<h2>{{ bs.heading }} <small>{{ bs.subtitle }}</small></h2>
+<div class="pane">
+  <table class="wrap">
+    <thead>
+      <tr>
+        {% for col in bs.columns %}
+        <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in bs.rows %}
+      <tr>
+        <td>
+          <strong>{{ row.name }}</strong>
+          {% for b in row.badges %} <span class="badge {{ b.tone }}">{{ b.label }}</span>{% endfor %}
+        </td>
+        <td class="num">{{ row.requests }} ({{ row.share }})</td>
+        <td class="num">{{ row.biz_rate }}</td>
+        <td class="num">{{ row.http_failed }}</td>
+        <td class="num">{{ row.p50_ms }}</td>
+        <td class="num"><strong>{{ row.p95_ms }}</strong></td>
+        <td class="num">{{ row.ttfb_p95_ms }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

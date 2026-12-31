@@ -116,7 +116,8 @@ struct HeroView<'a> {
     q3: &'a str,
     next_hdr: &'a str,
     next_step: String,
-    note_html: String,
+    note_title: &'a str,
+    note_body: String,
 }
 
 struct ParamChip {
@@ -156,6 +157,259 @@ struct HypothesisItem<'a> {
     summary_html: String,
 }
 
+struct ContextNoticeView {
+    tone: &'static str,
+    title: String,
+    body: String,
+}
+
+struct DiagKpiCardView<'a> {
+    title: &'a str,
+    subtitle: String,
+    value: String,
+    unit: &'a str,
+    value_class: &'a str,
+    sub_left: String,
+    sub_right: String,
+}
+
+struct BadgeView<'a> {
+    tone: &'a str,
+    label: &'a str,
+}
+
+struct L2StagePillView<'a> {
+    title: &'a str,
+    extra_cls: &'a str,
+    status_tone: &'a str,
+    status_label: &'a str,
+    detail: String,
+}
+
+struct L2IsoRowView<'a> {
+    domain: String,
+    mode_tone: &'a str,
+    mode_label: String,
+}
+
+struct L2LifecycleView<'a> {
+    heading: &'a str,
+    pills: Vec<L2StagePillView<'a>>,
+    fairness_warn_title: &'a str,
+    fairness_warn_body: String,
+    iso_summary: String,
+    iso_toggle: &'a str,
+    iso_columns: Vec<TableCol>,
+    iso_rows: Vec<L2IsoRowView<'a>>,
+}
+
+struct L3BarSegment {
+    width_pct: String,
+    color: &'static str,
+    label: String,
+    service: String,
+    kind: String,
+    p95_ms: String,
+    share_pct: String,
+}
+
+struct L3HopRow<'a> {
+    service: String,
+    kind: String,
+    is_bottleneck: bool,
+    mode_tone: &'a str,
+    mode_label: String,
+    observed_hops: i64,
+    p50_ms: String,
+    p95_ms: String,
+    share: String,
+    error_count: i64,
+}
+
+struct LabelValueItem<'a> {
+    label: &'a str,
+    value: i64,
+}
+
+struct L3ChainView<'a> {
+    heading: &'a str,
+    bar_title: String,
+    bar_subtitle: String,
+    bar_segments: Vec<L3BarSegment>,
+    hop_columns: Vec<TableCol>,
+    empty_hops_text: &'a str,
+    bn_badge: &'a str,
+    hops: Vec<L3HopRow<'a>>,
+    resil_heading: &'a str,
+    late_probe_label: &'a str,
+    late_probe_text: String,
+    resil_metrics: Vec<LabelValueItem<'a>>,
+    disclosure_title: &'a str,
+    disclosures: Vec<String>,
+}
+
+struct LatencySegView {
+    cls: &'static str,
+    width_pct: String,
+    label: String,
+}
+
+struct LatencyBreakdownView<'a> {
+    heading: &'a str,
+    bar_title: String,
+    bar_subtitle: String,
+    segments: Vec<LatencySegView>,
+    conn_lbl: &'a str,
+    conn_ms: String,
+    conn_pct: String,
+    ttfb_lbl: &'a str,
+    ttfb_ms: String,
+    ttfb_pct: String,
+    recv_lbl: &'a str,
+    recv_ms: String,
+    recv_pct: String,
+    norm_note: &'a str,
+    server_note_text: String,
+    server_note_warn: bool,
+}
+
+struct ErrorBreakdownRow {
+    code: String,
+    count: u64,
+    sample: String,
+}
+
+struct ErrorBreakdownView<'a> {
+    heading: &'a str,
+    columns: Vec<TableCol>,
+    rows: Vec<ErrorBreakdownRow>,
+}
+
+struct ByStepRow<'a> {
+    name: String,
+    badges: Vec<BadgeView<'a>>,
+    requests: i64,
+    share: String,
+    biz_rate: String,
+    http_failed: i64,
+    p50_ms: String,
+    p95_ms: String,
+    ttfb_p95_ms: String,
+}
+
+struct ByStepView<'a> {
+    heading: &'a str,
+    subtitle: String,
+    columns: Vec<TableCol>,
+    rows: Vec<ByStepRow<'a>>,
+}
+
+struct TrendChartCard<'a> {
+    title: &'a str,
+    unit: &'a str,
+    svg: String,
+    note: String,
+}
+
+struct TrendChartsView<'a> {
+    heading: &'a str,
+    cards: Vec<TrendChartCard<'a>>,
+}
+
+struct LayerCardView<'a> {
+    status_key: String,
+    wide: bool,
+    tag: String,
+    label: &'a str,
+    status_tone: &'a str,
+    status_label: &'a str,
+    summary: String,
+    evidence: String,
+    subchecks: Vec<i18n::SubcheckEntry>,
+}
+
+struct LayerAuditView<'a> {
+    heading: &'a str,
+    subtitle: String,
+    cleared_prefix: String,
+    cleared_toggle: &'a str,
+    cleared_cards: Vec<LayerCardView<'a>>,
+    focus_cards: Vec<LayerCardView<'a>>,
+}
+
+struct TraceBarSegView<'a> {
+    width_pct: String,
+    color: &'static str,
+    operation: String,
+    short_label: String,
+    compact_op: String,
+    kind_label: &'a str,
+    total_ms: String,
+    share_pct: String,
+}
+
+struct TraceSpanRowView<'a> {
+    operation: String,
+    n_plus_one: bool,
+    peer: String,
+    kind_tone: &'a str,
+    kind_label: &'a str,
+    avg_calls: String,
+    p50_ms: String,
+    p95_ms: String,
+    total_ms: String,
+    share: String,
+}
+
+struct TraceStepGroupView<'a> {
+    step_prefix: &'a str,
+    step_name: String,
+    count_badge: String,
+    top_summary: String,
+    primary_rows: Vec<TraceSpanRowView<'a>>,
+    extra_summary: String,
+    extra_rows: Vec<TraceSpanRowView<'a>>,
+}
+
+struct TraceSampleRowView {
+    trace_id: String,
+    step: String,
+    status: String,
+    duration: String,
+    ttfb: String,
+    span_count: String,
+    top_span: String,
+    top_span_compact: String,
+}
+
+struct TraceMainView<'a> {
+    heading: &'a str,
+    notice_danger: bool,
+    notice_text: String,
+    bar_title: &'a str,
+    bar_subtitle: String,
+    bar_segments: Vec<TraceBarSegView<'a>>,
+    span_columns: Vec<TableCol>,
+    n1_badge: &'a str,
+    toggle_label: &'a str,
+    step_groups: Vec<TraceStepGroupView<'a>>,
+    flat_primary_rows: Vec<TraceSpanRowView<'a>>,
+    flat_extra_summary: String,
+    flat_extra_rows: Vec<TraceSpanRowView<'a>>,
+    samples_summary: String,
+    sample_columns: Vec<TableCol>,
+    sample_rows: Vec<TraceSampleRowView>,
+}
+
+struct TraceRefView<'a> {
+    standalone_heading: &'a str,
+    summary: String,
+    toggle: &'a str,
+    note_html: String,
+    sample_columns: Vec<TableCol>,
+    sample_rows: Vec<TraceSampleRowView>,
+}
+
 #[derive(Template)]
 #[template(path = "diagnosis.html")]
 struct DiagnosisReportTemplate<'a> {
@@ -181,16 +435,16 @@ struct DiagnosisReportTemplate<'a> {
     planned_load: String,
     params_heading: &'a str,
     runtime_params: Vec<ParamChip>,
-    context_notice_html: String,
+    context_notices: Vec<ContextNoticeView>,
     hero: HeroView<'a>,
-    kpi_cards_html: String,
-    l2_strip_html: String,
-    l3_html: String,
-    breakdown_html: String,
-    error_breakdown_html: String,
-    by_step_html: String,
-    trace_main_html: String,
-    layer_html: String,
+    kpi_cards: Vec<DiagKpiCardView<'a>>,
+    l2_lifecycle: Option<L2LifecycleView<'a>>,
+    l3_chain: Option<L3ChainView<'a>>,
+    layer_audit: Option<LayerAuditView<'a>>,
+    latency_breakdown: Option<LatencyBreakdownView<'a>>,
+    error_breakdown: Option<ErrorBreakdownView<'a>>,
+    by_step: Option<ByStepView<'a>>,
+    trace_main: Option<TraceMainView<'a>>,
     tuning_heading: &'a str,
     tuning_sub: &'a str,
     tuning_target_lbl: &'a str,
@@ -202,19 +456,18 @@ struct DiagnosisReportTemplate<'a> {
     priority_actions: Vec<ActionItemView<'a>>,
     followup_summary: String,
     followup_actions: Vec<ActionItemView<'a>>,
-    charts_html: String,
-    trace_ref_html: String,
-    l2_iso_details_html: String,
+    trend_charts: Option<TrendChartsView<'a>>,
+    trace_ref: Option<TraceRefView<'a>>,
     appendix_open: bool,
     appendix_summary: String,
     appendix_toggle: &'a str,
     app_ce_h: &'a str,
-    app_ce_cols_html: &'a str,
-    app_ce_empty_html: &'a str,
+    app_ce_columns: Vec<TableCol>,
+    app_ce_empty: &'a str,
     counterexamples: Vec<CounterexampleRow<'a>>,
-    gaps_note_html: String,
+    gaps_note: String,
     app_hyp_h: &'a str,
-    app_hyp_empty_html: &'a str,
+    app_hyp_empty: &'a str,
     hypotheses: Vec<HypothesisItem<'a>>,
     footer_note: &'a str,
     footer_meta: String,
@@ -295,7 +548,8 @@ struct ComparisonReportTemplate<'a> {
     service: String,
     base_rev: String,
     cand_rev: String,
-    subline: String,
+    subline_top: String,
+    subline_runs: String,
     banner: CompareBannerView<'a>,
     caveat_heading: &'a str,
     caveats: Vec<CompareListItem>,
@@ -522,15 +776,6 @@ fn utc_str(ts: i64) -> String {
     DateTime::<Utc>::from_timestamp(ts, 0)
         .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
         .unwrap_or_default()
-}
-
-fn badge(text: &str, tone: &str) -> String {
-    let cls = if tone.is_empty() {
-        "badge".to_string()
-    } else {
-        format!("badge {tone}")
-    };
-    format!(r#"<span class="{cls}">{}</span>"#, escape_html(text))
 }
 
 fn chart_svg(values: &[Option<f64>]) -> String {
@@ -1011,13 +1256,13 @@ fn scaling_verdict(
     )
 }
 
-fn render_latency_breakdown(facts: &Value, lang: Lang) -> String {
+fn build_latency_breakdown(facts: &Value, lang: Lang) -> Option<LatencyBreakdownView<'static>> {
     let shares = &facts["timing_shares"];
     let ttfb_share = shares["ttfb_share"].as_f64();
     let conn_share = shares["connect_tls_share"].as_f64();
     let recv_share = shares["receiving_share"].as_f64();
     if ttfb_share.is_none() && conn_share.is_none() && recv_share.is_none() {
-        return String::new();
+        return None;
     }
     let lat = &facts["latency_ms"];
     let c_val = conn_share.unwrap_or(0.0).max(0.0);
@@ -1025,30 +1270,33 @@ fn render_latency_breakdown(facts: &Value, lang: Lang) -> String {
     let r_val = recv_share.unwrap_or(0.0).max(0.0);
     let total = c_val + t_val + r_val;
     if total <= 0.0 {
-        return String::new();
+        return None;
     }
     let c_w = c_val / total * 100.0;
     let t_w = t_val / total * 100.0;
     let r_w = r_val / total * 100.0;
 
-    let mut segs = String::new();
+    let mut segments = Vec::new();
     if c_w > 0.0 {
-        let lbl = i18n::rpt_lat_seg_lbl("conn", c_w, lang);
-        segs.push_str(&format!(
-            r#"<div class="bar-seg conn" style="width:{c_w:.2}%">{lbl}</div>"#
-        ));
+        segments.push(LatencySegView {
+            cls: "conn",
+            width_pct: format!("{c_w:.2}"),
+            label: i18n::rpt_lat_seg_lbl("conn", c_w, lang),
+        });
     }
     if t_w > 0.0 {
-        let lbl = i18n::rpt_lat_seg_lbl("ttfb", t_w, lang);
-        segs.push_str(&format!(
-            r#"<div class="bar-seg ttfb" style="width:{t_w:.2}%">{lbl}</div>"#
-        ));
+        segments.push(LatencySegView {
+            cls: "ttfb",
+            width_pct: format!("{t_w:.2}"),
+            label: i18n::rpt_lat_seg_lbl("ttfb", t_w, lang),
+        });
     }
     if r_w > 0.0 {
-        let lbl = i18n::rpt_lat_seg_lbl("recv", r_w, lang);
-        segs.push_str(&format!(
-            r#"<div class="bar-seg recv" style="width:{r_w:.2}%">{lbl}</div>"#
-        ));
+        segments.push(LatencySegView {
+            cls: "recv",
+            width_pct: format!("{r_w:.2}"),
+            label: i18n::rpt_lat_seg_lbl("recv", r_w, lang),
+        });
     }
 
     let srv_avg = facts["service"]
@@ -1058,15 +1306,15 @@ fn render_latency_breakdown(facts: &Value, lang: Lang) -> String {
     let ttfb_p50 = shares["ttfb_p50_ms"].as_f64();
     let ttfb_ms = shares["ttfb_p95_ms"].as_f64();
     let is_ingress_queued = shares["ingress_queued"].as_bool().unwrap_or(false);
-    let server_note = match (srv_avg, ttfb_p50, ttfb_ms) {
-        (Some(sa), Some(p50), Some(p95)) => i18n::rpt_server_cmp_note(
+    let server_note_text = match (srv_avg, ttfb_p50, ttfb_ms) {
+        (Some(sa), Some(p50), Some(p95)) => i18n::rpt_server_cmp_note_text(
             is_ingress_queued,
             &fmt_1dp(Some(sa)),
             &fmt_1dp(Some(p50)),
             &fmt_1dp(Some(p95)),
             lang,
         ),
-        (Some(sa), None, Some(p95)) => i18n::rpt_server_cmp_note(
+        (Some(sa), None, Some(p95)) => i18n::rpt_server_cmp_note_text(
             is_ingress_queued,
             &fmt_1dp(Some(sa)),
             "",
@@ -1075,7 +1323,7 @@ fn render_latency_breakdown(facts: &Value, lang: Lang) -> String {
         ),
         _ => String::new(),
     };
-    let bar_hdr = i18n::rpt_lat_bar_hdr(
+    let (bar_title, bar_subtitle) = i18n::rpt_lat_bar_parts(
         &fmt_val_1(&lat["p95"]),
         &fmt_val_1(&lat["p50"]),
         &fmt_val_1(&lat["p99"]),
@@ -1083,36 +1331,40 @@ fn render_latency_breakdown(facts: &Value, lang: Lang) -> String {
         lang,
     );
 
-    format!(
-        r#"<h2>{}</h2><div class="bar-card">{bar_hdr}<div class="bar-track">{segs}</div><div class="bar-legend"><span><i class="dot conn"></i>{}: {} ms ({})</span><span><i class="dot ttfb"></i><strong>{}: {} ms ({})</strong></span><span><i class="dot recv"></i>{}: {} ms ({})</span></div><small style="display:block;margin-top:6px">{}</small>{server_note}</div>"#,
-        i18n::rpt("lat_where_heading", lang),
-        i18n::rpt("lat_conn_lbl", lang),
-        fmt_val_1(&shares["connect_tls_p95_ms"]),
-        pct(Some(c_w / 100.0)),
-        i18n::rpt("lat_ttfb_lbl", lang),
-        fmt_1dp(ttfb_ms),
-        pct(Some(t_w / 100.0)),
-        i18n::rpt("lat_recv_lbl", lang),
-        fmt_val_1(&shares["receiving_p95_ms"]),
-        pct(Some(r_w / 100.0)),
-        i18n::rpt("lat_norm_note", lang),
-    )
+    Some(LatencyBreakdownView {
+        heading: i18n::rpt("lat_where_heading", lang),
+        bar_title,
+        bar_subtitle,
+        segments,
+        conn_lbl: i18n::rpt("lat_conn_lbl", lang),
+        conn_ms: fmt_val_1(&shares["connect_tls_p95_ms"]),
+        conn_pct: pct(Some(c_w / 100.0)),
+        ttfb_lbl: i18n::rpt("lat_ttfb_lbl", lang),
+        ttfb_ms: fmt_1dp(ttfb_ms),
+        ttfb_pct: pct(Some(t_w / 100.0)),
+        recv_lbl: i18n::rpt("lat_recv_lbl", lang),
+        recv_ms: fmt_val_1(&shares["receiving_p95_ms"]),
+        recv_pct: pct(Some(r_w / 100.0)),
+        norm_note: i18n::rpt("lat_norm_note", lang),
+        server_note_text,
+        server_note_warn: is_ingress_queued,
+    })
 }
 
-fn render_app_subchecks(
+fn build_app_subchecks(
     facts: &Value,
     app_layer_suspect: bool,
     ingress_queued: bool,
     lang: Lang,
-) -> String {
+) -> Vec<i18n::SubcheckEntry> {
     let Some(svc_diag) = facts["service"]
         .get("diagnostics")
         .filter(|v| v.is_object())
     else {
-        return String::new();
+        return Vec::new();
     };
     if !svc_diag["available"].as_bool().unwrap_or(false) {
-        return String::new();
+        return Vec::new();
     }
     let has_runtime_profiles = svc_diag
         .get("runtime_profiles")
@@ -1131,7 +1383,7 @@ fn render_app_subchecks(
                 .collect()
         })
         .unwrap_or_default();
-    let mut items = i18n::rpt_subchecks(
+    let mut items = i18n::rpt_subcheck_entries(
         svc_diag["jvm_gc_pause_peak"].as_f64(),
         svc_diag["jvm_threads_blocked_peak"].as_f64(),
         svc_diag["jvm_threads_waiting_peak"].as_f64(),
@@ -1143,7 +1395,6 @@ fn render_app_subchecks(
         &missing,
         pct,
         fmt_num,
-        escape_html,
         lang,
     );
     for (field, kind, default_name) in [
@@ -1152,8 +1403,7 @@ fn render_app_subchecks(
     ] {
         if let Some(profs) = svc_diag.get(field).and_then(|v| v.as_array()) {
             for prof in profs {
-                let eng_esc =
-                    escape_html(prof.get("engine").and_then(|v| v.as_str()).unwrap_or(kind));
+                let eng = prof.get("engine").and_then(|v| v.as_str()).unwrap_or(kind);
                 let degraded = prof["degraded"].as_bool().unwrap_or(false);
                 let summary_parts: Vec<String> = prof["signals"]
                     .as_array()
@@ -1171,16 +1421,16 @@ fn render_app_subchecks(
                             .collect()
                     })
                     .unwrap_or_default();
-                let summary_esc = escape_html(&if summary_parts.is_empty() {
+                let summary = if summary_parts.is_empty() {
                     i18n::na_label(lang).to_string()
                 } else {
                     summary_parts.join(" · ")
-                });
-                items.push(i18n::rpt_signal_profile_li(
+                };
+                items.push(i18n::rpt_signal_profile_entry(
                     kind,
                     default_name,
-                    &eng_esc,
-                    &summary_esc,
+                    eng,
+                    &summary,
                     degraded,
                     lang,
                 ));
@@ -1189,7 +1439,7 @@ fn render_app_subchecks(
     }
     if let Some(prof) = facts.get("profile").filter(|v| v.is_object()) {
         if let Some(top_fns) = prof["top_functions"].as_array().filter(|a| !a.is_empty()) {
-            let src_esc = escape_html(prof["source"].as_str().unwrap_or("profile"));
+            let src = prof["source"].as_str().unwrap_or("profile");
             let dominant = prof.get("dominant_hotspot").is_some_and(|v| v.is_object());
             let top_parts: Vec<String> = top_fns
                 .iter()
@@ -1200,8 +1450,12 @@ fn render_app_subchecks(
                     Some(format!("{name} ({s:.1}%)"))
                 })
                 .collect();
-            let top_esc = escape_html(&top_parts.join(" · "));
-            items.push(i18n::rpt_cpu_profile_li(&src_esc, &top_esc, dominant, lang));
+            items.push(i18n::rpt_cpu_profile_entry(
+                src,
+                &top_parts.join(" · "),
+                dominant,
+                lang,
+            ));
         }
     }
     if let Some(dep_items) = facts
@@ -1228,13 +1482,13 @@ fn render_app_subchecks(
                     .pointer("/metrics/restarts_delta")
                     .and_then(|v| v.as_f64())
                     .is_some_and(|r| r > 0.0);
-            let name_esc = escape_html(dep["name"].as_str().unwrap_or("dependency"));
+            let name = dep["name"].as_str().unwrap_or("dependency");
             let cpu_pct = pct(cpu_r);
             let thr_pct = pct(thr);
             let mem_pct = pct(mem_r);
-            items.push(i18n::rpt_dep_subcheck_li(
+            items.push(i18n::rpt_dep_subcheck_entry(
                 &i18n::DepSubcheck {
-                    name_esc: &name_esc,
+                    name_esc: name,
                     kind: dep["kind"].as_str().unwrap_or("dep"),
                     is_mock: dep["mode"].as_str() == Some("mock"),
                     cpu_pct: &cpu_pct,
@@ -1248,8 +1502,7 @@ fn render_app_subchecks(
                 .pointer("/metrics/db_engine")
                 .and_then(|v| v.as_object())
             {
-                let eng_esc =
-                    escape_html(dbe.get("engine").and_then(|v| v.as_str()).unwrap_or("db"));
+                let eng = dbe.get("engine").and_then(|v| v.as_str()).unwrap_or("db");
                 let host_io = dep
                     .pointer("/metrics/host_iowait/peak")
                     .and_then(|v| v.as_f64());
@@ -1272,10 +1525,10 @@ fn render_app_subchecks(
                     || conn_r.is_some_and(|v| v >= 0.85)
                     || host_io.is_some_and(|v| v >= 0.15)
                     || fsyncs.is_some_and(|v| v >= 200.0);
-                items.push(i18n::rpt_dep_db_engine_li(
+                items.push(i18n::rpt_dep_db_engine_entry(
                     &i18n::DepDbEngineSubcheck {
-                        name_esc: &name_esc,
-                        engine_esc: &eng_esc,
+                        name_esc: name,
+                        engine_esc: eng,
                         full_scan,
                         tmp_spill,
                         lock_ms,
@@ -1291,8 +1544,7 @@ fn render_app_subchecks(
                 .pointer("/metrics/cache_engine")
                 .and_then(|v| v.as_object())
             {
-                let eng_esc =
-                    escape_html(ce.get("engine").and_then(|v| v.as_str()).unwrap_or("cache"));
+                let eng = ce.get("engine").and_then(|v| v.as_str()).unwrap_or("cache");
                 let hit_ratio_min = ce.get("hit_ratio_min").and_then(|v| v.as_f64());
                 let evicted_per_sec = ce.get("evicted_keys_per_sec_peak").and_then(|v| v.as_f64());
                 let mem_r = ce.get("memory_used_ratio_peak").and_then(|v| v.as_f64());
@@ -1301,10 +1553,10 @@ fn render_app_subchecks(
                     .and_then(|v| v.as_f64());
                 let blocked_clients = ce.get("blocked_clients_peak").and_then(|v| v.as_f64());
                 let cache_bad = !crate::middleware::cache_engine_symptoms(ce).is_empty();
-                items.push(i18n::rpt_dep_cache_engine_li(
+                items.push(i18n::rpt_dep_cache_engine_entry(
                     &i18n::DepCacheEngineSubcheck {
-                        name_esc: &name_esc,
-                        engine_esc: &eng_esc,
+                        name_esc: name,
+                        engine_esc: eng,
                         hit_ratio_min,
                         evicted_per_sec,
                         mem_pct: &pct(mem_r),
@@ -1319,18 +1571,17 @@ fn render_app_subchecks(
                 .pointer("/metrics/mq_engine")
                 .and_then(|v| v.as_object())
             {
-                let eng_esc =
-                    escape_html(mq.get("engine").and_then(|v| v.as_str()).unwrap_or("mq"));
+                let eng = mq.get("engine").and_then(|v| v.as_str()).unwrap_or("mq");
                 let lag_peak = mq.get("consumer_lag_peak").and_then(|v| v.as_f64());
                 let lag_delta = mq.get("consumer_lag_delta").and_then(|v| v.as_f64());
                 let skew_ratio = mq.get("partition_skew_ratio_peak").and_then(|v| v.as_f64());
                 let unacked_peak = mq.get("unacked_messages_peak").and_then(|v| v.as_f64());
                 let broker_issues_peak = mq.get("broker_issues_peak").and_then(|v| v.as_f64());
                 let mq_bad = !crate::middleware::mq_engine_symptoms(mq).is_empty();
-                items.push(i18n::rpt_dep_mq_engine_li(
+                items.push(i18n::rpt_dep_mq_engine_entry(
                     &i18n::DepMqEngineSubcheck {
-                        name_esc: &name_esc,
-                        engine_esc: &eng_esc,
+                        name_esc: name,
+                        engine_esc: eng,
                         lag_peak,
                         lag_delta,
                         skew_ratio,
@@ -1347,9 +1598,7 @@ fn render_app_subchecks(
             ] {
                 if let Some(profs) = dep.pointer(ptr).and_then(|v| v.as_array()) {
                     for prof in profs {
-                        let eng_esc = escape_html(
-                            prof.get("engine").and_then(|v| v.as_str()).unwrap_or(kind),
-                        );
+                        let eng = prof.get("engine").and_then(|v| v.as_str()).unwrap_or(kind);
                         let degraded = prof["degraded"].as_bool().unwrap_or(false);
                         let summary_parts: Vec<String> = prof["signals"]
                             .as_array()
@@ -1370,114 +1619,125 @@ fn render_app_subchecks(
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let summary_esc = escape_html(&if summary_parts.is_empty() {
+                        let summary = if summary_parts.is_empty() {
                             i18n::na_label(lang).to_string()
                         } else {
                             summary_parts.join(" · ")
-                        });
-                        items.push(i18n::rpt_signal_profile_li(
-                            kind,
-                            &name_esc,
-                            &eng_esc,
-                            &summary_esc,
-                            degraded,
-                            lang,
+                        };
+                        items.push(i18n::rpt_signal_profile_entry(
+                            kind, name, eng, &summary, degraded, lang,
                         ));
                     }
                 }
             }
         }
     }
-    if items.is_empty() {
-        String::new()
-    } else {
-        format!(r#"<ul class="subchecks">{}</ul>"#, items.join(""))
-    }
+    items
 }
 
-fn render_l3_chain_panel(facts: &Value, lang: Lang) -> String {
-    let Some(ca) = facts.get("chain_analysis").filter(|v| v.is_object()) else {
-        return String::new();
-    };
+fn build_l3_chain_view(facts: &Value, lang: Lang) -> Option<L3ChainView<'static>> {
+    let ca = facts.get("chain_analysis").filter(|v| v.is_object())?;
     let empty_vec = Vec::new();
-    let hops = ca["hops"].as_array().unwrap_or(&empty_vec);
+    let hops_arr = ca["hops"].as_array().unwrap_or(&empty_vec);
     let resil = &ca["resilience"];
     let e2e = &ca["e2e_latency_ms"];
     let late_probe = &ca["late_callback_probe"];
     let bn = ca.get("bottleneck_hop").filter(|v| v.is_object());
 
-    let weighted_hops: Vec<&Value> = hops
+    let weighted_hops: Vec<&Value> = hops_arr
         .iter()
         .filter(|h| h["share_of_e2e"].as_f64().is_some_and(|s| s > 0.0))
         .collect();
-    let bar_html = if !weighted_hops.is_empty() {
-        let mut segs = String::new();
-        let mut legend = String::new();
-        for (idx, h) in weighted_hops.iter().enumerate() {
+    let (bar_title, bar_subtitle) = i18n::rpt_l3_bar_parts(
+        &fmt_val(&e2e["p95"]),
+        ca["total_traces"].as_i64().unwrap_or(0),
+        ca["completed_traces"].as_i64().unwrap_or(0),
+        ca["failed_traces"].as_i64().unwrap_or(0),
+        lang,
+    );
+    let bar_segments: Vec<L3BarSegment> = weighted_hops
+        .iter()
+        .enumerate()
+        .map(|(idx, h)| {
             let color = HOP_PALETTE[idx % HOP_PALETTE.len()];
             let w = h["share_of_e2e"].as_f64().unwrap() * 100.0;
-            let svc = h["service"].as_str().unwrap_or("");
-            let kind = h["kind"].as_str().unwrap_or("");
-            let lbl = if w >= 16.0 {
-                format!("{} {w:.0}%", escape_html(svc))
+            let service = h["service"].as_str().unwrap_or("").to_string();
+            let kind = h["kind"].as_str().unwrap_or("").to_string();
+            let label = if w >= 16.0 {
+                format!("{service} {w:.0}%")
             } else {
                 String::new()
             };
-            segs.push_str(&format!(
-                r#"<div class="bar-seg" style="width:{w:.2}%;background:{color}">{lbl}</div>"#
-            ));
-            legend.push_str(&format!(
-                r#"<span><i class="dot" style="background:{color}"></i><strong>{}</strong> ({}): {} ms ({w:.1}%)</span>"#,
-                escape_html(svc),
-                escape_html(kind),
-                fmt_val(&h["p95_ms"]),
-            ));
-        }
-        let bar_hdr = i18n::rpt_l3_bar_hdr(
-            &fmt_val(&e2e["p95"]),
-            ca["total_traces"].as_i64().unwrap_or(0),
-            ca["completed_traces"].as_i64().unwrap_or(0),
-            ca["failed_traces"].as_i64().unwrap_or(0),
-            lang,
-        );
-        format!(
-            r#"<div class="bar-card">{bar_hdr}<div class="bar-track">{segs}</div><div class="bar-legend">{legend}</div></div>"#
-        )
-    } else {
-        String::new()
-    };
+            L3BarSegment {
+                width_pct: format!("{w:.2}"),
+                color,
+                label,
+                service,
+                kind,
+                p95_ms: fmt_val(&h["p95_ms"]),
+                share_pct: format!("{w:.1}%"),
+            }
+        })
+        .collect();
 
-    let mut hop_rows = String::new();
-    for h in hops {
-        let mode = h["mode"].as_str().unwrap_or("");
-        let (m_txt, m_tone) = i18n::chain_mode_meta(mode, lang);
-        let is_bn = bn.is_some_and(|b| b["service"] == h["service"] && b["kind"] == h["kind"]);
-        let bn_tag = if is_bn {
-            format!(" {}", badge(i18n::rpt("l3_bn_badge", lang), "bad"))
-        } else {
-            String::new()
-        };
-        hop_rows.push_str(&format!(
-            r#"<tr><td><strong>{}</strong>{bn_tag}</td><td>{}</td><td>{}</td><td class="num">{}</td><td class="num">{}</td><td class="num"><strong>{}</strong></td><td class="num">{}</td><td class="num">{}</td></tr>"#,
-            escape_html(h["service"].as_str().unwrap_or("")),
-            escape_html(h["kind"].as_str().unwrap_or("")),
-            badge(m_txt, m_tone),
-            h["observed_hops"].as_i64().unwrap_or(0),
-            fmt_val(&h["p50_ms"]),
-            fmt_val(&h["p95_ms"]),
-            pct(h["share_of_e2e"].as_f64()),
-            h["error_count"].as_i64().unwrap_or(0),
-        ));
-    }
-    if hop_rows.is_empty() {
-        hop_rows.push_str(i18n::rpt("l3_empty_hops", lang));
-    }
-    let table_html = format!(
-        r#"<div class="pane"><table class="wrap"><thead>{}</thead><tbody>{hop_rows}</tbody></table></div>"#,
-        i18n::rpt("l3_hop_cols", lang),
-    );
+    let hops: Vec<L3HopRow<'static>> = hops_arr
+        .iter()
+        .map(|h| {
+            let mode = h["mode"].as_str().unwrap_or("");
+            let (mode_label, mode_tone) = i18n::chain_mode_meta(mode, lang);
+            let is_bottleneck =
+                bn.is_some_and(|b| b["service"] == h["service"] && b["kind"] == h["kind"]);
+            L3HopRow {
+                service: h["service"].as_str().unwrap_or("").to_string(),
+                kind: h["kind"].as_str().unwrap_or("").to_string(),
+                is_bottleneck,
+                mode_tone,
+                mode_label: mode_label.to_string(),
+                observed_hops: h["observed_hops"].as_i64().unwrap_or(0),
+                p50_ms: fmt_val(&h["p50_ms"]),
+                p95_ms: fmt_val(&h["p95_ms"]),
+                share: pct(h["share_of_e2e"].as_f64()),
+                error_count: h["error_count"].as_i64().unwrap_or(0),
+            }
+        })
+        .collect();
 
-    let late_txt = i18n::rpt_l3_late_probe_txt(
+    let hop_columns = vec![
+        TableCol {
+            label: i18n::rpt("l3_col_service", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("l3_col_stage", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("l3_col_mode", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("l3_col_hops", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("l3_col_p50", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("l3_col_p95", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("l3_col_share", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("l3_col_errors", lang).into(),
+            numeric: true,
+        },
+    ];
+
+    let late_probe_text = i18n::rpt_l3_late_probe_txt(
         late_probe.get("passed").and_then(|v| v.as_bool()),
         late_probe
             .get("attempted")
@@ -1486,17 +1746,30 @@ fn render_l3_chain_panel(facts: &Value, lang: Lang) -> String {
         &late_probe["status"].to_string(),
         lang,
     );
-    let resil_bar = i18n::rpt_l3_resil_bar(
-        &escape_html(&late_txt),
-        resil["total_retries"].as_i64().unwrap_or(0),
-        resil["duplicate_deliveries"].as_i64().unwrap_or(0),
-        resil["consumer_restarts"].as_i64().unwrap_or(0),
-        resil["late_callbacks_rejected"].as_i64().unwrap_or(0),
-        resil["marker_missing_rejected"].as_i64().unwrap_or(0),
-        lang,
-    );
+    let resil_metrics = vec![
+        LabelValueItem {
+            label: i18n::rpt("l3_m_retries", lang),
+            value: resil["total_retries"].as_i64().unwrap_or(0),
+        },
+        LabelValueItem {
+            label: i18n::rpt("l3_m_dups", lang),
+            value: resil["duplicate_deliveries"].as_i64().unwrap_or(0),
+        },
+        LabelValueItem {
+            label: i18n::rpt("l3_m_restarts", lang),
+            value: resil["consumer_restarts"].as_i64().unwrap_or(0),
+        },
+        LabelValueItem {
+            label: i18n::rpt("l3_m_late_rej", lang),
+            value: resil["late_callbacks_rejected"].as_i64().unwrap_or(0),
+        },
+        LabelValueItem {
+            label: i18n::rpt("l3_m_marker_rej", lang),
+            value: resil["marker_missing_rejected"].as_i64().unwrap_or(0),
+        },
+    ];
 
-    let mut disclosure_lines = Vec::new();
+    let mut disclosures = Vec::new();
     let mock_svcs: Vec<&str> = ca["services"]
         .as_array()
         .map(|a| {
@@ -1507,40 +1780,40 @@ fn render_l3_chain_panel(facts: &Value, lang: Lang) -> String {
         })
         .unwrap_or_default();
     if !mock_svcs.is_empty() {
-        disclosure_lines.push(i18n::rpt_l3_mock_disclosure(&mock_svcs.join(", "), lang));
+        disclosures.push(i18n::rpt_l3_mock_disclosure(&mock_svcs.join(", "), lang));
     }
     if let Some(diffs) = ca["environment_diffs"].as_array() {
         for d in diffs {
             if let Some(s) = d.as_str() {
-                disclosure_lines.push(s.to_string());
+                disclosures.push(s.to_string());
             }
         }
     }
-    let disclosure_html = if !disclosure_lines.is_empty() {
-        let lis: String = disclosure_lines
-            .iter()
-            .map(|l| format!("<li>{}</li>", escape_html(l)))
-            .collect();
-        format!(
-            r#"<aside><strong>{}</strong><ul class="clean">{lis}</ul></aside>"#,
-            i18n::rpt("l3_disclosure_title", lang)
-        )
-    } else {
-        String::new()
-    };
 
-    format!(
-        "<h2>{}</h2>{bar_html}{table_html}{resil_bar}{disclosure_html}",
-        i18n::rpt("l3_heading", lang)
-    )
+    Some(L3ChainView {
+        heading: i18n::rpt("l3_heading", lang),
+        bar_title,
+        bar_subtitle,
+        bar_segments,
+        hop_columns,
+        empty_hops_text: i18n::rpt("l3_empty_hops_text", lang),
+        bn_badge: i18n::rpt("l3_bn_badge", lang),
+        hops,
+        resil_heading: i18n::rpt("l3_resil_title", lang),
+        late_probe_label: i18n::rpt("l3_late_probe_lbl", lang),
+        late_probe_text,
+        resil_metrics,
+        disclosure_title: i18n::rpt("l3_disclosure_title", lang),
+        disclosures,
+    })
 }
 
-/// Returns `(strip_html, context_mock_notice_html, iso_details_html)` so mock boundaries
-/// surface up front in Section 1, the 4-pill status strip sits in Section 2, and the full
-/// 6-domain isolation table tucks cleanly into Section 4 Reference Details.
-fn render_l2_lifecycle_parts(facts: &Value, lang: Lang) -> (String, String, String) {
+fn build_l2_lifecycle_view(
+    facts: &Value,
+    lang: Lang,
+) -> (Option<L2LifecycleView<'static>>, Option<ContextNoticeView>) {
     let Some(wl) = facts.get("write_lifecycle").filter(|v| v.is_object()) else {
-        return (String::new(), String::new(), String::new());
+        return (None, None);
     };
     let probe = &wl["misrouting_probe"];
     let drain = &wl["drain"];
@@ -1549,19 +1822,21 @@ fn render_l2_lifecycle_parts(facts: &Value, lang: Lang) -> (String, String, Stri
     let sub_lat = &wl["submit_latency_ms"];
     let comp_lat = &wl["completion_latency_ms"];
 
-    let stage_pill = |title: &str, passed: Option<bool>, detail: &str| -> String {
-        let (st_txt, st_tone, cls) = match passed {
-            Some(true) => (i18n::rpt("l2_pass", lang), "ok", ""),
-            Some(false) => (i18n::rpt("l2_fail", lang), "bad", " fail"),
-            None => (i18n::rpt("l2_skip", lang), "warn", " skip"),
+    let mk_pill =
+        |title: &'static str, passed: Option<bool>, detail: String| -> L2StagePillView<'static> {
+            let (status_label, status_tone, extra_cls) = match passed {
+                Some(true) => (i18n::rpt("l2_pass", lang), "ok", ""),
+                Some(false) => (i18n::rpt("l2_fail", lang), "bad", " fail"),
+                None => (i18n::rpt("l2_skip", lang), "warn", " skip"),
+            };
+            L2StagePillView {
+                title,
+                extra_cls,
+                status_tone,
+                status_label,
+                detail,
+            }
         };
-        format!(
-            r#"<div class="l2-pill{cls}"><div class="l2-pill-head"><span>{}</span>{}</div><div class="l2-pill-desc">{}</div></div>"#,
-            escape_html(title),
-            badge(st_txt, st_tone),
-            escape_html(detail),
-        )
-    };
 
     let probe_passed = probe.get("passed").and_then(|v| v.as_bool());
     let probe_detail = i18n::rpt_l2_stage_detail(
@@ -1603,61 +1878,74 @@ fn render_l2_lifecycle_parts(facts: &Value, lang: Lang) -> (String, String, Stri
         lang,
     );
 
-    let mut dep_rows = String::new();
+    let mut iso_rows = Vec::new();
     let mut mock_names = Vec::new();
-    let mut dep_count: usize = 0;
     if let Some(iso) = wl.get("isolation_dependencies").and_then(|v| v.as_object()) {
         let sorted: BTreeMap<&String, &Value> = iso.iter().collect();
-        dep_count = sorted.len();
         for (domain, mode_val) in sorted {
             let mode = mode_val.as_str().unwrap_or("");
-            let (m_txt, m_tone) = i18n::iso_mode_meta(mode, lang);
+            let (mode_label, mode_tone) = i18n::iso_mode_meta(mode, lang);
             let d_label = i18n::iso_domain_label(domain, lang);
             if mode == "mock" {
                 mock_names.push(d_label);
             }
-            dep_rows.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td></tr>",
-                escape_html(d_label),
-                badge(m_txt, m_tone),
-            ));
+            iso_rows.push(L2IsoRowView {
+                domain: d_label.to_string(),
+                mode_tone,
+                mode_label: mode_label.to_string(),
+            });
         }
     }
-    let mock_warn = if !mock_names.is_empty() {
-        i18n::rpt_l2_mock_warn(&escape_html(&mock_names.join(i18n::list_sep(lang))), lang)
+    let mock_notice = if !mock_names.is_empty() {
+        let (title, body) =
+            i18n::rpt_l2_mock_notice_parts(&mock_names.join(i18n::list_sep(lang)), lang);
+        Some(ContextNoticeView {
+            tone: "warn",
+            title,
+            body,
+        })
     } else {
-        String::new()
-    };
-    let dep_details = if !dep_rows.is_empty() {
-        format!(
-            r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><div class="pane" style="margin-top:8px"><table><thead>{}</thead><tbody>{dep_rows}</tbody></table></div></details>"#,
-            escape_html(&i18n::rpt_l2_iso_details_summary(dep_count, lang)),
-            i18n::rpt("app_toggle", lang),
-            i18n::rpt("l2_iso_cols", lang),
-        )
-    } else {
-        String::new()
+        None
     };
 
-    let pills = format!(
-        "{}{}{}{}",
-        stage_pill(i18n::rpt("l2_s1", lang), probe_passed, &probe_detail),
-        stage_pill(i18n::rpt("l2_s2", lang), Some(term_ok_all), &term_detail),
-        stage_pill(i18n::rpt("l2_s3", lang), drained, &drain_detail),
-        stage_pill(i18n::rpt("l2_s4", lang), Some(cln_res_ok), &cln_res_detail),
-    );
-    let fairness_warn = wl
+    let fairness_warn_body = wl
         .get("async_fairness")
         .filter(|v| v.get("starvation_suspected").and_then(|b| b.as_bool()) == Some(true))
         .and_then(|v| v["summary"].as_str())
         .filter(|s| !s.is_empty())
-        .map(|s| i18n::rpt_l2_fairness_warn(&escape_html(s), lang))
-        .unwrap_or_default();
-    let strip = format!(
-        r#"<h2>{}</h2><div class="l2-strip">{pills}</div>{fairness_warn}"#,
-        i18n::rpt("l2_heading", lang)
-    );
-    (strip, mock_warn, dep_details)
+        .unwrap_or("")
+        .to_string();
+    let fairness_warn_title = if fairness_warn_body.is_empty() {
+        ""
+    } else {
+        i18n::rpt("l2_fairness_title", lang)
+    };
+
+    let view = L2LifecycleView {
+        heading: i18n::rpt("l2_heading", lang),
+        pills: vec![
+            mk_pill(i18n::rpt("l2_s1", lang), probe_passed, probe_detail),
+            mk_pill(i18n::rpt("l2_s2", lang), Some(term_ok_all), term_detail),
+            mk_pill(i18n::rpt("l2_s3", lang), drained, drain_detail),
+            mk_pill(i18n::rpt("l2_s4", lang), Some(cln_res_ok), cln_res_detail),
+        ],
+        fairness_warn_title,
+        fairness_warn_body,
+        iso_summary: i18n::rpt_l2_iso_details_summary(iso_rows.len(), lang),
+        iso_toggle: i18n::rpt("app_toggle", lang),
+        iso_columns: vec![
+            TableCol {
+                label: i18n::rpt("l2_iso_col_domain", lang).into(),
+                numeric: false,
+            },
+            TableCol {
+                label: i18n::rpt("l2_iso_col_mode", lang).into(),
+                numeric: false,
+            },
+        ],
+        iso_rows,
+    };
+    (Some(view), mock_notice)
 }
 
 fn build_runtime_params(facts: &Value) -> Vec<ParamChip> {
@@ -1754,36 +2042,49 @@ fn build_tuning_cards(diagnosis: &Value, lang: Lang) -> Vec<TuningCardView<'stat
     cards
 }
 
-fn render_error_breakdown_panel(facts: &Value, lang: Lang) -> String {
-    let Some(err_bd) = facts.get("error_breakdown").and_then(|v| v.as_array()) else {
-        return String::new();
-    };
-    if err_bd.is_empty() {
-        return String::new();
-    }
-    let mut rows = String::new();
-    for item in err_bd.iter().take(10) {
-        let code = escape_html(item["code"].as_str().unwrap_or("error"));
-        let count = item["count"].as_u64().unwrap_or(0);
-        let sample = escape_html(item["sample"].as_str().unwrap_or("—"));
-        rows.push_str(&format!(
-            "<tr><td><code>{code}</code></td><td class=\"num\"><strong>{count}</strong></td><td>{sample}</td></tr>"
-        ));
-    }
-    format!(
-        r#"{}<div class="pane"><table class="wrap"><thead>{}</thead><tbody>{rows}</tbody></table></div>"#,
-        i18n::rpt("err_breakdown_heading", lang),
-        i18n::rpt("err_breakdown_cols", lang),
-    )
+fn build_error_breakdown_view(facts: &Value, lang: Lang) -> Option<ErrorBreakdownView<'static>> {
+    let err_bd = facts
+        .get("error_breakdown")
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty())?;
+    let rows = err_bd
+        .iter()
+        .take(10)
+        .map(|item| ErrorBreakdownRow {
+            code: item["code"].as_str().unwrap_or("error").to_string(),
+            count: item["count"].as_u64().unwrap_or(0),
+            sample: item["sample"].as_str().unwrap_or("—").to_string(),
+        })
+        .collect();
+    Some(ErrorBreakdownView {
+        heading: i18n::rpt("err_bd_h_text", lang),
+        columns: vec![
+            TableCol {
+                label: i18n::rpt("err_bd_col_code", lang).into(),
+                numeric: false,
+            },
+            TableCol {
+                label: i18n::rpt("err_bd_col_count", lang).into(),
+                numeric: true,
+            },
+            TableCol {
+                label: i18n::rpt("err_bd_col_detail", lang).into(),
+                numeric: false,
+            },
+        ],
+        rows,
+    })
 }
 
-fn render_by_step_panel(facts: &Value, max_p95_limit: Option<f64>, lang: Lang) -> String {
-    let Some(by_step) = facts.get("by_step").and_then(|v| v.as_array()) else {
-        return String::new();
-    };
-    if by_step.len() < 2 {
-        return String::new();
-    }
+fn build_by_step_view(
+    facts: &Value,
+    max_p95_limit: Option<f64>,
+    lang: Lang,
+) -> Option<ByStepView<'static>> {
+    let by_step = facts
+        .get("by_step")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() >= 2)?;
     let p95_vals: Vec<f64> = by_step
         .iter()
         .filter_map(|st| st["latency_ms"]["p95"].as_f64())
@@ -1797,62 +2098,104 @@ fn render_by_step_panel(facts: &Value, max_p95_limit: Option<f64>, lang: Lang) -
         .copied()
         .fold(None::<f64>, |acc, x| Some(acc.map_or(x, |m| m.min(x))));
 
-    let mut rows = String::new();
-    for st in by_step {
-        let p95 = st["latency_ms"]["p95"].as_f64();
-        let breached = matches!((max_p95_limit, p95), (Some(lim), Some(p)) if p > lim);
-        let is_slowest = matches!((slowest, fastest, p95), (Some(sl), Some(fa), Some(p)) if p95_vals.len() >= 2 && (p - sl).abs() < 1e-9 && sl > fa * 1.5);
-        let biz_rate = st["business_request_success_rate"].as_f64();
-        let biz_bad = biz_rate.is_some_and(|r| r < 1.0);
-        let mut tag = String::new();
-        if breached {
-            tag.push(' ');
-            tag.push_str(&badge(i18n::rpt("step_breach", lang), "bad"));
-        } else if is_slowest {
-            tag.push(' ');
-            tag.push_str(&badge(i18n::rpt("step_slowest", lang), "warn"));
-        }
-        if biz_bad {
-            tag.push(' ');
-            tag.push_str(&badge(i18n::rpt("step_biz_bad", lang), "bad"));
-        }
-        rows.push_str(&format!(
-            r#"<tr><td><strong>{}</strong>{tag}</td><td class="num">{} ({})</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num"><strong>{}</strong></td><td class="num">{}</td></tr>"#,
-            escape_html(st["name"].as_str().unwrap_or("")),
-            st["requests"].as_i64().unwrap_or(0),
-            pct(st["request_share"].as_f64()),
-            pct(biz_rate),
-            st["http_failed"].as_i64().unwrap_or(0),
-            fmt_val_1(&st["latency_ms"]["p50"]),
-            fmt_1dp(p95),
-            fmt_val_1(&st["ttfb_ms"]["p95"]),
-        ));
-    }
+    let rows = by_step
+        .iter()
+        .map(|st| {
+            let p95 = st["latency_ms"]["p95"].as_f64();
+            let breached = matches!((max_p95_limit, p95), (Some(lim), Some(p)) if p > lim);
+            let is_slowest = matches!((slowest, fastest, p95), (Some(sl), Some(fa), Some(p)) if p95_vals.len() >= 2 && (p - sl).abs() < 1e-9 && sl > fa * 1.5);
+            let biz_rate = st["business_request_success_rate"].as_f64();
+            let biz_bad = biz_rate.is_some_and(|r| r < 1.0);
+            let mut badges = Vec::new();
+            if breached {
+                badges.push(BadgeView {
+                    tone: "bad",
+                    label: i18n::rpt("step_breach", lang),
+                });
+            } else if is_slowest {
+                badges.push(BadgeView {
+                    tone: "warn",
+                    label: i18n::rpt("step_slowest", lang),
+                });
+            }
+            if biz_bad {
+                badges.push(BadgeView {
+                    tone: "bad",
+                    label: i18n::rpt("step_biz_bad", lang),
+                });
+            }
+            ByStepRow {
+                name: st["name"].as_str().unwrap_or("").to_string(),
+                badges,
+                requests: st["requests"].as_i64().unwrap_or(0),
+                share: pct(st["request_share"].as_f64()),
+                biz_rate: pct(biz_rate),
+                http_failed: st["http_failed"].as_i64().unwrap_or(0),
+                p50_ms: fmt_val_1(&st["latency_ms"]["p50"]),
+                p95_ms: fmt_1dp(p95),
+                ttfb_p95_ms: fmt_val_1(&st["ttfb_ms"]["p95"]),
+            }
+        })
+        .collect();
     let sel_note = if facts["planned"].get("selection").and_then(|v| v.as_str()) == Some("weighted")
     {
         i18n::rpt("step_sel_weighted", lang)
     } else {
         i18n::rpt("step_sel_seq", lang)
     };
-    format!(
-        r#"{}<div class="pane"><table class="wrap"><thead>{}</thead><tbody>{rows}</tbody></table></div>"#,
-        i18n::rpt_bystep_heading(sel_note, by_step.len(), lang),
-        i18n::rpt("step_cols", lang),
-    )
+    Some(ByStepView {
+        heading: i18n::rpt("step_h_text", lang),
+        subtitle: i18n::rpt_bystep_sub(sel_note, by_step.len(), lang),
+        columns: vec![
+            TableCol {
+                label: i18n::rpt("step_col_name", lang).into(),
+                numeric: false,
+            },
+            TableCol {
+                label: i18n::rpt("step_col_reqs", lang).into(),
+                numeric: true,
+            },
+            TableCol {
+                label: i18n::rpt("step_col_biz", lang).into(),
+                numeric: true,
+            },
+            TableCol {
+                label: i18n::rpt("step_col_fail", lang).into(),
+                numeric: true,
+            },
+            TableCol {
+                label: i18n::rpt("l3_col_p50", lang).into(),
+                numeric: true,
+            },
+            TableCol {
+                label: i18n::rpt("l3_col_p95", lang).into(),
+                numeric: true,
+            },
+            TableCol {
+                label: i18n::rpt("step_col_ttfb", lang).into(),
+                numeric: true,
+            },
+        ],
+        rows,
+    })
 }
 
-/// Returns `(main_span_html, ref_samples_html)` so rich span breakdowns appear in Section 2
-/// while uncollected raw W3C trace_id samples sit cleanly in Section 4 Reference Details.
-fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
+fn build_trace_breakdown_views(
+    facts: &Value,
+    lang: Lang,
+) -> (
+    Option<TraceMainView<'static>>,
+    Option<TraceRefView<'static>>,
+) {
     let Some(tb) = facts.get("trace_breakdown").filter(|v| v.is_object()) else {
-        return (String::new(), String::new());
+        return (None, None);
     };
     let empty_vec = Vec::new();
     let top_spans = tb["top_spans"].as_array().unwrap_or(&empty_vec);
     let traces = tb["traces"].as_array().unwrap_or(&empty_vec);
     let slow_traces = tb["slow_traces"].as_array().unwrap_or(&empty_vec);
     if top_spans.is_empty() && slow_traces.is_empty() && traces.is_empty() {
-        return (String::new(), String::new());
+        return (None, None);
     }
 
     let backend = tb["backend"].as_str().unwrap_or("");
@@ -1862,7 +2205,174 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
     let queried = tb["queried_traces"].as_u64().unwrap_or(0);
     let total_spans = tb["total_spans"].as_u64().unwrap_or(0);
 
-    let mut html = String::new();
+    let span_columns = vec![
+        TableCol {
+            label: i18n::rpt("trace_col_op", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("trace_col_kind", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("trace_col_calls", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("trace_col_p50", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("trace_col_p95", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("trace_col_total", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("trace_col_share", lang).into(),
+            numeric: true,
+        },
+    ];
+    let sample_columns = vec![
+        TableCol {
+            label: i18n::rpt("trace_s_col_id", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("trace_s_col_step", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("trace_s_col_http", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("trace_s_col_total", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("trace_s_col_ttfb", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("trace_s_col_spans", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("trace_s_col_top", lang).into(),
+            numeric: false,
+        },
+    ];
+
+    let sample_list = if !traces.is_empty() {
+        traces
+    } else {
+        slow_traces
+    };
+    let sample_rows: Vec<TraceSampleRowView> = sample_list
+        .iter()
+        .take(10)
+        .map(|tr| {
+            let span_count = tr
+                .get("span_count")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".into());
+            let top_span = tr
+                .get("top_span")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let top_span_compact = if top_span.is_empty() {
+                String::new()
+            } else {
+                compact_top_span_label(&top_span)
+            };
+            let status = tr
+                .get("status")
+                .and_then(|v| v.as_i64())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".into());
+            let duration = match tr.get("completion_ms").and_then(|v| v.as_f64()) {
+                Some(comp) => {
+                    let timed_out = tr
+                        .get("timed_out")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let comp_lbl = i18n::rpt_trace_async_completion(comp, timed_out, lang);
+                    format!("{} ({comp_lbl})", fmt_val_1(&tr["duration_ms"]))
+                }
+                None => fmt_val_1(&tr["duration_ms"]),
+            };
+            TraceSampleRowView {
+                trace_id: tr["trace_id"].as_str().unwrap_or("").to_string(),
+                step: tr["step"].as_str().unwrap_or("").to_string(),
+                status,
+                duration,
+                ttfb: fmt_val_1(&tr["ttfb_ms"]),
+                span_count,
+                top_span,
+                top_span_compact,
+            }
+        })
+        .collect();
+
+    let is_main = !top_spans.is_empty()
+        || backend_status == "unreachable"
+        || (backend_status == "empty" && queried > 0);
+    if !is_main {
+        let shown_cnt = sample_rows.len();
+        return (
+            None,
+            Some(TraceRefView {
+                standalone_heading: i18n::rpt("trace_samples_heading", lang),
+                summary: i18n::rpt_trace_uncollected_summary(shown_cnt, lang),
+                toggle: i18n::rpt("trace_uncollected_toggle", lang),
+                note_html: render_inline_code_html(i18n::rpt("trace_uncollected_note", lang)),
+                sample_columns,
+                sample_rows,
+            }),
+        );
+    }
+
+    let mk_span_row = |sp: &Value| -> TraceSpanRowView<'static> {
+        let kind = sp["kind"].as_str().unwrap_or("internal");
+        let kind_tone = match kind {
+            "db" => "warn",
+            "http_client" => "bad",
+            "messaging" => "warn",
+            _ => "",
+        };
+        TraceSpanRowView {
+            operation: sp["operation"].as_str().unwrap_or("").to_string(),
+            n_plus_one: sp["n_plus_one_suspect"].as_bool() == Some(true),
+            peer: sp
+                .get("peer")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            kind_tone,
+            kind_label: i18n::trace_kind_label(kind, lang),
+            avg_calls: fmt_val_1(&sp["avg_calls_per_trace"]),
+            p50_ms: fmt_val_1(&sp["p50_ms"]),
+            p95_ms: fmt_val_1(&sp["p95_ms"]),
+            total_ms: fmt_val_1(&sp["total_ms_per_trace_avg"]),
+            share: pct(sp["share_of_trace_avg"].as_f64()),
+        }
+    };
+
+    let mut notice_danger = false;
+    let mut notice_text = String::new();
+    let mut bar_title = "";
+    let mut bar_subtitle = String::new();
+    let mut bar_segments = Vec::new();
+    let mut step_groups = Vec::new();
+    let mut flat_primary_rows = Vec::new();
+    let mut flat_extra_summary = String::new();
+    let mut flat_extra_rows = Vec::new();
+
     if !top_spans.is_empty() {
         let weighted: Vec<&Value> = top_spans
             .iter()
@@ -1875,77 +2385,38 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
             .sum();
         let norm = if sum_share > 1.0 { sum_share } else { 1.0 };
 
-        let bar_html = if !weighted.is_empty() {
-            let mut segs = String::new();
-            let mut legend = String::new();
+        if !weighted.is_empty() {
+            let (bt, bs) = i18n::rpt_trace_bar_parts(backend, found, queried, total_spans, lang);
+            bar_title = bt;
+            bar_subtitle = bs;
             for (idx, sp) in weighted.iter().enumerate() {
                 let color = HOP_PALETTE[idx % HOP_PALETTE.len()];
                 let raw_sh = sp["share_of_trace_avg"].as_f64().unwrap_or(0.0);
                 let w = (raw_sh / norm) * 100.0;
                 let op = sp["operation"].as_str().unwrap_or("");
                 let short_op = compact_bar_label(op, 44);
-                let lbl = if w >= 18.0 {
-                    format!("{} {:.0}%", escape_html(&short_op), raw_sh * 100.0)
+                let short_label = if w >= 18.0 {
+                    format!("{short_op} {:.0}%", raw_sh * 100.0)
                 } else {
                     String::new()
                 };
-                segs.push_str(&format!(
-                    r#"<div class="bar-seg" style="width:{w:.2}%;background:{color}" title="{}">{lbl}</div>"#,
-                    escape_html(op),
-                ));
-                legend.push_str(&format!(
-                    r#"<span><i class="dot" style="background:{color}"></i><code title="{}">{}</code> ({}): {} ms ({:.1}%)</span>"#,
-                    escape_html(op),
-                    escape_html(&compact_operation_label(op)),
-                    escape_html(i18n::trace_kind_label(
+                bar_segments.push(TraceBarSegView {
+                    width_pct: format!("{w:.2}"),
+                    color,
+                    operation: op.to_string(),
+                    short_label,
+                    compact_op: compact_operation_label(op),
+                    kind_label: i18n::trace_kind_label(
                         sp["kind"].as_str().unwrap_or("internal"),
-                        lang
-                    )),
-                    fmt_val_1(&sp["total_ms_per_trace_avg"]),
-                    raw_sh * 100.0,
-                ));
+                        lang,
+                    ),
+                    total_ms: fmt_val_1(&sp["total_ms_per_trace_avg"]),
+                    share_pct: format!("{:.1}%", raw_sh * 100.0),
+                });
             }
-            format!(
-                r#"<div class="bar-card">{}<div class="bar-track">{segs}</div><div class="bar-legend">{legend}</div></div>"#,
-                i18n::rpt_trace_bar_hdr(&escape_html(backend), found, queried, total_spans, lang)
-            )
-        } else {
-            String::new()
-        };
+        }
 
-        let render_span_row = |sp: &Value| -> String {
-            let kind = sp["kind"].as_str().unwrap_or("internal");
-            let kind_tone = match kind {
-                "db" => "warn",
-                "http_client" => "bad",
-                "messaging" => "warn",
-                _ => "",
-            };
-            let n1_tag = if sp["n_plus_one_suspect"].as_bool() == Some(true) {
-                format!(" {}", badge(i18n::rpt("trace_n1_badge", lang), "bad"))
-            } else {
-                String::new()
-            };
-            let peer_tag = match sp.get("peer").and_then(|v| v.as_str()) {
-                Some(p) if !p.is_empty() => {
-                    format!(r#"<small class="peer">{}</small>"#, escape_html(p))
-                }
-                _ => String::new(),
-            };
-            let share_txt = pct(sp["share_of_trace_avg"].as_f64());
-            format!(
-                r#"<tr><td><code>{}</code>{n1_tag}{peer_tag}</td><td>{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num"><strong>{} ms</strong></td><td class="num"><strong>{}</strong></td></tr>"#,
-                escape_html(sp["operation"].as_str().unwrap_or("")),
-                badge(i18n::trace_kind_label(kind, lang), kind_tone),
-                fmt_val_1(&sp["avg_calls_per_trace"]),
-                fmt_val_1(&sp["p50_ms"]),
-                fmt_val_1(&sp["p95_ms"]),
-                fmt_val_1(&sp["total_ms_per_trace_avg"]),
-                escape_html(&share_txt),
-            )
-        };
-
-        let mut step_groups: Vec<(&str, &Vec<Value>)> = tb
+        let mut raw_step_groups: Vec<(&str, &Vec<Value>)> = tb
             .get("by_step")
             .and_then(|v| v.as_object())
             .map(|m| {
@@ -1961,13 +2432,13 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
                     .collect()
             })
             .unwrap_or_default();
-        step_groups.sort_by(|a, b| {
+        raw_step_groups.sort_by(|a, b| {
             let ta = a.1[0]["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0);
             let tb_v = b.1[0]["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0);
             tb_v.total_cmp(&ta)
         });
 
-        if step_groups.len() >= 2 {
+        if raw_step_groups.len() >= 2 {
             let mut step_trace_counts: HashMap<&str, usize> = HashMap::new();
             for tr in traces {
                 if tr["found"].as_bool() == Some(true) {
@@ -1976,8 +2447,7 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
                     }
                 }
             }
-            let mut step_cards = String::new();
-            for (step_name, spans) in &step_groups {
+            for (step_name, spans) in &raw_step_groups {
                 let tr_cnt = step_trace_counts
                     .get(step_name)
                     .copied()
@@ -1990,190 +2460,93 @@ fn render_trace_breakdown_parts(facts: &Value, lang: Lang) -> (String, String) {
                 let top0 = &spans[0];
                 let top_ms = fmt_val_1(&top0["total_ms_per_trace_avg"]);
                 let top_sh = pct(top0["share_of_trace_avg"].as_f64());
+                let (step_prefix, count_badge, top_summary) =
+                    i18n::rpt_trace_step_parts(tr_cnt, &top_ms, &top_sh, lang);
 
-                let mut primary_rows = String::new();
-                let mut extra_rows = String::new();
-                let mut extra_count: usize = 0;
+                let mut primary_rows = Vec::new();
+                let mut extra_rows = Vec::new();
                 let mut extra_max_ms: f64 = 0.0;
                 for (idx, sp) in spans.iter().take(15).enumerate() {
                     let sh = sp["share_of_trace_avg"].as_f64().unwrap_or(0.0);
                     let n1 = sp["n_plus_one_suspect"].as_bool().unwrap_or(false);
                     if idx < 3 || sh >= 0.02 || n1 {
-                        primary_rows.push_str(&render_span_row(sp));
+                        primary_rows.push(mk_span_row(sp));
                     } else {
-                        extra_rows.push_str(&render_span_row(sp));
-                        extra_count += 1;
+                        extra_rows.push(mk_span_row(sp));
                         extra_max_ms =
                             extra_max_ms.max(sp["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0));
                     }
                 }
-                let extra_html = if extra_count > 0 {
-                    format!(
-                        r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><div class="pane"><table class="wrap"><thead>{}</thead><tbody>{extra_rows}</tbody></table></div></details>"#,
-                        escape_html(&i18n::rpt_trace_step_more_summary(
-                            step_name,
-                            extra_count,
-                            &fmt_1dp(Some(extra_max_ms)),
-                            lang
-                        )),
-                        i18n::rpt("app_toggle", lang),
-                        i18n::rpt("trace_cols", lang),
+                let extra_summary = if !extra_rows.is_empty() {
+                    i18n::rpt_trace_step_more_summary(
+                        step_name,
+                        extra_rows.len(),
+                        &fmt_1dp(Some(extra_max_ms)),
+                        lang,
                     )
                 } else {
                     String::new()
                 };
-                step_cards.push_str(&format!(
-                    r#"<div class="step-trace-card">{}<div class="pane"><table class="wrap"><thead>{}</thead><tbody>{primary_rows}</tbody></table></div>{extra_html}</div>"#,
-                    i18n::rpt_trace_step_hdr(&escape_html(step_name), tr_cnt, &top_ms, &top_sh, lang),
-                    i18n::rpt("trace_cols", lang),
-                ));
+                step_groups.push(TraceStepGroupView {
+                    step_prefix,
+                    step_name: (*step_name).to_string(),
+                    count_badge,
+                    top_summary,
+                    primary_rows,
+                    extra_summary,
+                    extra_rows,
+                });
             }
-            html.push_str(&format!(
-                r#"<h2>{}</h2>{bar_html}{step_cards}"#,
-                i18n::rpt("trace_heading", lang),
-            ));
         } else {
-            let mut primary_rows = String::new();
-            let mut extra_rows = String::new();
-            let mut extra_count: usize = 0;
             let mut extra_max_ms: f64 = 0.0;
             for (idx, sp) in top_spans.iter().take(15).enumerate() {
                 let sh = sp["share_of_trace_avg"].as_f64().unwrap_or(0.0);
                 let n1 = sp["n_plus_one_suspect"].as_bool().unwrap_or(false);
                 if idx < 5 || sh >= 0.02 || n1 {
-                    primary_rows.push_str(&render_span_row(sp));
+                    flat_primary_rows.push(mk_span_row(sp));
                 } else {
-                    extra_rows.push_str(&render_span_row(sp));
-                    extra_count += 1;
+                    flat_extra_rows.push(mk_span_row(sp));
                     extra_max_ms =
                         extra_max_ms.max(sp["total_ms_per_trace_avg"].as_f64().unwrap_or(0.0));
                 }
             }
-            let extra_html = if extra_count > 0 {
-                format!(
-                    r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><div class="pane"><table class="wrap"><thead>{}</thead><tbody>{extra_rows}</tbody></table></div></details>"#,
-                    escape_html(&i18n::rpt_trace_more_spans_summary(
-                        extra_count,
-                        &fmt_1dp(Some(extra_max_ms)),
-                        lang
-                    )),
-                    i18n::rpt("app_toggle", lang),
-                    i18n::rpt("trace_cols", lang),
-                )
-            } else {
-                String::new()
-            };
-
-            html.push_str(&format!(
-                r#"<h2>{}</h2>{bar_html}<div class="pane"><table class="wrap"><thead>{}</thead><tbody>{primary_rows}</tbody></table></div>{extra_html}"#,
-                i18n::rpt("trace_heading", lang),
-                i18n::rpt("trace_cols", lang),
-            ));
+            if !flat_extra_rows.is_empty() {
+                flat_extra_summary = i18n::rpt_trace_more_spans_summary(
+                    flat_extra_rows.len(),
+                    &fmt_1dp(Some(extra_max_ms)),
+                    lang,
+                );
+            }
         }
     } else if backend_status == "unreachable" {
-        html.push_str(&format!(
-            r#"<h2>{}</h2><aside class="danger">{}</aside>"#,
-            i18n::rpt("trace_heading", lang),
-            escape_html(&i18n::rpt_trace_backend_unavailable(
-                backend,
-                queried,
-                backend_error,
-                lang
-            )),
-        ));
+        notice_danger = true;
+        notice_text = i18n::rpt_trace_backend_unavailable(backend, queried, backend_error, lang);
     } else if backend_status == "empty" && queried > 0 {
-        html.push_str(&format!(
-            r#"<h2>{}</h2><aside>{}</aside>"#,
-            i18n::rpt("trace_heading", lang),
-            escape_html(&i18n::rpt_traces_not_found(backend, queried, lang)),
-        ));
-    } else {
-        html.push_str(&format!(
-            r#"<h2>{}</h2><aside>{}</aside>"#,
-            i18n::rpt("trace_samples_heading", lang),
-            render_inline_code_html(i18n::rpt("trace_uncollected_note", lang)),
-        ));
+        notice_text = i18n::rpt_traces_not_found(backend, queried, lang);
     }
 
-    let sample_list = if !traces.is_empty() {
-        traces
-    } else {
-        slow_traces
-    };
-    if !sample_list.is_empty() {
-        let mut s_rows = String::new();
-        let shown_cnt = sample_list.len().min(10);
-        for tr in sample_list.iter().take(10) {
-            let span_cnt = tr
-                .get("span_count")
-                .and_then(|v| v.as_u64())
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "—".into());
-            let top_sp_html = match tr.get("top_span").and_then(|v| v.as_str()) {
-                Some(s) if !s.is_empty() => format!(
-                    r#"<code title="{}">{}</code>"#,
-                    escape_html(s),
-                    escape_html(&compact_top_span_label(s)),
-                ),
-                _ => "—".into(),
-            };
-            let status_txt = tr
-                .get("status")
-                .and_then(|v| v.as_i64())
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "—".into());
-            let dur_txt = match tr.get("completion_ms").and_then(|v| v.as_f64()) {
-                Some(comp) => {
-                    let timed_out = tr
-                        .get("timed_out")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let comp_lbl = i18n::rpt_trace_async_completion(comp, timed_out, lang);
-                    format!("{} ({comp_lbl})", fmt_val_1(&tr["duration_ms"]))
-                }
-                None => fmt_val_1(&tr["duration_ms"]),
-            };
-            s_rows.push_str(&format!(
-                r#"<tr><td><code>{}</code></td><td>{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td class="num">{}</td><td>{top_sp_html}</td></tr>"#,
-                escape_html(tr["trace_id"].as_str().unwrap_or("")),
-                escape_html(tr["step"].as_str().unwrap_or("")),
-                escape_html(&status_txt),
-                escape_html(&dur_txt),
-                fmt_val_1(&tr["ttfb_ms"]),
-                escape_html(&span_cnt),
-            ));
-        }
-        if !top_spans.is_empty()
-            || backend_status == "unreachable"
-            || (backend_status == "empty" && queried > 0)
-        {
-            html.push_str(&format!(
-                r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><div class="pane"><table class="wrap trace-samples"><thead>{}</thead><tbody>{s_rows}</tbody></table></div></details>"#,
-                escape_html(&i18n::rpt_trace_samples_summary(shown_cnt, lang)),
-                i18n::rpt("app_toggle", lang),
-                i18n::rpt("trace_samples_cols", lang),
-            ));
-            return (html, String::new());
-        } else {
-            let ref_html = format!(
-                r#"<details class="sub-details"><summary><span>{}</span><small>{}</small></summary><aside style="margin:10px 0">{}</aside><div class="pane"><table class="wrap trace-samples"><thead>{}</thead><tbody>{s_rows}</tbody></table></div></details>"#,
-                escape_html(&i18n::rpt_trace_uncollected_summary(shown_cnt, lang)),
-                i18n::rpt("trace_uncollected_toggle", lang),
-                render_inline_code_html(i18n::rpt("trace_uncollected_note", lang)),
-                i18n::rpt("trace_samples_cols", lang),
-            );
-            return (String::new(), ref_html);
-        }
-    }
-
-    if !top_spans.is_empty()
-        || backend_status == "unreachable"
-        || (backend_status == "empty" && queried > 0)
-    {
-        (html, String::new())
-    } else {
-        (String::new(), html)
-    }
+    let samples_summary = i18n::rpt_trace_samples_summary(sample_rows.len(), lang);
+    (
+        Some(TraceMainView {
+            heading: i18n::rpt("trace_heading", lang),
+            notice_danger,
+            notice_text,
+            bar_title,
+            bar_subtitle,
+            bar_segments,
+            span_columns,
+            n1_badge: i18n::rpt("trace_n1_badge", lang),
+            toggle_label: i18n::rpt("app_toggle", lang),
+            step_groups,
+            flat_primary_rows,
+            flat_extra_summary,
+            flat_extra_rows,
+            samples_summary,
+            sample_columns,
+            sample_rows,
+        }),
+        None,
+    )
 }
 
 pub fn render_diagnosis(diagnosis: &Value, metrics: Option<&Value>) -> String {
@@ -2265,7 +2638,8 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
         can_hold_tone,
         can_hold_desc,
         next_step,
-        hero_note,
+        hero_note_title,
+        hero_note_body,
     ) = if let Some(b) = bound {
         let b_rps = fmt_val(&b["requests_per_second"]);
         let b_p95 = fmt_val(&b["p95_latency_ms"]);
@@ -2281,14 +2655,13 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
             .unwrap_or_default();
-        let note = if !boundaries.is_empty() {
-            format!(
-                r#"<div class="hero-note"><strong>{}</strong> {}</div>"#,
+        let (nt, nb) = if !boundaries.is_empty() {
+            (
                 i18n::rpt("diag_bound_scope", lang),
-                escape_html(&boundaries.join(i18n::clause_sep(lang)))
+                boundaries.join(i18n::clause_sep(lang)),
             )
         } else {
-            String::new()
+            ("", String::new())
         };
         (
             "ok",
@@ -2303,7 +2676,8 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
                 .and_then(|r| r["reason"].as_str())
                 .unwrap_or_else(|| i18n::rpt("diag_hero_ok_next", lang))
                 .to_string(),
-            note,
+            nt,
+            nb,
         )
     } else {
         let tone = if v_tone == "bad" || primary_hyp.is_some() {
@@ -2393,21 +2767,21 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
             )
         };
 
-        let note = if verdict == "invalid_measurement"
+        let (nt, nb) = if verdict == "invalid_measurement"
             && has_gen_hyp
             && primary_hyp.is_some_and(|p| p["code"].as_str() != Some("GENERATOR_BOTTLENECK"))
         {
-            i18n::rpt_hero_inv_explainer(
+            i18n::rpt_hero_inv_explainer_parts(
                 &fmt_num(p95_val),
                 planned["max_concurrency"].as_i64().unwrap_or(0),
                 arrival["dropped_iterations"].as_i64().unwrap_or(0),
                 lang,
             )
         } else {
-            String::new()
+            ("", String::new())
         };
         (
-            tone, kicker, title, desc, ch_val, ch_tone, ch_desc, next, note,
+            tone, kicker, title, desc, ch_val, ch_tone, ch_desc, next, nt, nb,
         )
     };
 
@@ -2432,106 +2806,91 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
         q3: i18n::rpt("diag_q3", lang),
         next_hdr,
         next_step,
-        note_html: hero_note,
+        note_title: hero_note_title,
+        note_body: hero_note_body,
     };
 
-    let breakdown_html = render_latency_breakdown(facts, lang);
-    let error_breakdown_html = render_error_breakdown_panel(facts, lang);
+    let latency_breakdown = build_latency_breakdown(facts, lang);
+    let error_breakdown = build_error_breakdown_view(facts, lang);
     let runtime_params = build_runtime_params(facts);
     let tuning_cards = build_tuning_cards(diagnosis, lang);
-    let l3_html = render_l3_chain_panel(facts, lang);
-    let (l2_strip_html, mut context_notice_html, l2_iso_details_html) =
-        render_l2_lifecycle_parts(facts, lang);
+    let l3_chain = build_l3_chain_view(facts, lang);
+    let (l2_lifecycle, l2_mock_notice) = build_l2_lifecycle_view(facts, lang);
+    let mut context_notices: Vec<ContextNoticeView> = Vec::new();
+    if let Some(n) = l2_mock_notice {
+        context_notices.push(n);
+    }
     if let Some(wu) = facts.get("warmup").filter(|v| v.is_object()) {
         let converged = wu["converged"].as_bool().unwrap_or(false);
         let actual_s = wu["actual_seconds"].as_f64().unwrap_or(0.0);
         let reqs = wu["warmup_requests"].as_u64().unwrap_or(0);
-        context_notice_html.push_str(&i18n::rpt_warmup_notice_html(
-            converged, actual_s, reqs, lang,
-        ));
+        let (tone, title, body) = i18n::rpt_warmup_notice_parts(converged, actual_s, reqs, lang);
+        context_notices.push(ContextNoticeView { tone, title, body });
     } else if let Some(cs) = facts.get("cold_start_hint").filter(|v| v.is_object()) {
         if cs["detected"].as_bool() == Some(true) {
             let open_ms = cs["opening_p95_ms"].as_f64().unwrap_or(0.0);
             let steady_ms = cs["steady_p95_ms"].as_f64().unwrap_or(0.0);
             let ratio = cs["ratio"].as_f64().unwrap_or(0.0);
-            context_notice_html.push_str(&i18n::rpt_cold_start_notice_html(
-                open_ms, steady_ms, ratio, lang,
-            ));
+            let (title, body) = i18n::rpt_cold_start_notice_parts(open_ms, steady_ms, ratio, lang);
+            context_notices.push(ContextNoticeView {
+                tone: "warn",
+                title,
+                body,
+            });
         }
     }
-    let by_step_html = render_by_step_panel(facts, max_p95_limit, lang);
-    let (trace_main_html, trace_ref_html) = render_trace_breakdown_parts(facts, lang);
+    let by_step = build_by_step_view(facts, max_p95_limit, lang);
+    let (trace_main, trace_ref) = build_trace_breakdown_views(facts, lang);
 
-    let layer_html = if !layers.is_empty() {
-        let mut focus_cards = String::new();
-        let mut cleared_cards = String::new();
-        let mut cleared_pills = String::new();
-        let mut cleared_cnt = 0;
+    let layer_audit = if !layers.is_empty() {
+        let mut cleared_cards = Vec::new();
+        let mut focus_cards = Vec::new();
         let mut suspect_cnt = 0;
         for (idx, item) in layers.iter().enumerate() {
             let st_key = item["status"].as_str().unwrap_or("");
             let l_key = item["layer"].as_str().unwrap_or("");
             let l_label = i18n::layer_label(l_key, lang);
             let (st_text, st_tone) = i18n::layer_status_meta(st_key, lang);
-            let sub_html = if l_key == "app_runtime_and_dependencies" {
+            let subchecks = if l_key == "app_runtime_and_dependencies" {
                 let ingress_q = facts["timing_shares"]["ingress_queued"]
                     .as_bool()
                     .unwrap_or(false);
-                render_app_subchecks(facts, st_key == "suspect", ingress_q, lang)
+                build_app_subchecks(facts, st_key == "suspect", ingress_q, lang)
             } else {
-                String::new()
+                Vec::new()
             };
-            let wide_cls = if !sub_html.is_empty() { " wide" } else { "" };
-            let layer_tag = i18n::rpt_layer_tag(idx + 1, lang);
-            let card_html = format!(
-                r#"<div class="layer-card {}{wide_cls}"><div class="layer-head"><div class="layer-title"><span class="layer-tag">{}</span>{}</div>{}</div><p class="layer-summary">{}</p><div class="layer-ev">{}</div>{sub_html}</div>"#,
-                escape_html(st_key),
-                escape_html(&layer_tag),
-                escape_html(l_label),
-                badge(st_text, st_tone),
-                escape_html(item["summary"].as_str().unwrap_or("")),
-                escape_html(item["evidence"].as_str().unwrap_or("")),
-            );
+            let card = LayerCardView {
+                status_key: st_key.to_string(),
+                wide: !subchecks.is_empty(),
+                tag: i18n::rpt_layer_tag(idx + 1, lang),
+                label: l_label,
+                status_tone: st_tone,
+                status_label: st_text,
+                summary: item["summary"].as_str().unwrap_or("").to_string(),
+                evidence: item["evidence"].as_str().unwrap_or("").to_string(),
+                subchecks,
+            };
             if st_key == "cleared" {
-                cleared_cnt += 1;
-                cleared_pills.push_str(&format!(
-                    r#"<span class="cleared-pill" title="{}">{} · {}</span>"#,
-                    escape_html(item["evidence"].as_str().unwrap_or("")),
-                    escape_html(&layer_tag),
-                    escape_html(l_label),
-                ));
-                cleared_cards.push_str(&card_html);
+                cleared_cards.push(card);
             } else {
                 if st_key == "suspect" {
                     suspect_cnt += 1;
                 }
-                focus_cards.push_str(&card_html);
+                focus_cards.push(card);
             }
         }
-        let cleared_bar = if cleared_cnt > 0 {
-            format!(
-                r#"<details class="cleared-bar"><summary><div class="cleared-pills"><strong>{}</strong>{cleared_pills}</div><small>{}</small></summary><div class="layers-grid">{cleared_cards}</div></details>"#,
-                escape_html(&i18n::rpt_layers_cleared_prefix(
-                    cleared_cnt,
-                    layers.len(),
-                    lang
-                )),
-                i18n::rpt("layers_cleared_toggle", lang),
-            )
-        } else {
-            String::new()
-        };
-        let focus_grid = if !focus_cards.is_empty() {
-            format!(r#"<div class="layers-grid">{focus_cards}</div>"#)
-        } else {
-            String::new()
-        };
-        format!(
-            r#"{}{cleared_bar}{focus_grid}"#,
-            i18n::rpt_layers_heading(cleared_cnt, suspect_cnt, lang)
-        )
+        let cleared_cnt = cleared_cards.len();
+        let (heading, subtitle) = i18n::rpt_layers_heading_parts(cleared_cnt, suspect_cnt, lang);
+        Some(LayerAuditView {
+            heading,
+            subtitle,
+            cleared_prefix: i18n::rpt_layers_cleared_prefix(cleared_cnt, layers.len(), lang),
+            cleared_toggle: i18n::rpt("layers_cleared_toggle", lang),
+            cleared_cards,
+            focus_cards,
+        })
     } else {
-        String::new()
+        None
     };
 
     let deps_label = if deps["status"].as_str() == Some("observed") {
@@ -2558,62 +2917,91 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
     let mem_pct_s = svc_mem_ratio.map(|r| pct(Some(r)));
     let mem_pct_txt = i18n::rpt_mem_txt(&fmt_val_1(&svc_mem["peak"]), mem_pct_s.as_deref(), lang);
 
-    let cards = i18n::rpt_kpi_cards(
-        &fmt_val_1(&planned["requests_per_second"]),
-        &fmt_val_1(&arrival["steady_rps"]),
-        &pct(arrival["arrival_ratio"].as_f64()),
-        arrival["dropped_iterations"].as_i64().unwrap_or(0),
-        &fmt_val(&arrival["peak_vus"]),
-        planned["max_concurrency"].as_i64().unwrap_or(0),
-        &pct(biz["request_success_rate"].as_f64()),
-        &pct(biz["iteration_success_rate"].as_f64()),
-        &pct(http["success_rate"].as_f64()),
-        http["failed_requests"].as_i64().unwrap_or(0),
-        &escape_html(&p95_cap),
-        p95_cls,
-        &fmt_1dp(p95_val),
-        &fmt_val_1(&lat["p50"]),
-        &fmt_val_1(&lat["p99"]),
-        &fmt_val_1(&lat["max"]),
-        lat["observed"].as_i64().unwrap_or(0),
-        &escape_html(&cpu_pct_txt),
-        &fmt_val(&svc_cpu["peak"]),
-        &escape_html(&mem_pct_txt),
-        deps_label,
-        rec_label,
-        lang,
-    );
+    let planned_rps_s = fmt_val_1(&planned["requests_per_second"]);
+    let steady_rps_s = fmt_val_1(&arrival["steady_rps"]);
+    let arr_pct_s = pct(arrival["arrival_ratio"].as_f64());
+    let dropped_n = arrival["dropped_iterations"].as_i64().unwrap_or(0);
+    let peak_vus_s = fmt_val(&arrival["peak_vus"]);
+    let max_conc_n = planned["max_concurrency"].as_i64().unwrap_or(0);
+    let biz_req_pct_s = pct(biz["request_success_rate"].as_f64());
+    let biz_iter_pct_s = pct(biz["iteration_success_rate"].as_f64());
+    let http_ok_pct_s = pct(http["success_rate"].as_f64());
+    let http_fail_n = http["failed_requests"].as_i64().unwrap_or(0);
+    let p50_s = fmt_val_1(&lat["p50"]);
+    let p99_s = fmt_val_1(&lat["p99"]);
+    let max_lat_s = fmt_val_1(&lat["max"]);
+    let lat_obs_n = lat["observed"].as_i64().unwrap_or(0);
 
-    let charts_html = if let Some(m) = metrics {
-        if let Some(buckets) = m.get("buckets").and_then(|v| v.as_array()) {
-            if buckets.len() >= 2 {
-                let req_series: Vec<Option<f64>> = buckets
-                    .iter()
-                    .map(|b| Some(b["requests"].as_f64().unwrap_or(0.0)))
-                    .collect();
-                let lat_series: Vec<Option<f64>> = buckets
-                    .iter()
-                    .map(|b| b["latency_ms"]["p95"].as_f64())
-                    .collect();
-                format!(
-                    r#"<h2>{}</h2><section><article><strong>{} <small>/ req/s</small></strong>{}<small>{}</small></article><article><strong>{} <small>/ ms</small></strong>{}<small>{}</small></article></section>"#,
-                    i18n::rpt("charts_heading", lang),
-                    i18n::rpt("charts_rps", lang),
-                    chart_svg(&req_series),
-                    i18n::rpt_buckets_note(buckets.len(), lang),
-                    i18n::rpt("charts_p95", lang),
-                    chart_svg(&lat_series),
-                    i18n::rpt("charts_p95_note", lang),
-                )
-            } else {
-                String::new()
+    let kpi_cards = vec![
+        DiagKpiCardView {
+            title: i18n::rpt("kpi_t_arrival", lang),
+            subtitle: i18n::rpt_kpi_plan(&planned_rps_s, lang),
+            value: steady_rps_s,
+            unit: "req/s",
+            value_class: "",
+            sub_left: i18n::rpt_kpi_ratio(&arr_pct_s, lang),
+            sub_right: i18n::rpt_kpi_drop_vu(dropped_n, &peak_vus_s, max_conc_n, lang),
+        },
+        DiagKpiCardView {
+            title: i18n::rpt("kpi_t_biz", lang),
+            subtitle: String::new(),
+            value: biz_req_pct_s,
+            unit: i18n::rpt("kpi_u_biz", lang),
+            value_class: "",
+            sub_left: i18n::rpt_kpi_iter(&biz_iter_pct_s, lang),
+            sub_right: i18n::rpt_kpi_http_fail(&http_ok_pct_s, http_fail_n, lang),
+        },
+        DiagKpiCardView {
+            title: i18n::rpt("kpi_t_lat", lang),
+            subtitle: p95_cap,
+            value: fmt_1dp(p95_val),
+            unit: "ms P95",
+            value_class: p95_cls,
+            sub_left: format!("P50 {p50_s} · P99 {p99_s}"),
+            sub_right: i18n::rpt_kpi_max_samples(&max_lat_s, lat_obs_n, lang),
+        },
+        DiagKpiCardView {
+            title: i18n::rpt("kpi_t_res", lang),
+            subtitle: format!("/ {cpu_pct_txt}"),
+            value: fmt_val(&svc_cpu["peak"]),
+            unit: i18n::rpt("kpi_u_cpu", lang),
+            value_class: "",
+            sub_left: mem_pct_txt,
+            sub_right: i18n::rpt_kpi_deps_rec(deps_label, rec_label, lang),
+        },
+    ];
+
+    let trend_charts = metrics
+        .and_then(|m| m.get("buckets"))
+        .and_then(|v| v.as_array())
+        .filter(|buckets| buckets.len() >= 2)
+        .map(|buckets| {
+            let req_series: Vec<Option<f64>> = buckets
+                .iter()
+                .map(|b| Some(b["requests"].as_f64().unwrap_or(0.0)))
+                .collect();
+            let lat_series: Vec<Option<f64>> = buckets
+                .iter()
+                .map(|b| b["latency_ms"]["p95"].as_f64())
+                .collect();
+            TrendChartsView {
+                heading: i18n::rpt("charts_heading", lang),
+                cards: vec![
+                    TrendChartCard {
+                        title: i18n::rpt("charts_rps", lang),
+                        unit: "/ req/s",
+                        svg: chart_svg(&req_series),
+                        note: i18n::rpt_buckets_note(buckets.len(), lang),
+                    },
+                    TrendChartCard {
+                        title: i18n::rpt("charts_p95", lang),
+                        unit: "/ ms",
+                        svg: chart_svg(&lat_series),
+                        note: i18n::rpt("charts_p95_note", lang).into(),
+                    },
+                ],
             }
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
+        });
 
     let is_urgent = verdict != "verified_lower_bound";
     let action_card_cls = if is_urgent {
@@ -2715,10 +3103,24 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
 
     let gap_strs: Vec<&str> = gaps.iter().filter_map(|v| v.as_str()).collect();
     let gaps_note = if !gap_strs.is_empty() {
-        i18n::rpt_gaps_list(&escape_html(&gap_strs.join(i18n::list_sep(lang))), lang)
+        i18n::rpt_gaps_list_text(&gap_strs.join(i18n::list_sep(lang)), lang)
     } else {
-        i18n::rpt("app_gaps_none", lang).into()
+        i18n::rpt("app_gaps_none_text", lang).into()
     };
+    let app_ce_columns = vec![
+        TableCol {
+            label: i18n::rpt("app_ce_col_code", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("app_ce_col_sev", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("app_ce_col_desc", lang).into(),
+            numeric: false,
+        },
+    ];
     let appendix_open = verdict == "invalid_measurement" && primary_hyp.is_none();
 
     let status_lbl =
@@ -2778,16 +3180,16 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
         planned_load,
         params_heading: i18n::rpt("diag_params_h", lang),
         runtime_params,
-        context_notice_html,
+        context_notices,
         hero,
-        kpi_cards_html: cards,
-        l2_strip_html,
-        l3_html,
-        breakdown_html,
-        error_breakdown_html,
-        by_step_html,
-        trace_main_html,
-        layer_html,
+        kpi_cards,
+        l2_lifecycle,
+        l3_chain,
+        layer_audit,
+        latency_breakdown,
+        error_breakdown,
+        by_step,
+        trace_main,
         tuning_heading: i18n::rpt("diag_tuning_h", lang),
         tuning_sub: i18n::rpt("diag_tuning_sub", lang),
         tuning_target_lbl: i18n::rpt("tuning_target_lbl", lang),
@@ -2799,19 +3201,18 @@ pub fn render_diagnosis_lang(diagnosis: &Value, metrics: Option<&Value>, lang: L
         priority_actions,
         followup_summary,
         followup_actions,
-        charts_html,
-        trace_ref_html,
-        l2_iso_details_html,
+        trend_charts,
+        trace_ref,
         appendix_open,
         appendix_summary: i18n::rpt_appendix_summary(ces.len(), gaps.len(), hyps.len(), lang),
         appendix_toggle: i18n::rpt("app_toggle", lang),
         app_ce_h: i18n::rpt("app_ce_h", lang),
-        app_ce_cols_html: i18n::rpt("app_ce_cols", lang),
-        app_ce_empty_html: i18n::rpt("app_ce_empty", lang),
+        app_ce_columns,
+        app_ce_empty: i18n::rpt("app_ce_empty_text", lang),
         counterexamples,
-        gaps_note_html: gaps_note,
+        gaps_note,
         app_hyp_h: i18n::rpt("app_hyp_h", lang),
-        app_hyp_empty_html: i18n::rpt("app_hyp_empty", lang),
+        app_hyp_empty: i18n::rpt("app_hyp_empty_text", lang),
         hypotheses,
         footer_note: i18n::rpt("diag_footer", lang),
         footer_meta,
@@ -3065,7 +3466,7 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
     } else {
         i18n::rpt("cmp_ref_ok_text", lang)
     };
-    let subline = i18n::rpt_cmp_subline(
+    let (subline_top, subline_runs) = i18n::rpt_cmp_subline_parts(
         base["target"]["environment"].as_str().unwrap_or(""),
         base["scenario"].as_str().unwrap_or(""),
         base["run"].as_str().unwrap_or("unknown"),
@@ -3198,7 +3599,8 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
             .as_str()
             .unwrap_or("")
             .to_string(),
-        subline,
+        subline_top,
+        subline_runs,
         banner,
         caveat_heading: i18n::rpt("cmp_caveat_hdr", lang),
         caveats,

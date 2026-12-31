@@ -6,7 +6,7 @@
     <span class="badge {{ verdict_tone }}">{{ verdict_label }}</span>
   </div>
   <h1>{{ service }} · {{ base_rev }} → {{ cand_rev }}</h1>
-  {{ subline }}
+  <p>{{ subline_top }}<br><small>{{ subline_runs }}</small></p>
 </header>
 
 <aside{% if !banner.tone.is_empty() %} class="{{ banner.tone }}"{% endif %}>

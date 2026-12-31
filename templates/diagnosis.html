@@ -36,7 +36,11 @@
     {% endfor %}
   </div>
   {% endif %}
-  {{ context_notice_html|safe }}
+  {% for notice in context_notices %}
+  <div class="notice{% if !notice.tone.is_empty() %} {{ notice.tone }}{% endif %}">
+    {% if !notice.title.is_empty() %}<strong>{{ notice.title }}</strong>{% endif %}{{ notice.body }}
+  </div>
+  {% endfor %}
 </div>
 
 <div class="part-heading"><span class="part-num">2</span><span>{{ part2_title }}</span></div>
@@ -62,17 +66,19 @@
       <span>{{ hero.next_step }}</span>
     </div>
   </div>
-  {{ hero.note_html|safe }}
+  {% if !hero.note_title.is_empty() %}
+  <div class="hero-note"><strong>{{ hero.note_title }}</strong> {{ hero.note_body }}</div>
+  {% endif %}
 </div>
 
-{{ kpi_cards_html|safe }}
-{{ l2_strip_html|safe }}
-{{ l3_html|safe }}
-{{ layer_html|safe }}
-{{ breakdown_html|safe }}
-{{ error_breakdown_html|safe }}
-{{ by_step_html|safe }}
-{{ trace_main_html|safe }}
+{% include "partials/kpi_cards.html" %}
+{% include "partials/l2_lifecycle.html" %}
+{% include "partials/l3_chain.html" %}
+{% include "partials/layers.html" %}
+{% include "partials/latency_breakdown.html" %}
+{% include "partials/error_breakdown.html" %}
+{% include "partials/by_step.html" %}
+{% include "partials/traces_main.html" %}
 
 {% if !tuning_cards.is_empty() || !priority_actions.is_empty() || !followup_actions.is_empty() %}
 <div class="part-heading"><span class="part-num">3</span><span>{{ part3_title }}</span></div>
@@ -147,9 +153,9 @@
 {% endif %}
 
 <div class="part-heading"><span class="part-num">4</span><span>{{ part4_title }}</span></div>
-{{ charts_html|safe }}
-{{ trace_ref_html|safe }}
-{{ l2_iso_details_html|safe }}
+{% include "partials/charts.html" %}
+{% include "partials/traces_ref.html" %}
+{% include "partials/l2_iso_details.html" %}
 
 <details class="appendix"{% if appendix_open %} open{% endif %}>
   <summary>
@@ -159,10 +165,16 @@
   <h3>{{ app_ce_h }}</h3>
   <div class="pane">
     <table class="wrap">
-      <thead>{{ app_ce_cols_html|safe }}</thead>
+      <thead>
+        <tr>
+          {% for col in app_ce_columns %}
+          <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+          {% endfor %}
+        </tr>
+      </thead>
       <tbody>
         {% if counterexamples.is_empty() %}
-        {{ app_ce_empty_html|safe }}
+        <tr><td colspan="3">{{ app_ce_empty }}</td></tr>
         {% else %}
         {% for ce in counterexamples %}
         <tr>
@@ -175,11 +187,11 @@
       </tbody>
     </table>
   </div>
-  {{ gaps_note_html|safe }}
+  <small>{{ gaps_note }}</small>
   <h3>{{ app_hyp_h }}</h3>
   <ul class="clean">
     {% if hypotheses.is_empty() %}
-    {{ app_hyp_empty_html|safe }}
+    <li>{{ app_hyp_empty }}</li>
     {% else %}
     {% for h in hypotheses %}
     <li><strong>{{ h.label }}</strong> ({{ h.confidence }}): {{ h.summary_html|safe }}</li>

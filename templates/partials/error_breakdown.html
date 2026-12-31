@@ -1,0 +1,23 @@
+{% if let Some(eb) = error_breakdown %}
+<h2>{{ eb.heading }}</h2>
+<div class="pane">
+  <table class="wrap">
+    <thead>
+      <tr>
+        {% for col in eb.columns %}
+        <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in eb.rows %}
+      <tr>
+        <td><code>{{ row.code }}</code></td>
+        <td class="num"><strong>{{ row.count }}</strong></td>
+        <td>{{ row.sample }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

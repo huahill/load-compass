@@ -1,0 +1,23 @@
+{% if let Some(lb) = latency_breakdown %}
+<h2>{{ lb.heading }}</h2>
+<div class="bar-card">
+  <div class="line">
+    <strong>{{ lb.bar_title }}</strong>
+    <small>{{ lb.bar_subtitle }}</small>
+  </div>
+  <div class="bar-track">
+    {% for seg in lb.segments %}
+    <div class="bar-seg {{ seg.cls }}" style="width:{{ seg.width_pct }}%">{{ seg.label }}</div>
+    {% endfor %}
+  </div>
+  <div class="bar-legend">
+    <span><i class="dot conn"></i>{{ lb.conn_lbl }}: {{ lb.conn_ms }} ms ({{ lb.conn_pct }})</span>
+    <span><i class="dot ttfb"></i><strong>{{ lb.ttfb_lbl }}: {{ lb.ttfb_ms }} ms ({{ lb.ttfb_pct }})</strong></span>
+    <span><i class="dot recv"></i>{{ lb.recv_lbl }}: {{ lb.recv_ms }} ms ({{ lb.recv_pct }})</span>
+  </div>
+  <small style="display:block;margin-top:6px">{{ lb.norm_note }}</small>
+  {% if !lb.server_note_text.is_empty() %}
+  <div class="server-cmp{% if lb.server_note_warn %} warn{% endif %}">{{ lb.server_note_text }}</div>
+  {% endif %}
+</div>
+{% endif %}

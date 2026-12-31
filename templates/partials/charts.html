@@ -1,0 +1,12 @@
+{% if let Some(ch) = trend_charts %}
+<h2>{{ ch.heading }}</h2>
+<section>
+  {% for item in ch.cards %}
+  <article>
+    <strong>{{ item.title }} <small>{{ item.unit }}</small></strong>
+    {{ item.svg|safe }}
+    <small>{{ item.note }}</small>
+  </article>
+  {% endfor %}
+</section>
+{% endif %}

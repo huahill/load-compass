@@ -1,0 +1,35 @@
+{% if let Some(tref) = trace_ref %}
+{% if !tref.sample_rows.is_empty() %}
+<details class="sub-details">
+  <summary><span>{{ tref.summary }}</span><small>{{ tref.toggle }}</small></summary>
+  <aside style="margin:10px 0">{{ tref.note_html|safe }}</aside>
+  <div class="pane">
+    <table class="wrap trace-samples">
+      <thead>
+        <tr>
+          {% for col in tref.sample_columns %}
+          <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for tr in tref.sample_rows %}
+        <tr>
+          <td><code>{{ tr.trace_id }}</code></td>
+          <td>{{ tr.step }}</td>
+          <td class="num">{{ tr.status }}</td>
+          <td class="num">{{ tr.duration }}</td>
+          <td class="num">{{ tr.ttfb }}</td>
+          <td class="num">{{ tr.span_count }}</td>
+          <td>{% if !tr.top_span.is_empty() %}<code title="{{ tr.top_span }}">{{ tr.top_span_compact }}</code>{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% else %}
+<h2>{{ tref.standalone_heading }}</h2>
+<aside>{{ tref.note_html|safe }}</aside>
+{% endif %}
+{% endif %}

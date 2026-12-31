@@ -1,0 +1,74 @@
+{% if let Some(l3) = l3_chain %}
+<h2>{{ l3.heading }}</h2>
+{% if !l3.bar_segments.is_empty() %}
+<div class="bar-card">
+  <div class="line">
+    <strong>{{ l3.bar_title }}</strong>
+    <small>{{ l3.bar_subtitle }}</small>
+  </div>
+  <div class="bar-track">
+    {% for seg in l3.bar_segments %}
+    <div class="bar-seg" style="width:{{ seg.width_pct }}%;background:{{ seg.color }}">{{ seg.label }}</div>
+    {% endfor %}
+  </div>
+  <div class="bar-legend">
+    {% for seg in l3.bar_segments %}
+    <span><i class="dot" style="background:{{ seg.color }}"></i><strong>{{ seg.service }}</strong> ({{ seg.kind }}): {{ seg.p95_ms }} ms ({{ seg.share_pct }})</span>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+<div class="pane">
+  <table class="wrap">
+    <thead>
+      <tr>
+        {% for col in l3.hop_columns %}
+        <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% if l3.hops.is_empty() %}
+      <tr><td colspan="8">{{ l3.empty_hops_text }}</td></tr>
+      {% else %}
+      {% for h in l3.hops %}
+      <tr>
+        <td>
+          <strong>{{ h.service }}</strong>
+          {% if h.is_bottleneck %} <span class="badge bad">{{ l3.bn_badge }}</span>{% endif %}
+        </td>
+        <td>{{ h.kind }}</td>
+        <td><span class="badge{% if !h.mode_tone.is_empty() %} {{ h.mode_tone }}{% endif %}">{{ h.mode_label }}</span></td>
+        <td class="num">{{ h.observed_hops }}</td>
+        <td class="num">{{ h.p50_ms }}</td>
+        <td class="num"><strong>{{ h.p95_ms }}</strong></td>
+        <td class="num">{{ h.share }}</td>
+        <td class="num">{{ h.error_count }}</td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+<div class="bar-card" style="margin-top:12px">
+  <div class="line">
+    <strong>{{ l3.resil_heading }}</strong>
+    <small>{{ l3.late_probe_label }}: {{ l3.late_probe_text }}</small>
+  </div>
+  <div class="bar-legend">
+    {% for m in l3.resil_metrics %}
+    <span>{{ m.label }}: <strong>{{ m.value }}</strong></span>
+    {% endfor %}
+  </div>
+</div>
+{% if !l3.disclosures.is_empty() %}
+<aside>
+  <strong>{{ l3.disclosure_title }}</strong>
+  <ul class="clean">
+    {% for line in l3.disclosures %}
+    <li>{{ line }}</li>
+    {% endfor %}
+  </ul>
+</aside>
+{% endif %}
+{% endif %}

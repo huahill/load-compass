@@ -1,0 +1,17 @@
+{% if let Some(l2) = l2_lifecycle %}
+<h2>{{ l2.heading }}</h2>
+<div class="l2-strip">
+  {% for pill in l2.pills %}
+  <div class="l2-pill{{ pill.extra_cls }}">
+    <div class="l2-pill-head">
+      <span>{{ pill.title }}</span>
+      <span class="badge{% if !pill.status_tone.is_empty() %} {{ pill.status_tone }}{% endif %}">{{ pill.status_label }}</span>
+    </div>
+    <div class="l2-pill-desc">{{ pill.detail }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% if !l2.fairness_warn_title.is_empty() %}
+<aside class="warn"><strong>{{ l2.fairness_warn_title }}</strong>{{ l2.fairness_warn_body }}</aside>
+{% endif %}
+{% endif %}

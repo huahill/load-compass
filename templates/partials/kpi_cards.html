@@ -1,0 +1,14 @@
+{% if !kpi_cards.is_empty() %}
+<section class="kpi-grid">
+  {% for card in kpi_cards %}
+  <article>
+    <strong>{{ card.title }}{% if !card.subtitle.is_empty() %} <small>{{ card.subtitle }}</small>{% endif %}</strong>
+    <p{% if !card.value_class.is_empty() %} class="{{ card.value_class }}"{% endif %}>{{ card.value }} <small>{{ card.unit }}</small></p>
+    <div class="kpi-sub">
+      <span>{{ card.sub_left }}</span>
+      <span>{{ card.sub_right }}</span>
+    </div>
+  </article>
+  {% endfor %}
+</section>
+{% endif %}
