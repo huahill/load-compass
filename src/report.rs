@@ -16,6 +16,63 @@ struct TableCol {
     numeric: bool,
 }
 
+struct TableCell {
+    text: String,
+    numeric: bool,
+}
+
+struct L0DepQuotaRow<'a> {
+    metric_label: &'a str,
+    metric_unit: &'a str,
+    request: String,
+    limit: String,
+}
+
+struct L0DeploymentView<'a> {
+    heading: &'a str,
+    revision: String,
+    summary_line: String,
+    collected_at: String,
+    template_col: &'a str,
+    rows: Vec<L0DepQuotaRow<'a>>,
+    detail: String,
+}
+
+struct L0MetricCardView<'a> {
+    label: &'a str,
+    unit: &'a str,
+    has_data: bool,
+    no_complete_msg: &'a str,
+    peak: String,
+    peak_lbl: &'a str,
+    first_peak_lbl: &'a str,
+    peak_at: String,
+    chart_svg: String,
+    p95: String,
+    valid_pts_lbl: &'a str,
+    observed: i64,
+    expected: i64,
+}
+
+struct L0ReplicaRowView {
+    cells: Vec<TableCell>,
+}
+
+struct L0EndpointRowView {
+    method: String,
+    uri: String,
+    requests: String,
+    share: String,
+    suggested_weight: String,
+}
+
+struct L0EndpointSectionView<'a> {
+    heading: &'a str,
+    columns: Vec<TableCol>,
+    rows: Vec<L0EndpointRowView>,
+    note: &'a str,
+}
+
 #[derive(Template)]
 #[template(path = "l0.html")]
 struct L0ReportTemplate<'a> {
@@ -25,16 +82,19 @@ struct L0ReportTemplate<'a> {
     source_label: String,
     service: String,
     title_suffix: &'a str,
-    subline_html: String,
+    subline: String,
     caption: String,
-    deployment_html: String,
-    notice_html: String,
-    service_body_html: String,
+    deployment: Option<L0DeploymentView<'a>>,
+    gaps_notice: String,
+    service_heading: &'a str,
+    service_cards: Vec<L0MetricCardView<'a>>,
+    service_agg_note: String,
+    history_note: String,
     replicas_heading: &'a str,
     columns: Vec<TableCol>,
-    rows_html: String,
+    replica_rows: Vec<L0ReplicaRowView>,
     limits_note: String,
-    endpoints_html: String,
+    endpoints: Option<L0EndpointSectionView<'a>>,
     footer_note: &'a str,
     run_id_label: &'a str,
     run_id: String,
@@ -183,6 +243,40 @@ struct CompareListItem {
     message: String,
 }
 
+struct CompareBannerItem {
+    code: String,
+    dimension: String,
+    message: String,
+}
+
+struct CompareBannerView<'a> {
+    tone: &'a str,
+    heading: &'a str,
+    items: Vec<CompareBannerItem>,
+}
+
+struct ScalingAuditView<'a> {
+    heading: &'a str,
+    columns: Vec<TableCol>,
+    baseline_replicas: i64,
+    candidate_replicas: i64,
+    replica_ratio: String,
+    throughput_gain: String,
+    scaling_efficiency: String,
+    p95_amplification: String,
+    cpu_efficiency_ratio: String,
+    signals: Vec<CompareListItem>,
+}
+
+struct CompareDimRow<'a> {
+    dimension: &'a str,
+    status: String,
+    status_tone: &'a str,
+    baseline: String,
+    candidate: String,
+    notes: String,
+}
+
 struct CompareRetestItem {
     action: String,
     reason: String,
@@ -201,22 +295,23 @@ struct ComparisonReportTemplate<'a> {
     service: String,
     base_rev: String,
     cand_rev: String,
-    subline_html: String,
-    banner_html: String,
-    caveat_html: String,
-    scaling_html: String,
+    subline: String,
+    banner: CompareBannerView<'a>,
+    caveat_heading: &'a str,
+    caveats: Vec<CompareListItem>,
+    scaling: Option<ScalingAuditView<'a>>,
     dim_heading: &'a str,
-    dim_cols_html: &'a str,
-    dim_rows_html: String,
+    dim_columns: Vec<TableCol>,
+    dim_rows: Vec<CompareDimRow<'a>>,
     param_heading: &'a str,
-    param_cols_html: &'a str,
+    param_columns: Vec<TableCol>,
     param_changes: Vec<ParamChangeRow<'a>>,
     delta_heading: &'a str,
-    ref_note_html: &'a str,
-    delta_cols_html: &'a str,
+    ref_note: &'a str,
+    delta_columns: Vec<TableCol>,
     deltas: Vec<CompareDeltaRow<'a>>,
     imp_heading: &'a str,
-    imp_empty_html: &'a str,
+    imp_empty: &'a str,
     improvements: Vec<CompareListItem>,
     retest_heading: &'a str,
     retest_items: Vec<CompareRetestItem>,
@@ -497,24 +592,27 @@ fn chart_svg(values: &[Option<f64>]) -> String {
     )
 }
 
-fn l0_card(name: &str, item: Option<&Value>, lang: Lang) -> String {
-    let title = format!(
-        "<strong>{} <small> / {}</small></strong>",
-        i18n::metric_label(name, lang),
-        i18n::metric_unit(name, lang)
-    );
-    let Some(it) = item else {
-        return format!(
-            "<article>{title}<p>{}</p></article>",
-            i18n::rpt("l0_no_complete", lang)
-        );
+fn build_l0_card(name: &str, item: Option<&Value>, lang: Lang) -> L0MetricCardView<'static> {
+    let label = i18n::metric_label(name, lang);
+    let unit = i18n::metric_unit(name, lang);
+    let no_complete_msg = i18n::rpt("l0_no_complete", lang);
+    let Some(it) = item.filter(|v| !v["peak"].is_null()) else {
+        return L0MetricCardView {
+            label,
+            unit,
+            has_data: false,
+            no_complete_msg,
+            peak: String::new(),
+            peak_lbl: "",
+            first_peak_lbl: "",
+            peak_at: String::new(),
+            chart_svg: String::new(),
+            p95: String::new(),
+            valid_pts_lbl: "",
+            observed: 0,
+            expected: 0,
+        };
     };
-    if it["peak"].is_null() {
-        return format!(
-            "<article>{title}<p>{}</p></article>",
-            i18n::rpt("l0_no_complete", lang)
-        );
-    }
     let at_raw = it.get("peak_at").and_then(|v| v.as_str()).unwrap_or("");
     let at = at_raw.replace('T', " ");
     let at_short: String = at.chars().take(19).collect();
@@ -522,44 +620,47 @@ fn l0_card(name: &str, item: Option<&Value>, lang: Lang) -> String {
         .as_array()
         .map(|a| a.iter().map(|v| v.as_f64()).collect())
         .unwrap_or_default();
-    format!(
-        r#"<article>{title}<p>{} <small>{}</small></p><small>{} {} UTC</small>{}<div class="line"><span>P95 {}</span><span>{} {} / {}</span></div></article>"#,
-        fmt_val(&it["peak"]),
-        i18n::rpt("l0_peak_lbl", lang),
-        i18n::rpt("l0_first_peak", lang),
-        escape_html(&at_short),
-        chart_svg(&vals),
-        fmt_val(&it["p95"]),
-        i18n::rpt("l0_valid_pts", lang),
-        it["observed"].as_i64().unwrap_or(0),
-        it["expected"].as_i64().unwrap_or(0),
-    )
+    L0MetricCardView {
+        label,
+        unit,
+        has_data: true,
+        no_complete_msg,
+        peak: fmt_val(&it["peak"]),
+        peak_lbl: i18n::rpt("l0_peak_lbl", lang),
+        first_peak_lbl: i18n::rpt("l0_first_peak", lang),
+        peak_at: at_short,
+        chart_svg: chart_svg(&vals),
+        p95: fmt_val(&it["p95"]),
+        valid_pts_lbl: i18n::rpt("l0_valid_pts", lang),
+        observed: it["observed"].as_i64().unwrap_or(0),
+        expected: it["expected"].as_i64().unwrap_or(0),
+    }
 }
 
-fn replica_row(replica: &Value, ranged: bool) -> String {
-    let mut cells: Vec<String> = vec![replica["id"].as_str().unwrap_or("—").to_string()];
+fn build_replica_row(replica: &Value, ranged: bool) -> L0ReplicaRowView {
+    let mut raw: Vec<String> = vec![replica["id"].as_str().unwrap_or("—").to_string()];
     if !ranged {
         let ts = replica["timestamp"]
             .as_str()
             .unwrap_or("—")
             .replace("+00:00", "Z");
-        cells.push(ts);
-        cells.push(replica["window"].as_str().unwrap_or("—").to_string());
+        raw.push(ts);
+        raw.push(replica["window"].as_str().unwrap_or("—").to_string());
     }
     for name in ["cpu", "memory"] {
         let st = replica.get(name);
         let ratio = st
             .and_then(|s| s.get("peak_percent_of_limit"))
             .and_then(|v| v.as_f64());
-        cells.push(fmt_num(
+        raw.push(fmt_num(
             st.and_then(|s| s.get("peak")).and_then(|v| v.as_f64()),
         ));
-        cells.push(match ratio {
+        raw.push(match ratio {
             Some(r) => format!("{}%", fmt_num(Some(r))),
             None => "—".into(),
         });
         if ranged {
-            cells.push(match st {
+            raw.push(match st {
                 Some(s) if s.is_object() => format!(
                     "{}/{}",
                     s["observed"].as_i64().unwrap_or(0),
@@ -570,36 +671,28 @@ fn replica_row(replica: &Value, ranged: bool) -> String {
         }
     }
     let text_cols = if ranged { 1 } else { 3 };
-    format!(
-        "<tr>{}</tr>",
-        cells
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| {
-                if idx < text_cols {
-                    format!("<td>{}</td>", escape_html(c))
-                } else {
-                    format!(r#"<td class="num">{}</td>"#, escape_html(c))
-                }
-            })
-            .collect::<String>()
-    )
+    let cells = raw
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| TableCell {
+            text,
+            numeric: idx >= text_cols,
+        })
+        .collect();
+    L0ReplicaRowView { cells }
 }
 
-fn deployment_panel(summary: &Value, lang: Lang) -> String {
-    let Some(dep) = summary.get("deployment").filter(|v| v.is_object()) else {
-        return String::new();
-    };
-    let mut rows = String::new();
-    for metric in ["cpu", "memory"] {
-        rows.push_str(&format!(
-            r#"<tr><td>{} / {}</td><td class="num">{}</td><td class="num">{}</td></tr>"#,
-            i18n::metric_label(metric, lang),
-            i18n::metric_unit(metric, lang),
-            fmt_val(&dep["requests"][metric]),
-            fmt_val(&dep["limits"][metric]),
-        ));
-    }
+fn build_deployment_view(summary: &Value, lang: Lang) -> Option<L0DeploymentView<'static>> {
+    let dep = summary.get("deployment").filter(|v| v.is_object())?;
+    let rows: Vec<L0DepQuotaRow<'static>> = ["cpu", "memory"]
+        .iter()
+        .map(|metric| L0DepQuotaRow {
+            metric_label: i18n::metric_label(metric, lang),
+            metric_unit: i18n::metric_unit(metric, lang),
+            request: fmt_val(&dep["requests"][metric]),
+            limit: fmt_val(&dep["limits"][metric]),
+        })
+        .collect();
     let detail = if let Some(counts) = dep.get("restarts").and_then(|v| v.as_array()) {
         let n = if counts.iter().all(|v| v.is_i64()) {
             let sum: i64 = counts.iter().filter_map(|v| v.as_i64()).sum();
@@ -632,50 +725,74 @@ fn deployment_panel(summary: &Value, lang: Lang) -> String {
         dep["available"].as_i64().unwrap_or(0),
         lang,
     );
-    format!(
-        r#"<h2>{} {}</h2><div class="line"><strong>{summary_line}</strong><small>{}</small></div><div class="pane"><table><thead><tr><th>{}</th><th class="num">Request</th><th class="num">Limit</th></tr></thead><tbody>{rows}</tbody></table></div><small>{detail}</small>"#,
-        i18n::rpt("l0_dep_heading", lang),
-        escape_html(dep["revision"].as_str().unwrap_or("")),
-        escape_html(dep["collected_at"].as_str().unwrap_or("")),
-        i18n::rpt("l0_dep_template_col", lang),
-    )
+    Some(L0DeploymentView {
+        heading: i18n::rpt("l0_dep_heading", lang),
+        revision: dep["revision"].as_str().unwrap_or("").to_string(),
+        summary_line,
+        collected_at: dep["collected_at"].as_str().unwrap_or("").to_string(),
+        template_col: i18n::rpt("l0_dep_template_col", lang),
+        rows,
+        detail,
+    })
 }
 
-fn endpoint_shares_panel(summary: &Value, lang: Lang) -> String {
-    let Some(shares) = summary
+fn build_endpoint_shares_view(
+    summary: &Value,
+    lang: Lang,
+) -> Option<L0EndpointSectionView<'static>> {
+    let shares = summary
         .get("diagnostics")
         .and_then(|d| d.get("read_endpoint_shares"))
         .and_then(|v| v.as_array())
-    else {
-        return String::new();
-    };
-    if shares.is_empty() {
-        return String::new();
-    }
-    let mut rows = String::new();
-    for item in shares {
-        let pct_txt = match item.get("share").and_then(|v| v.as_f64()) {
-            Some(s) => format!("{}%", fmt_num(Some(s * 100.0))),
-            None => "—".into(),
-        };
-        let weight = item
-            .get("suggested_weight")
-            .and_then(|v| v.as_i64())
-            .map_or_else(|| "—".into(), |w| w.to_string());
-        rows.push_str(&format!(
-            r#"<tr><td>{}</td><td><code>{}</code></td><td class="num">{}</td><td class="num">{}</td><td class="num"><strong>{weight}</strong></td></tr>"#,
-            escape_html(item["method"].as_str().unwrap_or("")),
-            escape_html(item["uri"].as_str().unwrap_or("")),
-            fmt_val(&item["requests"]),
-            escape_html(&pct_txt),
-        ));
-    }
-    format!(
-        r#"<h2>{}</h2><div class="pane"><table class="wrap"><thead>{}</thead><tbody>{rows}</tbody></table></div><small>{}</small>"#,
-        i18n::rpt("l0_ep_heading", lang),
-        i18n::rpt("l0_ep_cols", lang),
-        i18n::rpt("l0_ep_note", lang),
-    )
+        .filter(|a| !a.is_empty())?;
+    let rows = shares
+        .iter()
+        .map(|item| {
+            let share = match item.get("share").and_then(|v| v.as_f64()) {
+                Some(s) => format!("{}%", fmt_num(Some(s * 100.0))),
+                None => "—".into(),
+            };
+            let suggested_weight = item
+                .get("suggested_weight")
+                .and_then(|v| v.as_i64())
+                .map_or_else(|| "—".into(), |w| w.to_string());
+            L0EndpointRowView {
+                method: item["method"].as_str().unwrap_or("").to_string(),
+                uri: item["uri"].as_str().unwrap_or("").to_string(),
+                requests: fmt_val(&item["requests"]),
+                share,
+                suggested_weight,
+            }
+        })
+        .collect();
+    let columns = vec![
+        TableCol {
+            label: i18n::rpt("l0_ep_cols_method", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("l0_ep_cols_route", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("l0_ep_cols_reqs", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("l0_ep_cols_share", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("l0_ep_cols_weight", lang).into(),
+            numeric: true,
+        },
+    ];
+    Some(L0EndpointSectionView {
+        heading: i18n::rpt("l0_ep_heading", lang),
+        columns,
+        rows,
+        note: i18n::rpt("l0_ep_note", lang),
+    })
 }
 
 pub fn render_l0(summary: &Value) -> String {
@@ -689,41 +806,35 @@ pub fn render_l0_lang(summary: &Value, lang: Lang) -> String {
     let limits = &summary["limits_per_replica"];
     let history = summary.get("replica_history").is_some_and(|v| !v.is_null());
 
-    let (caption, mut body) = if let Some(r) = range {
+    let (caption, service_cards, service_agg_note) = if let Some(r) = range {
         let cap = i18n::rpt_l0_range_caption(
             &utc_str(r["start"].as_i64().unwrap_or(0)),
             &utc_str(r["end"].as_i64().unwrap_or(0)),
             r["step_seconds"].as_i64().unwrap_or(0),
             lang,
         );
-        let cards: String = ["cpu", "memory", "qps", "backlog"]
+        let cards: Vec<L0MetricCardView<'static>> = ["cpu", "memory", "qps", "backlog"]
             .iter()
-            .map(|k| l0_card(k, summary["service"].get(*k), lang))
+            .map(|k| build_l0_card(k, summary["service"].get(*k), lang))
             .collect();
         let coverage = if history {
             i18n::rpt("l0_cov_hist", lang)
         } else {
             i18n::rpt("l0_cov_range", lang)
         };
-        let b = format!(
-            "<h2>{}</h2><section>{cards}</section><small>{}</small>",
-            i18n::rpt("l0_service_heading", lang),
-            i18n::rpt_l0_agg_note(coverage, lang),
-        );
-        (cap, b)
+        (cap, cards, i18n::rpt_l0_agg_note(coverage, lang))
     } else {
         (
             i18n::rpt("l0_snap_caption", lang).to_string(),
+            Vec::new(),
             String::new(),
         )
     };
-
-    if history {
-        body.push_str(&format!(
-            "<br><small>{}</small>",
-            i18n::rpt("l0_hist_note", lang)
-        ));
-    }
+    let history_note = if history {
+        i18n::rpt("l0_hist_note", lang).to_string()
+    } else {
+        String::new()
+    };
 
     let gaps: Vec<&str> = summary["gaps"]
         .as_array()
@@ -734,8 +845,8 @@ pub fn render_l0_lang(summary: &Value, lang: Lang) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    let notice = if !gaps.is_empty() {
-        i18n::rpt_l0_gaps_notice(&escape_html(&gaps.join(i18n::list_sep(lang))), lang)
+    let gaps_notice = if !gaps.is_empty() {
+        i18n::rpt_l0_gaps_notice_text(&gaps.join(i18n::list_sep(lang)), lang)
     } else {
         String::new()
     };
@@ -774,9 +885,9 @@ pub fn render_l0_lang(summary: &Value, lang: Lang) -> String {
             numeric: idx >= text_cols,
         })
         .collect();
-    let rows: String = summary["replicas"]
+    let replica_rows: Vec<L0ReplicaRowView> = summary["replicas"]
         .as_array()
-        .map(|a| a.iter().map(|r| replica_row(r, ranged)).collect())
+        .map(|a| a.iter().map(|r| build_replica_row(r, ranged)).collect())
         .unwrap_or_default();
     let rep_count = summary["replicas"].as_array().map(|a| a.len()).unwrap_or(0);
     let order_label = if summary.get("deployment").is_some_and(|v| v.is_object()) {
@@ -785,8 +896,8 @@ pub fn render_l0_lang(summary: &Value, lang: Lang) -> String {
         i18n::rpt("l0_order_cfg", lang)
     };
     let subline = i18n::rpt_l0_replicas_sub(
-        &escape_html(target["environment"].as_str().unwrap_or("")),
-        &escape_html(target["revision"].as_str().unwrap_or("")),
+        target["environment"].as_str().unwrap_or(""),
+        target["revision"].as_str().unwrap_or(""),
         rep_count,
         lang,
     );
@@ -806,16 +917,19 @@ pub fn render_l0_lang(summary: &Value, lang: Lang) -> String {
         source_label: i18n::source_label(summary["source"].as_str().unwrap_or(""), lang),
         service,
         title_suffix,
-        subline_html: subline,
+        subline,
         caption,
-        deployment_html: deployment_panel(summary, lang),
-        notice_html: notice,
-        service_body_html: body,
+        deployment: build_deployment_view(summary, lang),
+        gaps_notice,
+        service_heading: i18n::rpt("l0_service_heading", lang),
+        service_cards,
+        service_agg_note,
+        history_note,
         replicas_heading: i18n::rpt("l0_replicas_heading", lang),
         columns,
-        rows_html: rows,
+        replica_rows,
         limits_note,
-        endpoints_html: endpoint_shares_panel(summary, lang),
+        endpoints: build_endpoint_shares_view(summary, lang),
         footer_note: i18n::rpt("l0_footer_note", lang),
         run_id_label: i18n::rpt("run_id_lbl", lang),
         run_id: summary["run"].as_str().unwrap_or("").to_string(),
@@ -2724,131 +2838,144 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
     };
 
     let banner = if !comparable {
-        let block_list: String = comp["blocking"]
+        let items: Vec<CompareBannerItem> = comp["blocking"]
             .as_array()
             .map(|a| {
                 a.iter()
-                    .map(|i| {
-                        format!(
-                            "<li><strong>{}</strong> ({}): {}</li>",
-                            escape_html(i["code"].as_str().unwrap_or("")),
-                            escape_html(i18n::dim_label(
-                                i["dimension"].as_str().unwrap_or(""),
-                                lang
-                            )),
-                            escape_html(i["message"].as_str().unwrap_or("")),
-                        )
+                    .map(|i| CompareBannerItem {
+                        code: i["code"].as_str().unwrap_or("").to_string(),
+                        dimension: i18n::dim_label(i["dimension"].as_str().unwrap_or(""), lang)
+                            .to_string(),
+                        message: i["message"].as_str().unwrap_or("").to_string(),
                     })
                     .collect()
             })
             .unwrap_or_default();
-        format!(
-            r#"<aside class="danger"><strong>{}</strong><ul class="clean">{block_list}</ul></aside>"#,
-            i18n::rpt("cmp_banner_nc", lang)
-        )
+        CompareBannerView {
+            tone: "danger",
+            heading: i18n::rpt("cmp_banner_nc", lang),
+            items,
+        }
     } else if matches!(verdict, "regressed" | "scaling_sublinear") {
-        let reg_list: String = comparison["regressions"]
+        let items: Vec<CompareBannerItem> = comparison["regressions"]
             .as_array()
             .map(|a| {
                 a.iter()
-                    .map(|r| {
-                        format!(
-                            "<li><strong>{}</strong>: {}</li>",
-                            escape_html(r["code"].as_str().unwrap_or("")),
-                            escape_html(r["message"].as_str().unwrap_or("")),
-                        )
+                    .map(|r| CompareBannerItem {
+                        code: r["code"].as_str().unwrap_or("").to_string(),
+                        dimension: String::new(),
+                        message: r["message"].as_str().unwrap_or("").to_string(),
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let hdr = if verdict == "scaling_sublinear" {
+        let heading = if verdict == "scaling_sublinear" {
             i18n::rpt("cmp_banner_scale_bad", lang)
         } else {
             i18n::rpt("cmp_banner_reg", lang)
         };
-        format!(
-            r#"<aside class="danger"><strong>{hdr}</strong><ul class="clean">{reg_list}</ul></aside>"#
-        )
+        CompareBannerView {
+            tone: "danger",
+            heading,
+            items,
+        }
     } else if verdict == "scaling_linear" {
-        format!(
-            r#"<aside class="ok"><strong>{}</strong></aside>"#,
-            i18n::rpt("cmp_banner_scale_ok", lang)
-        )
+        CompareBannerView {
+            tone: "ok",
+            heading: i18n::rpt("cmp_banner_scale_ok", lang),
+            items: Vec::new(),
+        }
     } else {
-        format!(
-            r#"<aside class="ok"><strong>{}</strong></aside>"#,
-            i18n::rpt("cmp_banner_ok", lang)
-        )
+        CompareBannerView {
+            tone: "ok",
+            heading: i18n::rpt("cmp_banner_ok", lang),
+            items: Vec::new(),
+        }
     };
 
-    let scaling_html = comparison
+    let scaling = comparison
         .get("scaling_audit")
         .filter(|v| v.is_object())
         .map(|sa| {
-            let br = sa["baseline_replicas"].as_i64().unwrap_or(0);
-            let cr = sa["candidate_replicas"].as_i64().unwrap_or(0);
-            let ratio = sa["replica_ratio"].as_f64().unwrap_or(0.0);
-            let gain_s = sa["throughput_gain"]
-                .as_f64()
-                .map(|v| format!("{v:.2}x"))
-                .unwrap_or_else(|| "—".into());
-            let eff_s = sa["scaling_efficiency"]
-                .as_f64()
-                .map(|v| format!("{:.1}%", v * 100.0))
-                .unwrap_or_else(|| "—".into());
-            let p95_s = sa["p95_amplification"]
-                .as_f64()
-                .map(|v| format!("{v:.2}x"))
-                .unwrap_or_else(|| "—".into());
-            let cpu_eff_s = sa["cpu_efficiency_ratio"]
-                .as_f64()
-                .map(|v| format!("{:.1}%", v * 100.0))
-                .unwrap_or_else(|| "—".into());
-            let sigs_html: String = sa["contention_signals"]
+            let signals: Vec<CompareListItem> = sa["contention_signals"]
                 .as_array()
                 .map(|arr| {
                     arr.iter()
-                        .map(|s| {
-                            format!(
-                                "<li><strong>{}</strong>: {}</li>",
-                                escape_html(s["code"].as_str().unwrap_or("")),
-                                escape_html(s["message"].as_str().unwrap_or("")),
-                            )
+                        .map(|s| CompareListItem {
+                            code: s["code"].as_str().unwrap_or("").to_string(),
+                            message: s["message"].as_str().unwrap_or("").to_string(),
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-            i18n::rpt_scaling_card(
-                br, cr, ratio, &gain_s, &eff_s, &p95_s, &cpu_eff_s, &sigs_html, lang,
-            )
+            ScalingAuditView {
+                heading: i18n::rpt("cmp_scale_h", lang),
+                columns: vec![
+                    TableCol {
+                        label: i18n::rpt("cmp_scale_col_reps", lang).into(),
+                        numeric: false,
+                    },
+                    TableCol {
+                        label: i18n::rpt("cmp_scale_col_ratio", lang).into(),
+                        numeric: true,
+                    },
+                    TableCol {
+                        label: i18n::rpt("cmp_scale_col_gain", lang).into(),
+                        numeric: true,
+                    },
+                    TableCol {
+                        label: i18n::rpt("cmp_scale_col_eff", lang).into(),
+                        numeric: true,
+                    },
+                    TableCol {
+                        label: i18n::rpt("cmp_scale_col_p95", lang).into(),
+                        numeric: true,
+                    },
+                    TableCol {
+                        label: i18n::rpt("cmp_scale_col_cpu", lang).into(),
+                        numeric: true,
+                    },
+                ],
+                baseline_replicas: sa["baseline_replicas"].as_i64().unwrap_or(0),
+                candidate_replicas: sa["candidate_replicas"].as_i64().unwrap_or(0),
+                replica_ratio: format!("{:.2}x", sa["replica_ratio"].as_f64().unwrap_or(0.0)),
+                throughput_gain: sa["throughput_gain"]
+                    .as_f64()
+                    .map(|v| format!("{v:.2}x"))
+                    .unwrap_or_else(|| "—".into()),
+                scaling_efficiency: sa["scaling_efficiency"]
+                    .as_f64()
+                    .map(|v| format!("{:.1}%", v * 100.0))
+                    .unwrap_or_else(|| "—".into()),
+                p95_amplification: sa["p95_amplification"]
+                    .as_f64()
+                    .map(|v| format!("{v:.2}x"))
+                    .unwrap_or_else(|| "—".into()),
+                cpu_efficiency_ratio: sa["cpu_efficiency_ratio"]
+                    .as_f64()
+                    .map(|v| format!("{:.1}%", v * 100.0))
+                    .unwrap_or_else(|| "—".into()),
+                signals,
+            }
+        });
+
+    let caveats: Vec<CompareListItem> = comp["caveats"]
+        .as_array()
+        .map(|cavs| {
+            cavs.iter()
+                .map(|c| CompareListItem {
+                    code: c["code"].as_str().unwrap_or("").to_string(),
+                    message: c["message"].as_str().unwrap_or("").to_string(),
+                })
+                .collect()
         })
         .unwrap_or_default();
 
-    let caveat_box = match comp["caveats"].as_array() {
-        Some(cavs) if !cavs.is_empty() => {
-            let c_list: String = cavs
-                .iter()
-                .map(|c| {
-                    format!(
-                        "<li><strong>{}</strong>: {}</li>",
-                        escape_html(c["code"].as_str().unwrap_or("")),
-                        escape_html(c["message"].as_str().unwrap_or("")),
-                    )
-                })
-                .collect();
-            format!(
-                r#"<aside><strong>{}</strong><ul class="clean">{c_list}</ul></aside>"#,
-                i18n::rpt("cmp_caveat_hdr", lang)
-            )
-        }
-        _ => String::new(),
-    };
-
-    let mut dim_rows = String::new();
+    let mut dim_rows = Vec::new();
     if let Some(dims) = comp["dimensions"].as_array() {
         for dim in dims {
             let st = dim["status"].as_str().unwrap_or("");
-            let tone = match st {
+            let status_tone = match st {
                 "ok" => "ok",
                 "caveat" => "warn",
                 "blocking" => "bad",
@@ -2863,17 +2990,14 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
             } else {
                 codes.join(i18n::clause_sep(lang))
             };
-            dim_rows.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                escape_html(i18n::dim_label(
-                    dim["dimension"].as_str().unwrap_or(""),
-                    lang
-                )),
-                badge(st, tone),
-                escape_html(&dim["baseline"].to_string()),
-                escape_html(&dim["candidate"].to_string()),
-                escape_html(&notes),
-            ));
+            dim_rows.push(CompareDimRow {
+                dimension: i18n::dim_label(dim["dimension"].as_str().unwrap_or(""), lang),
+                status: st.to_string(),
+                status_tone,
+                baseline: dim["baseline"].to_string(),
+                candidate: dim["candidate"].to_string(),
+                notes,
+            });
         }
     }
 
@@ -2937,17 +3061,17 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
         .unwrap_or_default();
 
     let ref_note = if !comparable {
-        i18n::rpt("cmp_ref_nc", lang)
+        i18n::rpt("cmp_ref_nc_text", lang)
     } else {
-        i18n::rpt("cmp_ref_ok", lang)
+        i18n::rpt("cmp_ref_ok_text", lang)
     };
     let subline = i18n::rpt_cmp_subline(
-        &escape_html(base["target"]["environment"].as_str().unwrap_or("")),
-        &escape_html(base["scenario"].as_str().unwrap_or("")),
-        &escape_html(base["run"].as_str().unwrap_or("unknown")),
-        &escape_html(base["verdict"].as_str().unwrap_or("")),
-        &escape_html(cand["run"].as_str().unwrap_or("unknown")),
-        &escape_html(cand["verdict"].as_str().unwrap_or("")),
+        base["target"]["environment"].as_str().unwrap_or(""),
+        base["scenario"].as_str().unwrap_or(""),
+        base["run"].as_str().unwrap_or("unknown"),
+        base["verdict"].as_str().unwrap_or(""),
+        cand["run"].as_str().unwrap_or("unknown"),
+        cand["verdict"].as_str().unwrap_or(""),
         lang,
     );
 
@@ -2984,6 +3108,73 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
         })
         .unwrap_or_default();
 
+    let dim_columns = vec![
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_dim", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_status", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_base", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_cand", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_notes", lang).into(),
+            numeric: false,
+        },
+    ];
+    let param_columns = vec![
+        TableCol {
+            label: i18n::rpt("cmp_param_col_key", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_base", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_cand", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_param_col_change", lang).into(),
+            numeric: false,
+        },
+    ];
+    let delta_columns = vec![
+        TableCol {
+            label: i18n::rpt("cmp_delta_col_metric", lang).into(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_base", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_cand", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_delta_col_delta", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_delta_col_rel", lang).into(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::rpt("cmp_dim_col_status", lang).into(),
+            numeric: false,
+        },
+    ];
+
     let service = base["target"]["service"].as_str().unwrap_or("").to_string();
 
     ComparisonReportTemplate {
@@ -3007,22 +3198,23 @@ pub fn render_comparison_lang(comparison: &Value, lang: Lang) -> String {
             .as_str()
             .unwrap_or("")
             .to_string(),
-        subline_html: subline,
-        banner_html: banner,
-        caveat_html: caveat_box,
-        scaling_html,
+        subline,
+        banner,
+        caveat_heading: i18n::rpt("cmp_caveat_hdr", lang),
+        caveats,
+        scaling,
         dim_heading: i18n::rpt("cmp_dim_h", lang),
-        dim_cols_html: i18n::rpt("cmp_dim_cols", lang),
-        dim_rows_html: dim_rows,
+        dim_columns,
+        dim_rows,
         param_heading: i18n::rpt("cmp_param_h", lang),
-        param_cols_html: i18n::rpt("cmp_param_cols", lang),
+        param_columns,
         param_changes,
         delta_heading: i18n::rpt("cmp_delta_h", lang),
-        ref_note_html: ref_note,
-        delta_cols_html: i18n::rpt("cmp_delta_cols", lang),
+        ref_note,
+        delta_columns,
         deltas,
         imp_heading: i18n::rpt("cmp_imp_h", lang),
-        imp_empty_html: i18n::rpt("cmp_imp_empty", lang),
+        imp_empty: i18n::rpt("cmp_imp_empty_text", lang),
         improvements,
         retest_heading: i18n::rpt("cmp_retest_h", lang),
         retest_items,

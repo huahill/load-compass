@@ -1612,6 +1612,11 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
             "Read-Only Endpoint Traffic Shares <small>Useful for configuring L1 weighted mixes</small>",
             "只读接口流量占比参考 <small>可用于配置 L1 混合权重</small>",
         ),
+        "l0_ep_cols_method" => lang.t("Method", "方法"),
+        "l0_ep_cols_route" => lang.t("Route Template", "接口路径模板"),
+        "l0_ep_cols_reqs" => lang.t("Observed Requests", "窗内观测请求"),
+        "l0_ep_cols_share" => lang.t("Share", "流量占比"),
+        "l0_ep_cols_weight" => lang.t("Suggested Weight", "建议权重"),
         "l0_ep_cols" => lang.t(
             "<tr><th>Method</th><th>Route Template</th><th class=\"num\">Observed Requests</th><th class=\"num\">Share</th><th class=\"num\">Suggested Weight</th></tr>",
             "<tr><th>方法</th><th>接口路径模板</th><th class=\"num\">窗内观测请求</th><th class=\"num\">流量占比</th><th class=\"num\">建议权重</th></tr>",
@@ -1783,6 +1788,26 @@ pub fn rpt(key: &str, lang: Lang) -> &'static str {
         "cmp_banner_scale_bad" => lang.t("Sub-linear scaling or multi-replica concurrency contention detected:", "检测到亚线性扩展或多副本并发争用信号："),
         "cmp_caveat_hdr" => lang.t("Conclusion Caveats:", "结论边界提示："),
         "cmp_dim_h" => lang.t("6-Dimension Comparability Gate", "六维可比性审查"),
+        "cmp_dim_col_dim" => lang.t("Dimension", "维度"),
+        "cmp_dim_col_status" => lang.t("Status", "状态"),
+        "cmp_dim_col_base" => lang.t("Baseline", "基线"),
+        "cmp_dim_col_cand" => lang.t("Candidate", "候选"),
+        "cmp_dim_col_notes" => lang.t("Notes", "核验说明"),
+        "cmp_param_col_key" => lang.t("Parameter", "参数名"),
+        "cmp_param_col_change" => lang.t("Change", "变更状态"),
+        "cmp_delta_col_metric" => lang.t("Metric", "指标"),
+        "cmp_delta_col_delta" => lang.t("Delta", "差值"),
+        "cmp_delta_col_rel" => lang.t("Relative", "相对变化"),
+        "cmp_scale_h" => lang.t("Multi-Replica Scaling Linearity", "多副本水平扩展线性度"),
+        "cmp_scale_col_reps" => lang.t("Replicas", "副本变化"),
+        "cmp_scale_col_ratio" => lang.t("Replica Ratio", "副本倍数"),
+        "cmp_scale_col_gain" => lang.t("Throughput Gain", "吞吐增益"),
+        "cmp_scale_col_eff" => lang.t("Scaling Efficiency", "扩展效率"),
+        "cmp_scale_col_p95" => lang.t("P95 Amplification", "P95 放大倍数"),
+        "cmp_scale_col_cpu" => lang.t("Per-Core Efficiency", "单核效率比"),
+        "cmp_ref_nc_text" => lang.t("Not comparable; objective deltas below are informational only.", "条件不可比，下表客观差值仅供参考，不得用于回归判定。"),
+        "cmp_ref_ok_text" => lang.t("Regression thresholds are evaluated only when all 6 dimensions are comparable.", "仅在六维条件可比时执行阈值判定。"),
+        "cmp_imp_empty_text" => lang.t("No significant improvements detected.", "无显著改善项。"),
         "cmp_dim_cols" => lang.t("<tr><th>Dimension</th><th>Status</th><th>Baseline</th><th>Candidate</th><th>Notes</th></tr>", "<tr><th>维度</th><th>状态</th><th>基线</th><th>候选</th><th>核验说明</th></tr>"),
         "cmp_dim_match" => lang.t("Match", "一致"),
         "cmp_param_h" => lang.t("Experiment Parameter Changes", "调参变更对照"),
@@ -1860,6 +1885,13 @@ pub fn rpt_l0_agg_note(coverage: &str, lang: Lang) -> String {
     match lang {
         Lang::En => format!("X-axis spans the full window; Y-axis runs from 0 to peak. Gaps break the line. CPU & memory sum {coverage}. P95 uses valid points (omitted if &lt; 20)."),
         Lang::Zh => format!("横轴为完整观测时段，纵轴从零到各指标采样峰值。缺样处断开，长序列按区间缩绘。CPU 和内存仅合计{coverage}。P95 按有效时间点计算，少于 20 点不展示。"),
+    }
+}
+
+pub fn rpt_l0_gaps_notice_text(gaps: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Missing or incomplete metrics: {gaps}. Gaps are never zero-filled; true peaks may be higher."),
+        Lang::Zh => format!("缺测或不完整的指标　{gaps}。空缺不计为零，实际峰值可能更高。"),
     }
 }
 

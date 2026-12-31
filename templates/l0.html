@@ -6,12 +6,63 @@
     <strong>{{ source_label }}</strong>
   </div>
   <h1>{{ service }} · {{ title_suffix }}</h1>
-  {{ subline_html|safe }}<br>
+  {{ subline }}<br>
   <small>{{ caption }}</small>
 </header>
-{{ deployment_html|safe }}
-{{ notice_html|safe }}
-{{ service_body_html|safe }}
+
+{% if let Some(dep) = deployment %}
+<h2>{{ dep.heading }} {{ dep.revision }}</h2>
+<div class="line"><strong>{{ dep.summary_line }}</strong><small>{{ dep.collected_at }}</small></div>
+<div class="pane">
+  <table>
+    <thead>
+      <tr>
+        <th>{{ dep.template_col }}</th>
+        <th class="num">Request</th>
+        <th class="num">Limit</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in dep.rows %}
+      <tr>
+        <td>{{ r.metric_label }} / {{ r.metric_unit }}</td>
+        <td class="num">{{ r.request }}</td>
+        <td class="num">{{ r.limit }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<small>{{ dep.detail }}</small>
+{% endif %}
+
+{% if !gaps_notice.is_empty() %}
+<aside>{{ gaps_notice }}</aside>
+{% endif %}
+
+{% if !service_cards.is_empty() %}
+<h2>{{ service_heading }}</h2>
+<section>
+  {% for card in service_cards %}
+  <article>
+    <strong>{{ card.label }} <small> / {{ card.unit }}</small></strong>
+    {% if card.has_data %}
+    <p>{{ card.peak }} <small>{{ card.peak_lbl }}</small></p>
+    <small>{{ card.first_peak_lbl }} {{ card.peak_at }} UTC</small>
+    {{ card.chart_svg|safe }}
+    <div class="line"><span>P95 {{ card.p95 }}</span><span>{{ card.valid_pts_lbl }} {{ card.observed }} / {{ card.expected }}</span></div>
+    {% else %}
+    <p>{{ card.no_complete_msg }}</p>
+    {% endif %}
+  </article>
+  {% endfor %}
+</section>
+<small>{{ service_agg_note }}</small>
+{% endif %}
+{% if !history_note.is_empty() %}
+<br><small>{{ history_note }}</small>
+{% endif %}
+
 <h2>{{ replicas_heading }}</h2>
 <div class="pane">
   <table>
@@ -22,11 +73,46 @@
         {% endfor %}
       </tr>
     </thead>
-    <tbody>{{ rows_html|safe }}</tbody>
+    <tbody>
+      {% for row in replica_rows %}
+      <tr>
+        {% for cell in row.cells %}
+        <td{% if cell.numeric %} class="num"{% endif %}>{{ cell.text }}</td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
   </table>
 </div>
 <small>{{ limits_note }}</small>
-{{ endpoints_html|safe }}
+
+{% if let Some(ep) = endpoints %}
+<h2>{{ ep.heading }}</h2>
+<div class="pane">
+  <table class="wrap">
+    <thead>
+      <tr>
+        {% for col in ep.columns %}
+        <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in ep.rows %}
+      <tr>
+        <td>{{ row.method }}</td>
+        <td><code>{{ row.uri }}</code></td>
+        <td class="num">{{ row.requests }}</td>
+        <td class="num">{{ row.share }}</td>
+        <td class="num"><strong>{{ row.suggested_weight }}</strong></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<small>{{ ep.note }}</small>
+{% endif %}
+
 <footer>
   {{ footer_note }}<br>
   <span class="brand">{{ brand }}</span> · {{ run_id_label }} {{ run_id }}
