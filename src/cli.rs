@@ -122,26 +122,33 @@ struct CollectCmdArgs {
 
 #[derive(Args, Debug)]
 struct QuickCmdArgs {
-    /// Target HTTP/HTTPS URL (loopback only by default; path and query allowed, no credentials)
-    #[arg(long)]
-    url: String,
+    /// Target URL (http://, https://, ws://, or wss://; loopback only by default, no credentials)
+    #[arg(
+        value_name = "URL",
+        required_unless_present = "url_flag",
+        conflicts_with = "url_flag"
+    )]
+    url_pos: Option<String>,
+    /// Target URL (named-flag alias for positional <URL>)
+    #[arg(long = "url", value_name = "URL")]
+    url_flag: Option<String>,
     /// Read-only HTTP method (GET or HEAD, default: GET)
     #[arg(long, default_value = "GET")]
     method: String,
     /// Transport protocol (http1, http2, http3, sse, or websocket; http3 requires https://)
-    #[arg(long, default_value = "http1")]
+    #[arg(short = 'p', long, default_value = "http1")]
     protocol: String,
-    /// Optional custom PEM root CA certificate file for non-prod/self-signed HTTPS or HTTP/3 endpoints
+    /// Optional custom PEM root CA certificate file for non-prod/self-signed HTTPS, HTTP/3, or WSS endpoints
     #[arg(long = "ca-cert")]
     ca_cert: Option<PathBuf>,
     /// Target arrival rate in requests per second (default: 10)
-    #[arg(long, default_value_t = 10)]
+    #[arg(short = 'r', long, default_value_t = 10)]
     rate: i64,
     /// Duration in seconds (default: 10)
-    #[arg(long, default_value_t = 10)]
+    #[arg(short = 'd', long, default_value_t = 10)]
     duration: i64,
     /// Optional max concurrency override
-    #[arg(long = "max-concurrency")]
+    #[arg(short = 'c', long = "max-concurrency")]
     max_concurrency: Option<i64>,
     /// Expected HTTP status code (default: 200)
     #[arg(long = "expect-status", default_value_t = 200)]
@@ -192,7 +199,7 @@ struct QuickCmdArgs {
     #[arg(long)]
     warmup: bool,
     /// Optional new output directory to persist plan.json, execution.json, and metrics.json (omit for terminal-only output)
-    #[arg(long)]
+    #[arg(short = 'o', long)]
     out: Option<PathBuf>,
 }
 
@@ -908,7 +915,11 @@ fn cmd_plan(spec: PathBuf, out: PathBuf, lang: Lang) -> u8 {
 #[inline(never)]
 fn cmd_quick(args: QuickCmdArgs, lang: Lang, show_progress: bool, quiet: bool) -> u8 {
     let out_opt = args.out;
-    let display_url = args.url.clone();
+    let raw_url = match args.url_pos.or(args.url_flag) {
+        Some(u) => u,
+        None => return cli_err("target URL is required (pass <URL> or --url <URL>)"),
+    };
+    let display_url = raw_url.clone();
     if let Some(ref out) = out_opt {
         if let Err(m) = ensure_new_out_dir(out) {
             return cli_err(m);
@@ -936,7 +947,7 @@ fn cmd_quick(args: QuickCmdArgs, lang: Lang, show_progress: bool, quiet: bool) -
     if args.rate <= 0 || args.duration <= 0 {
         return cli_err("--rate and --duration must be positive integers");
     }
-    let (base_url, rel_path, query, default_svc) = match split_quick_url(&args.url) {
+    let (base_url, rel_path, query, default_svc) = match split_quick_url(&raw_url) {
         Ok(v) => v,
         Err(e) => return cli_err(&e),
     };

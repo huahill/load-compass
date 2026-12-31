@@ -7989,22 +7989,21 @@ fn websocket_native_rustls_wss_rtt_assertions_and_quick_probe_e2e() {
             >= 4
     );
 
-    // 3. `lc quick` without `--out` works purely in terminal with zero output directory required
+    // 3. `lc quick` with positional <URL>, short flags (-p/-r/-d), and no `--out` works purely in terminal
     assert_eq!(
         run_from_args([
             "lc",
             "quick",
-            "--url",
             &format!("wss://127.0.0.1:{port}/ws/echo"),
-            "--protocol",
+            "-p",
             "websocket",
             "--ca-cert",
             ca_cert_path.to_str().unwrap(),
             "--expect-contains",
             "\"proto\":\"ws\"",
-            "--rate",
+            "-r",
             "2",
-            "--duration",
+            "-d",
             "1",
         ]),
         0
