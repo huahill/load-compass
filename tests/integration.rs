@@ -7419,6 +7419,229 @@ fn http3_native_quic_and_unified_rustls_ca_cert_end_to_end() {
 }
 
 #[test]
+fn suite_executive_report_multi_diagnosis_en_zh_and_mcp() {
+    let tmp = TempDir::new("lc-suite-report");
+    let d1 = tmp.path().join("diag-read.json");
+    let d2 = tmp.path().join("diag-write.json");
+    let d3 = tmp.path().join("diag-peak.json");
+
+    let read_doc = json!({
+        "schema": 1,
+        "level": "L1",
+        "run": "run-read-1",
+        "target": {"service": "orders-api", "environment": "staging", "revision": "v1.3.1"},
+        "scenario": "read-mix",
+        "verdict": "verified_lower_bound",
+        "facts": {
+            "planned": {"level": "L1", "requests_per_second": 150.0, "duration_seconds": 45, "requests": 6750},
+            "arrival": {"steady_rps": 149.8, "actual_requests": 6750, "dropped_iterations": 0, "arrival_ratio": 0.999},
+            "business": {"request_success_rate": 1.0, "failed_requests": 0},
+            "http": {"success_rate": 1.0, "failed_requests": 0, "observed_requests": 6750},
+            "latency_ms": {"p50": 5.2, "p95": 10.9, "p99": 16.0, "max": 22.0, "observed": 6750},
+            "service": {
+                "oom_detected": false,
+                "diagnostics": {"restarts_delta": 0.0},
+                "metrics": {
+                    "cpu": {"peak": 0.51, "peak_ratio_of_limit": 0.255, "total_limit": 2.0},
+                    "memory": {"peak": 396.0, "peak_ratio_of_limit": 0.387, "total_limit": 1024.0}
+                }
+            },
+            "dependencies": {},
+            "recovery": {}
+        },
+        "windows": {},
+        "criteria": {},
+        "gaps": [],
+        "retest_plan": [],
+        "counterexamples": [],
+        "hypotheses": [],
+        "tuning_recommendations": []
+    });
+    let write_doc = json!({
+        "schema": 1,
+        "level": "L2",
+        "run": "run-write-1",
+        "target": {"service": "orders-api", "environment": "staging", "revision": "v1.3.1"},
+        "scenario": "lifecycle-mix",
+        "verdict": "verified_lower_bound",
+        "facts": {
+            "planned": {"level": "L2", "requests_per_second": 5.0, "duration_seconds": 60, "requests": 300},
+            "arrival": {"steady_rps": 4.95, "actual_requests": 300, "dropped_iterations": 0, "arrival_ratio": 0.99},
+            "business": {"request_success_rate": 1.0, "failed_requests": 0},
+            "http": {"success_rate": 1.0, "failed_requests": 0, "observed_requests": 300},
+            "latency_ms": {"p50": 140.0, "p95": 280.7, "p99": 350.0, "max": 420.0, "observed": 300},
+            "by_step": [
+                {"name": "create", "latency_ms": {"p95": 344.5}},
+                {"name": "delete", "latency_ms": {"p95": 290.9}}
+            ],
+            "write_lifecycle": {
+                "submit_ok": 300,
+                "terminal_ok": 300,
+                "completion_latency_ms": {"p95": 6035.5},
+                "residue_check": {"passed": true, "remaining": 0}
+            },
+            "service": {
+                "oom_detected": false,
+                "diagnostics": {"restarts_delta": 0.0},
+                "metrics": {
+                    "cpu": {"peak": 0.98, "peak_ratio_of_limit": 0.49, "total_limit": 2.0},
+                    "memory": {"peak": 540.0, "peak_ratio_of_limit": 0.527, "total_limit": 1024.0}
+                }
+            },
+            "dependencies": {},
+            "recovery": {}
+        },
+        "windows": {},
+        "criteria": {},
+        "gaps": [],
+        "retest_plan": [],
+        "counterexamples": [
+            {"code": "DEPENDENCY_MOCKED", "severity": "limits_conclusion", "message": "mocked"}
+        ],
+        "hypotheses": [],
+        "tuning_recommendations": []
+    });
+    let peak_doc = json!({
+        "schema": 1,
+        "level": "L2",
+        "run": "run-peak-1",
+        "target": {"service": "orders-api", "environment": "staging", "revision": "v1.3.1"},
+        "scenario": "ceiling-probe",
+        "verdict": "invalid_measurement",
+        "facts": {
+            "planned": {"level": "L2", "requests_per_second": 10.0, "duration_seconds": 60, "requests": 600},
+            "arrival": {"steady_rps": 6.7, "actual_requests": 560, "dropped_iterations": 8, "arrival_ratio": 0.67},
+            "business": {"request_success_rate": 1.0, "failed_requests": 0},
+            "http": {"success_rate": 1.0, "failed_requests": 0, "observed_requests": 560},
+            "latency_ms": {"p50": 148.0, "p95": 264.6, "p99": 333.2, "max": 449.0, "observed": 560},
+            "service": {
+                "oom_detected": false,
+                "diagnostics": {"restarts_delta": 0.0},
+                "metrics": {
+                    "cpu": {"peak": 1.83, "peak_ratio_of_limit": 0.915, "total_limit": 2.0},
+                    "memory": {"peak": 557.0, "peak_ratio_of_limit": 0.544, "total_limit": 1024.0}
+                }
+            },
+            "dependencies": {},
+            "recovery": {}
+        },
+        "windows": {},
+        "criteria": {},
+        "gaps": [],
+        "retest_plan": [],
+        "counterexamples": [],
+        "hypotheses": [{"code": "SERVICE_RESOURCE_SATURATION"}],
+        "tuning_recommendations": [{"category": "runtime_and_quota", "direction": "increase"}]
+    });
+    fs::write(&d1, serde_json::to_string_pretty(&read_doc).unwrap()).unwrap();
+    fs::write(&d2, serde_json::to_string_pretty(&write_doc).unwrap()).unwrap();
+    fs::write(&d3, serde_json::to_string_pretty(&peak_doc).unwrap()).unwrap();
+
+    // 1. Default auto-generated EN title + labeled scenarios + prod-replicas + user-rpm
+    let out_en = tmp.path().join("suite-en");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "report",
+            "--diagnosis",
+            &format!("Read Peak={}", d1.display()),
+            "--diagnosis",
+            &format!("Full Mix={}", d2.display()),
+            "--diagnosis",
+            &format!("Ceiling Probe={}", d3.display()),
+            "--prod-replicas",
+            "2",
+            "--user-rpm",
+            "24",
+            "--out",
+            out_en.to_str().unwrap(),
+        ]),
+        0
+    );
+    let suite_json = read_json_file(&out_en.join("suite.json"));
+    assert_eq!(suite_json["kind"], "suite_summary");
+    assert_eq!(suite_json["status"], "core_verified");
+    assert_eq!(suite_json["scenario_count"], 3);
+    assert_eq!(suite_json["verified_count"], 2);
+    assert_eq!(suite_json["total_requests"], 7610);
+    let html_en = fs::read_to_string(out_en.join("report.html")).unwrap();
+    assert_safe_html(&html_en);
+    assert!(html_en.contains("orders-api Performance Test Executive Summary"));
+    assert!(html_en.contains("Read Peak"));
+    assert!(html_en.contains("Full Mix"));
+    assert!(html_en.contains("1.83C (91.5%)"));
+    assert!(html_en.contains("557 MiB (54.4%)"));
+    assert!(html_en.contains("Linear ref for 2 replica(s)"));
+    assert!(html_en.contains("concurrent active users"));
+    assert!(html_en.contains("Mocked dependency boundary"));
+    assert!(html_en.contains("E2E 6.04 s"));
+    assert!(html_en.contains("E2E 300/300"));
+    assert!(html_en.contains("zero-residue"));
+    assert!(html_en.contains("create 344.5ms"));
+
+    // 2. Custom title in ZH with XSS escaping check
+    let out_zh = tmp.path().join("suite-zh");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "zh",
+            "report",
+            "--diagnosis",
+            &format!("Read={}", d1.display()),
+            "--diagnosis",
+            &format!("Write={}", d2.display()),
+            "--title",
+            "Orders <script>alert(1)</script> Summary",
+            "--prod-replicas",
+            "2",
+            "--out",
+            out_zh.to_str().unwrap(),
+        ]),
+        0
+    );
+    let html_zh = fs::read_to_string(out_zh.join("report.html")).unwrap();
+    assert_safe_html(&html_zh);
+    assert!(html_zh.contains("Orders &lt;script&gt;alert(1)&lt;/script&gt; Summary"));
+    let zh_json = read_json_file(&out_zh.join("suite.json"));
+    assert_eq!(zh_json["status"], "all_verified");
+
+    // 3. Invalid flags rejected cleanly (exit 2)
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "report",
+            "--diagnosis",
+            d1.to_str().unwrap(),
+            "--diagnosis",
+            d2.to_str().unwrap(),
+            "--prod-replicas",
+            "0",
+            "--out",
+            tmp.path().join("bad-rep").to_str().unwrap(),
+        ]),
+        2
+    );
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "report",
+            "--diagnosis",
+            d1.to_str().unwrap(),
+            "--diagnosis",
+            d2.to_str().unwrap(),
+            "--user-rpm",
+            "-1",
+            "--out",
+            tmp.path().join("bad-rpm").to_str().unwrap(),
+        ]),
+        2
+    );
+}
+
+#[test]
 fn auto_warmup_converges_excludes_cold_start_and_cold_start_hint_triggers_when_disabled() {
     use bytes::Bytes;
     use std::sync::atomic::{AtomicBool, Ordering};

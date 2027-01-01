@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+{% block content %}
+<header>
+  <div class="line">
+    <div><b class="brand">{{ brand }}</b> / {{ header_tag }}</div>
+    <span class="badge {{ status_tone }}">{{ status_label }}</span>
+  </div>
+  <h1>{{ heading }}</h1>
+  <small class="suite-subline">{{ subline }}</small>
+</header>
+
+<div class="part-heading first"><span class="part-num">1</span><span>{{ part1_title }}</span></div>
+
+<div class="hero suite-hero {{ hero_tone }}">
+  <div class="hero-kicker">{{ hero_kicker }}</div>
+  <div class="hero-title">{{ hero_title }}</div>
+  <p class="hero-desc">{{ hero_desc }}</p>
+  <div class="tri-grid">
+    <div class="tri-item">
+      <strong>{{ card1_label }}</strong>
+      <div class="tri-val {{ card1_tone }}">{{ card1_value }}</div>
+      <span>{{ card1_detail }}</span>
+    </div>
+    <div class="tri-item">
+      <strong>{{ card2_label }}</strong>
+      <div class="tri-val {{ card2_tone }}">{{ card2_value }}</div>
+      <span>{{ card2_detail }}</span>
+    </div>
+    <div class="tri-item">
+      <strong>{{ card3_label }}</strong>
+      <div class="tri-val {{ card3_tone }}">{{ card3_value }}</div>
+      <span>{{ card3_detail }}</span>
+    </div>
+  </div>
+  {% if !hero_note.is_empty() %}
+  <div class="hero-note">{{ hero_note }}</div>
+  {% endif %}
+</div>
+
+<div class="part-heading"><span class="part-num">2</span><span>{{ part2_title }}</span></div>
+<div class="pane">
+  <table class="wrap">
+    <thead>
+      <tr>
+        {% for col in columns %}
+        <th{% if col.numeric %} class="num"{% endif %}>{{ col.label }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>
+          <strong>{{ row.label }}</strong>
+          <span class="badge suite-level">{{ row.level }}</span>
+          {% if !row.sub_label.is_empty() %}
+          <br><small>{{ row.sub_label }}</small>
+          {% endif %}
+        </td>
+        <td class="num">
+          <strong>{{ row.load_main }}</strong>
+          {% if !row.load_sub.is_empty() %}
+          <br><small>{{ row.load_sub }}</small>
+          {% endif %}
+        </td>
+        <td class="num">
+          <strong>{{ row.success_main }}</strong>
+          {% if !row.success_sub.is_empty() %}
+          <br><small>{{ row.success_sub }}</small>
+          {% endif %}
+        </td>
+        <td class="num">
+          <strong>{{ row.latency_main }}</strong>
+          {% if !row.latency_sub.is_empty() %}
+          <br><small>{{ row.latency_sub }}</small>
+          {% endif %}
+        </td>
+        <td class="num">{{ row.cpu_peak }}</td>
+        <td class="num">{{ row.mem_peak }}</td>
+        <td><span class="badge {{ row.verdict_tone }}">{{ row.verdict_label }}</span></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if !disclosures.is_empty() %}
+<div class="part-heading"><span class="part-num">3</span><span>{{ part3_title }}</span></div>
+<div class="context-card">
+  <ul class="suite-disclosures">
+    {% for item in disclosures %}
+    <li>{{ item }}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<details class="appendix">
+  <summary>
+    <span>{{ details_summary }}</span>
+    <small>{{ details_toggle }}</small>
+  </summary>
+  <div class="suite-details-grid">
+    {% for item in details %}
+    <div class="suite-detail-card">
+      <div class="line">
+        <strong>{{ item.label }} <span class="badge suite-level">{{ item.level }}</span></strong>
+        <span class="badge {{ item.verdict_tone }}">{{ item.verdict_code }}</span>
+      </div>
+      <div class="suite-detail-meta">{{ item.meta_line }}</div>
+      {% if !item.steps_line.is_empty() %}
+      <div class="suite-detail-line"><strong>{{ detail_steps_lbl }}</strong>: {{ item.steps_line }}</div>
+      {% endif %}
+      {% if !item.bottlenecks_line.is_empty() %}
+      <div class="suite-detail-line"><strong>{{ detail_bn_lbl }}</strong>: {{ item.bottlenecks_line }}</div>
+      {% endif %}
+      {% if !item.tuning_line.is_empty() %}
+      <div class="suite-detail-line"><strong>{{ detail_tuning_lbl }}</strong>: {{ item.tuning_line }}</div>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+</details>
+
+<footer>
+  {{ footer_note }}<br>
+  <span class="brand">{{ brand }}</span> · {{ footer_meta }}
+</footer>
+{% endblock %}

@@ -6,6 +6,12 @@ This file records notable changes to LoadCompass. It follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-01
+
+### Added
+
+- Multi-scenario executive summary reports (`lc report --diagnosis [Label=]<diag.json>... [--title <heading>] [--prod-replicas <N>] [--user-rpm <M>]` and `lc_report` MCP `diagnoses` array): aggregates multiple offline `diagnosis.json` files into a zero-JS, screenshot-friendly EN/ZH executive one-pager (`templates/suite.html` + `suite.json`) featuring an automatic or custom title, overall verdict, side-by-side scenario table with CPU/memory peaks and latency, transparent replica and concurrent-user estimates, explicit isolation/mocked-dependency disclosures, and a collapsed engineering details drawer.
+
 ## [0.4.0] - 2026-12-31
 
 ### Changed
@@ -132,7 +138,8 @@ This file records notable changes to LoadCompass. It follows
   - Bilingual English-first `README.md` & `README.zh-CN.md`, language-grouped `docs/en/` & `docs/zh-CN/` (`guide.md`, `architecture.md`, `roadmap.md`), `SECURITY.md`, `CHANGELOG.md`, `LICENSE` (Apache-2.0), and synthetic example suites (`examples/`, including a Kubernetes L2 sandbox kit with write guard, mock services, cleanup harness, and stepped load plans).
   - Automatic OS/shell locale detection for Markdown & HTML report output (`--lang` > `LC_LANG` > POSIX locale env vars > OS preferred locale > `en`).
 
-[Unreleased]: https://github.com/huahill/load-compass/compare/v0.4.0...main
+[Unreleased]: https://github.com/huahill/load-compass/compare/v0.4.1...main
+[0.4.1]: https://github.com/huahill/load-compass/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/huahill/load-compass/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/huahill/load-compass/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/huahill/load-compass/compare/v0.1.0...v0.2.0

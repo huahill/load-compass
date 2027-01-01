@@ -4781,6 +4781,366 @@ pub fn traces_markdown(doc: &Value, lang: Lang) -> String {
     lines.join("\n")
 }
 
+pub fn suite_rpt(key: &str, lang: Lang) -> &'static str {
+    match key {
+        "header_tag" => lang.t("Executive Summary", "性能压测综合汇报"),
+        "multi_service_title" => lang.t(
+            "Multi-Service Performance Executive Summary",
+            "多服务性能压测综合汇报",
+        ),
+        "multi_env" => lang.t("multiple environments", "多环境"),
+        "part1_title" => lang.t("Executive Conclusion & Capacity", "核心结论与业务承载"),
+        "part2_title" => lang.t("Scenario Results Overview", "典型场景实测明细"),
+        "part3_title" => lang.t("Scope & Boundary Disclosures", "测试范围与口径说明"),
+        "hero_kicker" => lang.t("OVERALL ASSESSMENT", "综合压测评估"),
+        "status_all_ok" => lang.t("All Scenarios Verified", "全部场景达标"),
+        "status_core_ok" => lang.t("Core Scenarios Verified", "核心场景达标"),
+        "status_review" => lang.t("Needs Review", "需复核"),
+        "status_bad" => lang.t("Bottlenecks Found", "存在性能瓶颈"),
+        "card1_label" => lang.t("Verified Capacity", "已验证业务承载"),
+        "card2_label" => lang.t("Resource Headroom", "资源水位（CPU / 内存）"),
+        "card3_label" => lang.t("Stability & Scaling", "稳定性与扩容建议"),
+        "col_scenario" => lang.t("Scenario", "业务场景"),
+        "col_load" => lang.t("Measured Load", "实测负载"),
+        "col_success" => lang.t("Success Rate", "业务成功率"),
+        "col_latency" => lang.t("Latency (P95)", "响应耗时 (P95)"),
+        "col_cpu" => lang.t("CPU Peak", "CPU 峰值"),
+        "col_mem" => lang.t("Memory Peak", "内存峰值"),
+        "col_verdict" => lang.t("Verdict", "结论"),
+        "v_ok" => lang.t("Verified", "稳定达标"),
+        "v_capped" => lang.t("Ceiling / Capped", "探顶 / 受限"),
+        "v_breach" => lang.t("Breached", "未达标"),
+        "v_inconclusive" => lang.t("Inconclusive", "待复核"),
+        "detail_toggle" => lang.t("Click to expand", "点击展开"),
+        "detail_steps_lbl" => lang.t("Per-step P95", "分接口 P95"),
+        "detail_bn_lbl" => lang.t("Hypotheses", "归因假设"),
+        "detail_tuning_lbl" => lang.t("Tuning levers", "调优建议"),
+        "scale_no_need" => lang.t("No Scaling Needed", "暂无需扩容"),
+        "scale_watch" => lang.t("Monitor / Watch", "接近上限，按需扩容"),
+        "scale_fix" => lang.t("Fix Bottleneck First", "优先排查瓶颈"),
+        "footer" => lang.t(
+            "Rendered offline from suite.json with zero external assets or scripts.",
+            "本报告由 suite.json 离线渲染，无外部依赖或脚本。",
+        ),
+        _ => "",
+    }
+}
+
+pub fn suite_default_heading(service: Option<&str>, lang: Lang) -> String {
+    match (service, lang) {
+        (Some(svc), Lang::En) => format!("{svc} Performance Test Executive Summary"),
+        (Some(svc), Lang::Zh) => format!("{svc} 性能压测综合汇报"),
+        (None, _) => suite_rpt("multi_service_title", lang).to_string(),
+    }
+}
+
+pub fn suite_subline(
+    env: &str,
+    scenario_count: usize,
+    quota: Option<(f64, f64)>,
+    lang: Lang,
+) -> String {
+    let quota_str = match (quota, lang) {
+        (Some((cpu, mem)), Lang::En) => format!(" · Per-instance quota {cpu:.1}C / {mem:.0} MiB"),
+        (Some((cpu, mem)), Lang::Zh) => format!(" · 单实例配额 {cpu:.1} 核 / {mem:.0} MiB"),
+        (None, _) => String::new(),
+    };
+    match lang {
+        Lang::En => format!("Environment {env} · {scenario_count} scenario(s){quota_str}"),
+        Lang::Zh => format!("环境 {env} · 覆盖 {scenario_count} 个压测场景{quota_str}"),
+    }
+}
+
+pub fn suite_hero_title(status_key: &str, verified_n: usize, total_n: usize, lang: Lang) -> String {
+    match (status_key, lang) {
+        ("all_verified", Lang::En) => format!("All {total_n} scenarios verified stably"),
+        ("all_verified", Lang::Zh) => format!("全部 {total_n} 个场景通过，运行平稳"),
+        ("core_verified", Lang::En) => {
+            format!("Core scenarios verified ({verified_n}/{total_n} stable)")
+        }
+        ("core_verified", Lang::Zh) => {
+            format!("核心场景达标，整体运行平稳（{verified_n}/{total_n} 确立下界）")
+        }
+        ("bottlenecks", Lang::En) => "Bottlenecks detected — fix before scaling".to_string(),
+        ("bottlenecks", Lang::Zh) => "发现性能瓶颈，需优先优化".to_string(),
+        (_, Lang::En) => "Aggregated — review boundaries".to_string(),
+        (_, Lang::Zh) => "汇总完成，待复核边界条件".to_string(),
+    }
+}
+
+pub fn suite_hero_lead(status_key: &str, verified_n: usize, total_n: usize, lang: Lang) -> String {
+    let other_n = total_n.saturating_sub(verified_n);
+    match (status_key, lang) {
+        ("all_verified", Lang::En) => {
+            format!("All {total_n} scenario(s) established verified lower bounds with zero errors.")
+        }
+        ("all_verified", Lang::Zh) => {
+            format!("全部 {total_n} 个场景均确立稳定下界、零异常。")
+        }
+        ("core_verified", Lang::En) => {
+            format!("The remaining {other_n} tier(s) probed ceiling or hit pacing caps.")
+        }
+        ("core_verified", Lang::Zh) => {
+            format!("其余 {other_n} 个档位用于极限探顶或发压受限。")
+        }
+        ("bottlenecks", Lang::En) => {
+            "One or more scenarios breached criteria or recorded errors; resolve root causes before scaling.".to_string()
+        }
+        ("bottlenecks", Lang::Zh) => {
+            "部分场景出现指标越线或请求失败，建议先定位并消除根因后再评估扩容。".to_string()
+        }
+        (_, Lang::En) => {
+            format!("Aggregated {total_n} scenario(s) with incomplete verification boundaries; review disclosures below.")
+        }
+        (_, Lang::Zh) => {
+            format!("共汇总 {total_n} 个场景，部分档位尚缺完整验证条件，请结合下方边界说明复核。")
+        }
+    }
+}
+
+pub fn suite_hero_desc(
+    lead: &str,
+    total_reqs: i64,
+    ok_pct: &str,
+    restarts: i64,
+    cpu_txt: &str,
+    mem_txt: &str,
+    lang: Lang,
+) -> String {
+    match lang {
+        Lang::En => format!(
+            "{lead} Executed {total_reqs} total requests with {ok_pct} business success and {restarts} container restart(s); peak resources: CPU {cpu_txt}, Memory {mem_txt}."
+        ),
+        Lang::Zh => format!(
+            "{lead}本轮累计完成 {total_reqs} 次业务请求，整体业务成功率 {ok_pct}，容器重启 {restarts} 次；全程资源峰值 CPU {cpu_txt}、内存 {mem_txt}。"
+        ),
+    }
+}
+
+pub fn suite_capacity_value(read_rps: Option<f64>, write_rps: Option<f64>, lang: Lang) -> String {
+    match (read_rps, write_rps, lang) {
+        (Some(r), Some(w), Lang::En) => format!("Read {r:.1} req/s · Write {w:.1} ops/s"),
+        (Some(r), Some(w), Lang::Zh) => format!("读 {r:.1} 次/秒 · 写 {w:.1} 次/秒"),
+        (Some(r), None, Lang::En) => format!("{r:.1} req/s ({:.0}/min)", r * 60.0),
+        (Some(r), None, Lang::Zh) => format!("{r:.1} 次/秒（约 {:.0} 次/分钟）", r * 60.0),
+        (None, Some(w), Lang::En) => format!("{w:.1} ops/s ({:.0}/min)", w * 60.0),
+        (None, Some(w), Lang::Zh) => format!("{w:.1} 次/秒（约 {:.0} 次/分钟）", w * 60.0),
+        (None, None, Lang::En) => "Pending verification".to_string(),
+        (None, None, Lang::Zh) => "暂未确立下界".to_string(),
+    }
+}
+
+pub fn suite_capacity_detail(
+    base_rps: Option<f64>,
+    prod_replicas: Option<u32>,
+    user_rpm: Option<f64>,
+    lang: Lang,
+) -> String {
+    let Some(rps) = base_rps else {
+        return match lang {
+            Lang::En => {
+                "No verified_lower_bound tier yet; inspect technical details below.".to_string()
+            }
+            Lang::Zh => "当前尚无已确立下界的档位，请展开下方技术明细排查。".to_string(),
+        };
+    };
+    let mut parts = Vec::new();
+    let eff_rps = if let Some(rep) = prod_replicas {
+        let scaled = rps * f64::from(rep);
+        parts.push(match lang {
+            Lang::En => format!(
+                "Linear ref for {rep} replica(s): ~{scaled:.0} req/s (~{:.0}/min)",
+                scaled * 60.0
+            ),
+            Lang::Zh => format!(
+                "按 {rep} 实例线性参考：约 {scaled:.0} 次/秒（约 {:.0} 次/分钟）",
+                scaled * 60.0
+            ),
+        });
+        scaled
+    } else {
+        parts.push(match lang {
+            Lang::En => format!(
+                "Observed peak per tested topology: ~{:.0} ops/min",
+                rps * 60.0
+            ),
+            Lang::Zh => format!("实测单套拓扑稳态约 {:.0} 次/分钟", rps * 60.0),
+        });
+        rps
+    };
+    if let Some(rpm) = user_rpm {
+        let users = (eff_rps * 60.0 / rpm).floor().max(1.0);
+        parts.push(match lang {
+            Lang::En => format!("At {rpm:.1} ops/user/min: ~{users:.0} concurrent active users"),
+            Lang::Zh => {
+                format!("按人均 {rpm:.1} 次/分钟换算：约支撑 {users:.0} 人同时在线高频操作")
+            }
+        });
+    }
+    parts.join(match lang {
+        Lang::En => "; ",
+        Lang::Zh => "；",
+    })
+}
+
+pub fn suite_resource_value(cpu_txt: &str, mem_txt: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("CPU {cpu_txt} · Mem {mem_txt}"),
+        Lang::Zh => format!("CPU {cpu_txt} · 内存 {mem_txt}"),
+    }
+}
+
+pub fn suite_resource_detail(restarts: i64, oom: bool, lang: Lang) -> String {
+    match (oom, lang) {
+        (true, Lang::En) => {
+            format!("OOM detected · {restarts} restart(s); raise memory limit or inspect heap.")
+        }
+        (true, Lang::Zh) => {
+            format!("检测到 OOM · 重启 {restarts} 次；请优先排查内存溢出或调大内存限额。")
+        }
+        (false, Lang::En) => {
+            format!("{restarts} restart(s) · no OOM observed across all scenarios.")
+        }
+        (false, Lang::Zh) => format!("全程 {restarts} 次重启 · 无 OOM 风险，内存运行平稳。"),
+    }
+}
+
+pub fn suite_stability_detail(
+    ok_pct: &str,
+    failed_reqs: i64,
+    scale_key: &str,
+    lang: Lang,
+) -> String {
+    let advice = match (scale_key, lang) {
+        ("no_need", Lang::En) => "Healthy headroom across verified scenarios; no scaling required now.",
+        ("no_need", Lang::Zh) => "核心场景资源余量充足，现阶段无需扩容。",
+        ("watch", Lang::En) => "Approaching CPU/memory ceiling under peak load; scale replicas horizontally as traffic grows.",
+        ("watch", Lang::Zh) => "极限压测已接近单实例资源上限，后续业务增长时按需水平增加实例数即可。",
+        (_, Lang::En) => "Resolve observed errors or saturation bottlenecks before expanding capacity.",
+        (_, Lang::Zh) => "存在报错或瓶颈，请优先消除根因后再评估扩容。",
+    };
+    match lang {
+        Lang::En => format!("Overall success {ok_pct} ({failed_reqs} failed). {advice}"),
+        Lang::Zh => format!("综合业务成功率 {ok_pct}（失败 {failed_reqs} 次）。{advice}"),
+    }
+}
+
+pub fn suite_row_load_sub(reqs: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{reqs} reqs"),
+        Lang::Zh => format!("共 {reqs} 次"),
+    }
+}
+
+pub fn suite_row_e2e_sub(e2e_ms: f64, lang: Lang) -> String {
+    if e2e_ms >= 1000.0 {
+        match lang {
+            Lang::En => format!("E2E {:.2} s", e2e_ms / 1000.0),
+            Lang::Zh => format!("完成 {:.2} s", e2e_ms / 1000.0),
+        }
+    } else {
+        match lang {
+            Lang::En => format!("E2E {e2e_ms:.0} ms"),
+            Lang::Zh => format!("完成 {e2e_ms:.0} ms"),
+        }
+    }
+}
+
+pub fn suite_row_terminal_sub(succeeded: i64, accepted: i64, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("E2E {succeeded}/{accepted}"),
+        Lang::Zh => format!("终态 {succeeded}/{accepted}"),
+    }
+}
+
+pub fn suite_cpu_cell(peak: Option<f64>, ratio: Option<f64>, lang: Lang) -> String {
+    match (peak, ratio, lang) {
+        (Some(c), Some(r), Lang::En) => format!("{c:.2}C ({:.1}%)", r * 100.0),
+        (Some(c), Some(r), Lang::Zh) => format!("{c:.2} 核 ({:.1}%)", r * 100.0),
+        (Some(c), None, Lang::En) => format!("{c:.2}C"),
+        (Some(c), None, Lang::Zh) => format!("{c:.2} 核"),
+        _ => "—".to_string(),
+    }
+}
+
+pub fn suite_mem_cell(peak: Option<f64>, ratio: Option<f64>) -> String {
+    match (peak, ratio) {
+        (Some(m), Some(r)) => format!("{m:.0} MiB ({:.1}%)", r * 100.0),
+        (Some(m), None) => format!("{m:.0} MiB"),
+        _ => "—".to_string(),
+    }
+}
+
+pub fn suite_details_summary(count: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("Technical diagnosis & bottleneck details ({count} scenarios)"),
+        Lang::Zh => format!("各场景技术诊断与瓶颈详情（共 {count} 项）"),
+    }
+}
+
+pub fn suite_disclosure_isolation(zero_residue_n: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Isolation & zero residue: {zero_residue_n} write/async scenario(s) passed pre-flight misrouting guards, automatic cleanup, and zero-residue verification (remaining = 0)."
+        ),
+        Lang::Zh => format!(
+            "隔离与数据归零：{zero_residue_n} 组写入/异步压测场景均通过防误路由校验、自动清理及残留归零核验（remaining = 0），对生产零影响。"
+        ),
+    }
+}
+
+pub fn suite_disclosure_mocked(mocked_n: usize, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "Mocked dependency boundary: {mocked_n} scenario(s) include mocked external dependencies. Results measure this service and its real database/middleware capacity; production end-to-end latency also depends on real external platforms."
+        ),
+        Lang::Zh => format!(
+            "模拟依赖边界：{mocked_n} 组场景包含外部依赖模拟桩。上述结论代表本服务及真实数据库的承载力，线上实际端到端完成耗时仍受真实外部依赖平台响应速度制约。"
+        ),
+    }
+}
+
+pub fn suite_disclosure_extrapolation(
+    prod_replicas: Option<u32>,
+    user_rpm: Option<f64>,
+    lang: Lang,
+) -> Option<String> {
+    match (prod_replicas, user_rpm) {
+        (None, None) => None,
+        (Some(rep), Some(rpm)) => Some(match lang {
+            Lang::En => format!(
+                "Capacity & user estimate basis: linear reference for {rep} production replica(s) assuming {rpm:.1} operations/user/min. Actual multi-replica scaling should be confirmed with `lc compare --mode scaling`."
+            ),
+            Lang::Zh => format!(
+                "容量与人数换算口径：按生产 {rep} 实例线性参考、人均 {rpm:.1} 次/分钟操作频次估算；多副本线性扩展系数建议结合 `lc compare --mode scaling` 实测确认。"
+            ),
+        }),
+        (Some(rep), None) => Some(match lang {
+            Lang::En => format!(
+                "Replica scaling basis: linear reference for {rep} production replica(s) derived from single-topology measurements; shared downstream/DB bottlenecks may cap linear scaling."
+            ),
+            Lang::Zh => format!(
+                "多实例折算口径：基于实测单套拓扑按生产 {rep} 实例线性参考估算，实际扩展系数受共享数据库与下游依赖上限约束。"
+            ),
+        }),
+        (None, Some(rpm)) => Some(match lang {
+            Lang::En => format!(
+                "Concurrent user estimate basis: derived transparently from measured throughput assuming {rpm:.1} operations/user/min."
+            ),
+            Lang::Zh => format!(
+                "并发人数换算口径：基于实测稳态吞吐，按人均 {rpm:.1} 次/分钟操作频次透明折算。"
+            ),
+        }),
+    }
+}
+
+pub fn suite_hero_mock_note(lang: Lang) -> &'static str {
+    lang.t(
+        "Note: one or more scenarios use isolated mocked external dependencies; conclusions reflect this service's own capacity and cannot be extrapolated directly to real external platforms.",
+        "说明：部分场景使用隔离模拟桩替代外部系统，结论反映本服务及数据库的真实承载力，不可直接外推至真实外部平台。",
+    )
+}
+
 pub fn discover_reason_label(code: &str, lang: Lang) -> &'static str {
     match code {
         "completed_all_tiers" => lang.t("completed all planned tiers", "已完成全部阶梯"),

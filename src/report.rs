@@ -4187,3 +4187,733 @@ pub fn render_discovery_lang(doc: &Value, lang: Lang) -> String {
     .render()
     .expect("Discovery askama template rendering must not fail")
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct SuiteReportOptions {
+    pub title: Option<String>,
+    pub prod_replicas: Option<u32>,
+    pub user_rpm: Option<f64>,
+}
+
+pub struct SuiteScenarioInput<'a> {
+    pub label: Option<String>,
+    pub diagnosis: &'a Value,
+}
+
+struct SuiteRowView<'a> {
+    label: String,
+    sub_label: String,
+    level: String,
+    load_main: String,
+    load_sub: String,
+    success_main: String,
+    success_sub: String,
+    latency_main: String,
+    latency_sub: String,
+    cpu_peak: String,
+    mem_peak: String,
+    verdict_tone: &'a str,
+    verdict_label: &'a str,
+}
+
+struct SuiteDetailView<'a> {
+    label: String,
+    level: String,
+    verdict_tone: &'a str,
+    verdict_code: String,
+    meta_line: String,
+    steps_line: String,
+    bottlenecks_line: String,
+    tuning_line: String,
+}
+
+#[derive(Template)]
+#[template(path = "suite.html")]
+struct SuiteReportTemplate<'a> {
+    html_lang: &'a str,
+    title: String,
+    brand: &'a str,
+    header_tag: &'a str,
+    status_tone: &'a str,
+    status_label: &'a str,
+    heading: String,
+    subline: String,
+    part1_title: &'a str,
+    hero_tone: &'a str,
+    hero_kicker: &'a str,
+    hero_title: String,
+    hero_desc: String,
+    card1_label: &'a str,
+    card1_tone: &'a str,
+    card1_value: String,
+    card1_detail: String,
+    card2_label: &'a str,
+    card2_tone: &'a str,
+    card2_value: String,
+    card2_detail: String,
+    card3_label: &'a str,
+    card3_tone: &'a str,
+    card3_value: &'a str,
+    card3_detail: String,
+    hero_note: String,
+    part2_title: &'a str,
+    columns: Vec<TableCol>,
+    rows: Vec<SuiteRowView<'a>>,
+    part3_title: &'a str,
+    disclosures: Vec<String>,
+    details_summary: String,
+    details_toggle: &'a str,
+    detail_steps_lbl: &'a str,
+    detail_bn_lbl: &'a str,
+    detail_tuning_lbl: &'a str,
+    details: Vec<SuiteDetailView<'a>>,
+    footer_note: &'a str,
+    footer_meta: String,
+}
+
+struct ParsedSuiteScenario {
+    label: String,
+    sub_label: String,
+    service: String,
+    environment: String,
+    scenario: String,
+    run_id: String,
+    level: String,
+    verdict: String,
+    steady_rps: Option<f64>,
+    planned_rps: Option<f64>,
+    actual_reqs: i64,
+    failed_reqs: i64,
+    dropped_iters: i64,
+    biz_ok_rate: Option<f64>,
+    p95_ms: Option<f64>,
+    e2e_p95_ms: Option<f64>,
+    term_ok: Option<i64>,
+    term_acc: Option<i64>,
+    cpu_peak: Option<f64>,
+    cpu_ratio: Option<f64>,
+    cpu_limit: Option<f64>,
+    mem_peak: Option<f64>,
+    mem_ratio: Option<f64>,
+    mem_limit: Option<f64>,
+    restarts: i64,
+    oom: bool,
+    has_mock: bool,
+    zero_residue_ok: bool,
+    steps_summary: Vec<String>,
+    hypotheses: Vec<String>,
+    tuning: Vec<String>,
+}
+
+fn parse_suite_scenario(input: &SuiteScenarioInput<'_>) -> ParsedSuiteScenario {
+    let d = input.diagnosis;
+    let target = &d["target"];
+    let facts = &d["facts"];
+    let service = target["service"].as_str().unwrap_or("unknown").to_string();
+    let environment = target["environment"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_string();
+    let scenario = d["scenario"].as_str().unwrap_or("unknown").to_string();
+    let run_id = d["run"].as_str().unwrap_or("").to_string();
+    let level = facts["planned"]["level"]
+        .as_str()
+        .or_else(|| d["level"].as_str())
+        .filter(|s| matches!(*s, "L1" | "L2" | "L3"))
+        .unwrap_or("L1")
+        .to_string();
+    let verdict = d["verdict"].as_str().unwrap_or("inconclusive").to_string();
+    let label = input
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| scenario.clone());
+    let sub_label = if label != scenario {
+        scenario.clone()
+    } else {
+        String::new()
+    };
+    let steady_rps = facts["arrival"]["steady_rps"]
+        .as_f64()
+        .or_else(|| facts["planned"]["requests_per_second"].as_f64());
+    let planned_rps = facts["planned"]["requests_per_second"].as_f64();
+    let actual_reqs = facts["arrival"]["actual_requests"]
+        .as_i64()
+        .or_else(|| facts["http"]["observed_requests"].as_i64())
+        .unwrap_or(0);
+    let failed_reqs = facts["business"]["failed_requests"]
+        .as_i64()
+        .or_else(|| facts["http"]["failed_requests"].as_i64())
+        .unwrap_or(0);
+    let dropped_iters = facts["arrival"]["dropped_iterations"].as_i64().unwrap_or(0);
+    let biz_ok_rate = facts["business"]["request_success_rate"]
+        .as_f64()
+        .or_else(|| facts["http"]["success_rate"].as_f64());
+    let p95_ms = facts["latency_ms"]["p95"].as_f64();
+    let write_lc = &facts["write_lifecycle"];
+    let e2e_p95_ms = write_lc["completion_latency_ms"]["p95"].as_f64();
+    let term_ok = write_lc["terminal_ok"].as_i64();
+    let term_acc = write_lc["submit_ok"].as_i64();
+    let svc_m = &facts["service"]["metrics"];
+    let cpu_peak = svc_m["cpu"]["peak"].as_f64();
+    let cpu_ratio = svc_m["cpu"]["peak_ratio_of_limit"].as_f64();
+    let cpu_limit = svc_m["cpu"]["total_limit"].as_f64();
+    let mem_peak = svc_m["memory"]["peak"].as_f64();
+    let mem_ratio = svc_m["memory"]["peak_ratio_of_limit"].as_f64();
+    let mem_limit = svc_m["memory"]["total_limit"].as_f64();
+    let restarts = facts["service"]["diagnostics"]["restarts_delta"]
+        .as_f64()
+        .map(|v| v.round() as i64)
+        .unwrap_or(0);
+    let oom = facts["service"]["oom_detected"].as_bool().unwrap_or(false);
+    let has_mock = d["counterexamples"]
+        .as_array()
+        .map(|arr| {
+            arr.iter().any(|ce| {
+                matches!(
+                    ce["code"].as_str(),
+                    Some("DEPENDENCY_MOCKED" | "ISOLATED_MOCK_DEPENDENCY")
+                )
+            })
+        })
+        .unwrap_or(false);
+    let zero_residue_ok = write_lc["residue_check"]["passed"]
+        .as_bool()
+        .unwrap_or(false)
+        && write_lc["residue_check"]["remaining"]
+            .as_i64()
+            .unwrap_or(-1)
+            == 0;
+    let steps_summary = facts["by_step"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let name = s["name"].as_str()?;
+                    let p95 = s["latency_ms"]["p95"].as_f64()?;
+                    Some(format!("{name} {p95:.1}ms"))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let hypotheses = d["hypotheses"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|h| h["code"].as_str().map(ToOwned::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let tuning = d["tuning_recommendations"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let cat = t["category"].as_str()?;
+                    let dir = t["direction"].as_str().unwrap_or("optimize");
+                    Some(format!("{cat} ({dir})"))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    ParsedSuiteScenario {
+        label,
+        sub_label,
+        service,
+        environment,
+        scenario,
+        run_id,
+        level,
+        verdict,
+        steady_rps,
+        planned_rps,
+        actual_reqs,
+        failed_reqs,
+        dropped_iters,
+        biz_ok_rate,
+        p95_ms,
+        e2e_p95_ms,
+        term_ok,
+        term_acc,
+        cpu_peak,
+        cpu_ratio,
+        cpu_limit,
+        mem_peak,
+        mem_ratio,
+        mem_limit,
+        restarts,
+        oom,
+        has_mock,
+        zero_residue_ok,
+        steps_summary,
+        hypotheses,
+        tuning,
+    }
+}
+
+struct SuiteAggregates {
+    status_key: &'static str,
+    scale_key: &'static str,
+    verified_count: usize,
+    total_requests: i64,
+    total_failed: i64,
+    overall_ok_rate: Option<f64>,
+    total_restarts: i64,
+    any_oom: bool,
+    mocked_count: usize,
+    zero_residue_count: usize,
+    unique_service: Option<String>,
+    unique_env: Option<String>,
+    quota: Option<(f64, f64)>,
+    max_cpu_peak: Option<f64>,
+    max_cpu_ratio: Option<f64>,
+    max_mem_peak: Option<f64>,
+    max_mem_ratio: Option<f64>,
+    max_verified_read_rps: Option<f64>,
+    max_verified_write_rps: Option<f64>,
+}
+
+fn aggregate_suite(items: &[ParsedSuiteScenario]) -> SuiteAggregates {
+    let mut services = BTreeSet::new();
+    let mut envs = BTreeSet::new();
+    let mut verified_count = 0usize;
+    let mut any_breach = false;
+    let mut total_requests = 0i64;
+    let mut total_failed = 0i64;
+    let mut total_restarts = 0i64;
+    let mut any_oom = false;
+    let mut mocked_count = 0usize;
+    let mut zero_residue_count = 0usize;
+    let mut quota: Option<(f64, f64)> = None;
+    let mut max_cpu_peak: Option<f64> = None;
+    let mut max_cpu_ratio: Option<f64> = None;
+    let mut max_mem_peak: Option<f64> = None;
+    let mut max_mem_ratio: Option<f64> = None;
+    let mut max_verified_read_rps: Option<f64> = None;
+    let mut max_verified_write_rps: Option<f64> = None;
+
+    for it in items {
+        services.insert(it.service.clone());
+        envs.insert(it.environment.clone());
+        if it.verdict == "verified_lower_bound" {
+            verified_count += 1;
+            if let Some(rps) = it.steady_rps {
+                if it.level == "L1" {
+                    max_verified_read_rps =
+                        Some(max_verified_read_rps.map_or(rps, |cur| cur.max(rps)));
+                } else {
+                    max_verified_write_rps =
+                        Some(max_verified_write_rps.map_or(rps, |cur| cur.max(rps)));
+                }
+            }
+        }
+        if it.verdict == "breached_criteria" {
+            any_breach = true;
+        }
+        total_requests += it.actual_reqs;
+        total_failed += it.failed_reqs;
+        total_restarts += it.restarts;
+        any_oom |= it.oom;
+        if it.has_mock {
+            mocked_count += 1;
+        }
+        if it.zero_residue_ok {
+            zero_residue_count += 1;
+        }
+        if quota.is_none() {
+            if let (Some(cl), Some(ml)) = (it.cpu_limit, it.mem_limit) {
+                quota = Some((cl, ml));
+            }
+        }
+        if let Some(c) = it.cpu_peak {
+            max_cpu_peak = Some(max_cpu_peak.map_or(c, |cur| cur.max(c)));
+        }
+        if let Some(cr) = it.cpu_ratio {
+            max_cpu_ratio = Some(max_cpu_ratio.map_or(cr, |cur| cur.max(cr)));
+        }
+        if let Some(m) = it.mem_peak {
+            max_mem_peak = Some(max_mem_peak.map_or(m, |cur| cur.max(m)));
+        }
+        if let Some(mr) = it.mem_ratio {
+            max_mem_ratio = Some(max_mem_ratio.map_or(mr, |cur| cur.max(mr)));
+        }
+    }
+
+    let overall_ok_rate = if total_requests > 0 {
+        Some(((total_requests - total_failed).max(0) as f64) / (total_requests as f64))
+    } else {
+        None
+    };
+    let status_key = if any_breach || total_failed > 0 || any_oom {
+        "bottlenecks"
+    } else if !items.is_empty() && verified_count == items.len() {
+        "all_verified"
+    } else if verified_count > 0 {
+        "core_verified"
+    } else {
+        "review"
+    };
+    let scale_key = if status_key == "bottlenecks" {
+        "fix"
+    } else if max_cpu_ratio.is_some_and(|r| r >= 0.80) || max_mem_ratio.is_some_and(|r| r >= 0.80) {
+        "watch"
+    } else {
+        "no_need"
+    };
+
+    SuiteAggregates {
+        status_key,
+        scale_key,
+        verified_count,
+        total_requests,
+        total_failed,
+        overall_ok_rate,
+        total_restarts,
+        any_oom,
+        mocked_count,
+        zero_residue_count,
+        unique_service: (services.len() == 1)
+            .then(|| services.into_iter().next().unwrap_or_default()),
+        unique_env: (envs.len() == 1).then(|| envs.into_iter().next().unwrap_or_default()),
+        quota,
+        max_cpu_peak,
+        max_cpu_ratio,
+        max_mem_peak,
+        max_mem_ratio,
+        max_verified_read_rps,
+        max_verified_write_rps,
+    }
+}
+
+pub fn build_suite_summary(
+    scenarios: &[SuiteScenarioInput<'_>],
+    options: &SuiteReportOptions,
+) -> Value {
+    let parsed: Vec<ParsedSuiteScenario> = scenarios.iter().map(parse_suite_scenario).collect();
+    let agg = aggregate_suite(&parsed);
+    let rows: Vec<Value> = parsed
+        .iter()
+        .map(|it| {
+            serde_json::json!({
+                "label": it.label,
+                "service": it.service,
+                "environment": it.environment,
+                "scenario": it.scenario,
+                "level": it.level,
+                "verdict": it.verdict,
+                "run": it.run_id,
+                "steady_rps": it.steady_rps,
+                "actual_requests": it.actual_reqs,
+                "failed_requests": it.failed_reqs,
+                "business_success_rate": it.biz_ok_rate,
+                "p95_ms": it.p95_ms,
+                "e2e_p95_ms": it.e2e_p95_ms,
+                "cpu_peak_cores": it.cpu_peak,
+                "cpu_limit_ratio": it.cpu_ratio,
+                "memory_peak_mib": it.mem_peak,
+                "memory_limit_ratio": it.mem_ratio,
+                "restarts_delta": it.restarts,
+                "oom_detected": it.oom,
+                "has_mock": it.has_mock,
+                "zero_residue_verified": it.zero_residue_ok,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "schema": 1,
+        "kind": "suite_summary",
+        "title": options.title,
+        "status": agg.status_key,
+        "scaling_advice": agg.scale_key,
+        "service": agg.unique_service,
+        "environment": agg.unique_env,
+        "scenario_count": parsed.len(),
+        "verified_count": agg.verified_count,
+        "total_requests": agg.total_requests,
+        "failed_requests": agg.total_failed,
+        "overall_success_rate": agg.overall_ok_rate,
+        "total_restarts": agg.total_restarts,
+        "oom_detected": agg.any_oom,
+        "max_cpu_peak_cores": agg.max_cpu_peak,
+        "max_cpu_limit_ratio": agg.max_cpu_ratio,
+        "max_memory_peak_mib": agg.max_mem_peak,
+        "max_memory_limit_ratio": agg.max_mem_ratio,
+        "max_verified_read_rps": agg.max_verified_read_rps,
+        "max_verified_write_rps": agg.max_verified_write_rps,
+        "prod_replicas": options.prod_replicas,
+        "user_rpm": options.user_rpm,
+        "mocked_scenarios": agg.mocked_count,
+        "zero_residue_scenarios": agg.zero_residue_count,
+        "scenarios": rows,
+    })
+}
+
+pub fn render_suite(scenarios: &[SuiteScenarioInput<'_>], options: &SuiteReportOptions) -> String {
+    render_suite_lang(scenarios, options, Lang::En)
+}
+
+pub fn render_suite_lang(
+    scenarios: &[SuiteScenarioInput<'_>],
+    options: &SuiteReportOptions,
+    lang: Lang,
+) -> String {
+    let parsed: Vec<ParsedSuiteScenario> = scenarios.iter().map(parse_suite_scenario).collect();
+    let agg = aggregate_suite(&parsed);
+    let multi_service = agg.unique_service.is_none();
+    let heading = options
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| i18n::suite_default_heading(agg.unique_service.as_deref(), lang));
+    let env_display = agg
+        .unique_env
+        .as_deref()
+        .unwrap_or_else(|| i18n::suite_rpt("multi_env", lang));
+    let subline = i18n::suite_subline(env_display, parsed.len(), agg.quota, lang);
+
+    let (status_tone, status_label, hero_tone) = match agg.status_key {
+        "all_verified" => ("ok", i18n::suite_rpt("status_all_ok", lang), "ok"),
+        "core_verified" => ("ok", i18n::suite_rpt("status_core_ok", lang), "ok"),
+        "bottlenecks" => ("bad", i18n::suite_rpt("status_bad", lang), "bad"),
+        _ => ("warn", i18n::suite_rpt("status_review", lang), "warn"),
+    };
+    let ok_pct = pct(agg.overall_ok_rate);
+    let cpu_summary = i18n::suite_cpu_cell(agg.max_cpu_peak, agg.max_cpu_ratio, lang);
+    let mem_summary = i18n::suite_mem_cell(agg.max_mem_peak, agg.max_mem_ratio);
+    let hero_title = i18n::suite_hero_title(agg.status_key, agg.verified_count, parsed.len(), lang);
+    let hero_lead = i18n::suite_hero_lead(agg.status_key, agg.verified_count, parsed.len(), lang);
+    let hero_desc = i18n::suite_hero_desc(
+        &hero_lead,
+        agg.total_requests,
+        &ok_pct,
+        agg.total_restarts,
+        &cpu_summary,
+        &mem_summary,
+        lang,
+    );
+    let card1_tone = if agg.verified_count > 0 { "ok" } else { "warn" };
+    let card1_value =
+        i18n::suite_capacity_value(agg.max_verified_read_rps, agg.max_verified_write_rps, lang);
+    let headline_rps = agg.max_verified_read_rps.or(agg.max_verified_write_rps);
+    let card1_detail =
+        i18n::suite_capacity_detail(headline_rps, options.prod_replicas, options.user_rpm, lang);
+
+    let card2_tone = if agg.any_oom {
+        "bad"
+    } else if agg.scale_key == "watch" {
+        "warn"
+    } else {
+        "ok"
+    };
+    let card2_value = i18n::suite_resource_value(&cpu_summary, &mem_summary, lang);
+    let card2_detail = i18n::suite_resource_detail(agg.total_restarts, agg.any_oom, lang);
+
+    let (card3_tone, card3_value) = match agg.scale_key {
+        "no_need" => ("ok", i18n::suite_rpt("scale_no_need", lang)),
+        "watch" => ("warn", i18n::suite_rpt("scale_watch", lang)),
+        _ => ("bad", i18n::suite_rpt("scale_fix", lang)),
+    };
+    let card3_detail = i18n::suite_stability_detail(&ok_pct, agg.total_failed, agg.scale_key, lang);
+    let hero_note = if agg.mocked_count > 0 {
+        i18n::suite_hero_mock_note(lang).to_string()
+    } else {
+        String::new()
+    };
+
+    let columns = vec![
+        TableCol {
+            label: i18n::suite_rpt("col_scenario", lang).to_string(),
+            numeric: false,
+        },
+        TableCol {
+            label: i18n::suite_rpt("col_load", lang).to_string(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::suite_rpt("col_success", lang).to_string(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::suite_rpt("col_latency", lang).to_string(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::suite_rpt("col_cpu", lang).to_string(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::suite_rpt("col_mem", lang).to_string(),
+            numeric: true,
+        },
+        TableCol {
+            label: i18n::suite_rpt("col_verdict", lang).to_string(),
+            numeric: false,
+        },
+    ];
+
+    let rows: Vec<SuiteRowView<'_>> = parsed
+        .iter()
+        .map(|it| {
+            let (vt, vl) = match it.verdict.as_str() {
+                "verified_lower_bound" => ("ok", i18n::suite_rpt("v_ok", lang)),
+                "breached_criteria" => ("bad", i18n::suite_rpt("v_breach", lang)),
+                "invalid_measurement" => ("warn", i18n::suite_rpt("v_capped", lang)),
+                _ => ("warn", i18n::suite_rpt("v_inconclusive", lang)),
+            };
+            let sub_label = if multi_service {
+                if it.sub_label.is_empty() {
+                    it.service.clone()
+                } else {
+                    format!("{} · {}", it.service, it.sub_label)
+                }
+            } else {
+                it.sub_label.clone()
+            };
+            let load_main = it
+                .steady_rps
+                .map(|r| format!("{r:.1} req/s"))
+                .unwrap_or_else(|| "—".to_string());
+            let load_sub = if it.actual_reqs > 0 {
+                i18n::suite_row_load_sub(it.actual_reqs, lang)
+            } else {
+                String::new()
+            };
+            let success_main = pct(it.biz_ok_rate);
+            let success_sub = match (it.term_ok, it.term_acc) {
+                (Some(ok), Some(acc)) if acc > 0 => i18n::suite_row_terminal_sub(ok, acc, lang),
+                _ => String::new(),
+            };
+            let latency_main = it
+                .p95_ms
+                .map(|ms| format!("{ms:.1} ms"))
+                .unwrap_or_else(|| "—".to_string());
+            let latency_sub = it
+                .e2e_p95_ms
+                .map(|ms| i18n::suite_row_e2e_sub(ms, lang))
+                .unwrap_or_default();
+            SuiteRowView {
+                label: it.label.clone(),
+                sub_label,
+                level: it.level.clone(),
+                load_main,
+                load_sub,
+                success_main,
+                success_sub,
+                latency_main,
+                latency_sub,
+                cpu_peak: i18n::suite_cpu_cell(it.cpu_peak, it.cpu_ratio, lang),
+                mem_peak: i18n::suite_mem_cell(it.mem_peak, it.mem_ratio),
+                verdict_tone: vt,
+                verdict_label: vl,
+            }
+        })
+        .collect();
+
+    let mut disclosures = Vec::new();
+    if agg.zero_residue_count > 0 {
+        disclosures.push(i18n::suite_disclosure_isolation(
+            agg.zero_residue_count,
+            lang,
+        ));
+    }
+    if agg.mocked_count > 0 {
+        disclosures.push(i18n::suite_disclosure_mocked(agg.mocked_count, lang));
+    }
+    if let Some(ext) =
+        i18n::suite_disclosure_extrapolation(options.prod_replicas, options.user_rpm, lang)
+    {
+        disclosures.push(ext);
+    }
+
+    let details: Vec<SuiteDetailView<'_>> = parsed
+        .iter()
+        .map(|it| {
+            let vt = match it.verdict.as_str() {
+                "verified_lower_bound" => "ok",
+                "breached_criteria" => "bad",
+                _ => "warn",
+            };
+            let planned_s = it
+                .planned_rps
+                .map(|r| format!("{r:.1}"))
+                .unwrap_or_else(|| "—".to_string());
+            let actual_s = it
+                .steady_rps
+                .map(|r| format!("{r:.1}"))
+                .unwrap_or_else(|| "—".to_string());
+            let meta_line = format!(
+                "run {} · plan {planned_s} req/s · actual {actual_s} req/s · dropped {} · failed {}",
+                if it.run_id.is_empty() {
+                    "-"
+                } else {
+                    it.run_id.as_str()
+                },
+                it.dropped_iters,
+                it.failed_reqs
+            );
+            SuiteDetailView {
+                label: it.label.clone(),
+                level: it.level.clone(),
+                verdict_tone: vt,
+                verdict_code: it.verdict.clone(),
+                meta_line,
+                steps_line: if it.steps_summary.len() >= 2 {
+                    it.steps_summary.join(" · ")
+                } else {
+                    String::new()
+                },
+                bottlenecks_line: it.hypotheses.join(", "),
+                tuning_line: it.tuning.join(", "),
+            }
+        })
+        .collect();
+
+    SuiteReportTemplate {
+        html_lang: lang.html_lang(),
+        title: format!("{BRAND} · {heading}"),
+        brand: BRAND,
+        header_tag: i18n::suite_rpt("header_tag", lang),
+        status_tone,
+        status_label,
+        heading,
+        subline,
+        part1_title: i18n::suite_rpt("part1_title", lang),
+        hero_tone,
+        hero_kicker: i18n::suite_rpt("hero_kicker", lang),
+        hero_title,
+        hero_desc,
+        card1_label: i18n::suite_rpt("card1_label", lang),
+        card1_tone,
+        card1_value,
+        card1_detail,
+        card2_label: i18n::suite_rpt("card2_label", lang),
+        card2_tone,
+        card2_value,
+        card2_detail,
+        card3_label: i18n::suite_rpt("card3_label", lang),
+        card3_tone,
+        card3_value,
+        card3_detail,
+        hero_note,
+        part2_title: i18n::suite_rpt("part2_title", lang),
+        columns,
+        rows,
+        part3_title: i18n::suite_rpt("part3_title", lang),
+        disclosures,
+        details_summary: i18n::suite_details_summary(parsed.len(), lang),
+        details_toggle: i18n::suite_rpt("detail_toggle", lang),
+        detail_steps_lbl: i18n::suite_rpt("detail_steps_lbl", lang),
+        detail_bn_lbl: i18n::suite_rpt("detail_bn_lbl", lang),
+        detail_tuning_lbl: i18n::suite_rpt("detail_tuning_lbl", lang),
+        details,
+        footer_note: i18n::suite_rpt("footer", lang),
+        footer_meta: format!("{} scenarios · {}", parsed.len(), agg.status_key),
+    }
+    .render()
+    .expect("Suite askama template rendering must not fail")
+}

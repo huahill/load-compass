@@ -21,7 +21,7 @@
 | `lc traces --execution <exec.json> (--kubeconfig <文件> --trace-namespace <ns> --trace-service <svc> \| --backend-url <url>) --out <目录>` | 只读拉取 Grafana Tempo / Jaeger / Zipkin 慢请求链路并聚合内部 Span | `0` 成功，`2` 权限/参数错误 |
 | `lc profile (--input <文件> \| --backend-url <URL> \| --kubeconfig <文件> ...) --out <目录>` | 解析离线 Pyroscope / `pprof -top` / 折叠栈火焰图或只读查询 Pyroscope 历史 CPU 热点 | `0` 成功，`2` 权限/参数错误 |
 | `lc diagnose --execution <exec.json> [--service <sum.json>] [--dep-service <规格>] [--dependencies <deps.json>] [--criteria <crit.json>] [--traces <traces.json>] [--profile <prof.json>] --out <目录>` | 纯离线对齐时间窗、六层排障、内部 Span 与 CPU 热点归因、冷启动提示与容量下界 | `0` verified_lower_bound，`3` 未达标/失真/证据不足，`2` 无效输入 |
-| `lc report (--diagnosis <diag.json> [--metrics <metrics.json>] \| --discovery <discovery.json>) --out <目录>` | 渲染零 JS 单文件离线 HTML 诊断报告或阶梯容量曲线与资源核定报告 | `0` 成功，`2` 无效输入 |
+| `lc report (--diagnosis [标签=]<diag.json>... [--metrics <metrics.json>] [--title <标题>] [--prod-replicas <N>] [--user-rpm <M>] \| --discovery <discovery.json>) --out <目录>` | 渲染零 JS 单文件离线 HTML 报告（单场景诊断、多场景综合汇报一页纸摘要或阶梯容量曲线与资源核定报告） | `0` 成功，`2` 无效输入 |
 | `lc compare --baseline <基线> --candidate <候选> [--mode regression\|scaling] --out <目录>` | 六维可比性前置门禁、回归判定与 `1 -> 2 -> N` 多副本扩展线性度审计 | `0` no_regression/scaling_linear，`3` 退化/亚线性/不可比，`2` 无效输入 |
 | `lc mcp` | 严格只读/离线的 stdio JSON-RPC 2.0 MCP Server（向 Agent 暴露 `lc_demo`/`lc_observe`/`lc_plan`/`lc_diagnose`/`lc_report`/`lc_compare`/`lc_profile`） | `0` 成功，`2` 错误 |
 

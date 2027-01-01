@@ -21,7 +21,8 @@ use crate::regression::{
     CompareMode,
 };
 use crate::report::{
-    render_comparison_lang, render_diagnosis_lang, render_discovery_lang, render_l0_lang,
+    build_suite_summary, render_comparison_lang, render_diagnosis_lang, render_discovery_lang,
+    render_l0_lang, render_suite_lang, SuiteReportOptions, SuiteScenarioInput,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -163,13 +164,21 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "lc_report",
-            "description": "Render a self-contained zero-JS offline HTML report from diagnosis.json or discovery.json.",
+            "description": "Render a self-contained zero-JS offline HTML report from diagnosis.json (single or multi-scenario executive suite) or discovery.json.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "diagnosis": { "type": "string", "description": "Offline diagnosis.json path (mutually exclusive with discovery)" },
+                    "diagnoses": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "List of diagnosis.json paths (optionally prefixed with `Label=path`) to aggregate into an executive summary report"
+                    },
                     "discovery": { "type": "string", "description": "Offline discovery.json path (mutually exclusive with diagnosis)" },
                     "metrics": { "type": "string", "description": "Optional metrics.json path (with diagnosis)" },
+                    "title": { "type": "string", "description": "Optional custom executive summary heading" },
+                    "prod_replicas": { "type": "integer", "description": "Optional production replica count for linear capacity reference" },
+                    "user_rpm": { "type": "number", "description": "Optional active operations per user per minute for concurrent user estimation" },
                     "out": { "type": "string", "description": "New output directory path (must not exist)" },
                     "lang": { "type": "string", "enum": ["en", "zh"] }
                 },
@@ -325,8 +334,67 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         "lc_report" => {
             let out = req_path(args, "out")?;
             let diag_path = opt_path(args, "diagnosis");
+            let diagnoses_list: Vec<String> = args
+                .get("diagnoses")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             let disc_path = opt_path(args, "discovery");
             let metrics_path = opt_path(args, "metrics");
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let prod_replicas = args
+                .get("prod_replicas")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok());
+            let user_rpm = args.get("user_rpm").and_then(|v| v.as_f64());
+            if prod_replicas == Some(0) {
+                return Err("prod_replicas must be greater than zero".into());
+            }
+            if user_rpm.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+                return Err("user_rpm must be a positive finite number".into());
+            }
+            if !diagnoses_list.is_empty() {
+                if diag_path.is_some() || disc_path.is_some() {
+                    return Err(
+                        "specify only one of 'diagnoses', 'diagnosis', or 'discovery'".into(),
+                    );
+                }
+                let mut loaded = Vec::with_capacity(diagnoses_list.len());
+                for raw in &diagnoses_list {
+                    let (label, path) = crate::cli::parse_labeled_diag_spec(raw);
+                    let diag = load_diagnosis(&path).map_err(|e| e.to_string())?;
+                    loaded.push((label, diag));
+                }
+                let inputs: Vec<SuiteScenarioInput<'_>> = loaded
+                    .iter()
+                    .map(|(label, diag)| SuiteScenarioInput {
+                        label: label.clone(),
+                        diagnosis: diag,
+                    })
+                    .collect();
+                let opts = SuiteReportOptions {
+                    title,
+                    prod_replicas,
+                    user_rpm,
+                };
+                let summary = build_suite_summary(&inputs, &opts);
+                let html = render_suite_lang(&inputs, &opts, lang);
+                create_out_dir(&out)?;
+                write_json(&out.join("suite.json"), &summary)?;
+                write_text(&out.join("report.html"), &html)?;
+                return Ok(json!({
+                    "status": summary["status"],
+                    "suite_path": out.join("suite.json"),
+                    "report_path": out.join("report.html"),
+                }));
+            }
             match (diag_path, disc_path) {
                 (Some(_), Some(_)) => {
                     Err("specify either 'diagnosis' or 'discovery', not both".into())
