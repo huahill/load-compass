@@ -26,7 +26,8 @@ use crate::regression::{
     CompareMode,
 };
 use crate::report::{
-    render_comparison_lang, render_diagnosis_lang, render_discovery_lang, render_l0_lang, BRAND,
+    build_suite_summary, render_comparison_lang, render_diagnosis_lang, render_discovery_lang,
+    render_l0_lang, render_suite_lang, SuiteReportOptions, SuiteScenarioInput, BRAND,
 };
 use crate::tracing::{collect_traces, traces_markdown_lang, TraceBackend, TraceCollectArgs};
 use clap::{Args, Parser, Subcommand};
@@ -557,15 +558,25 @@ enum Commands {
     Diagnose(Box<DiagnoseCmdArgs>),
     /// Render a self-contained zero-JS offline HTML report from diagnosis.json or discovery.json
     Report {
-        /// Offline diagnosis.json (mutually exclusive with --discovery)
+        /// Offline diagnosis.json (repeatable; pass 2+ to render an executive multi-scenario summary;
+        /// optionally prefix with a display label: `Label=path/to/diagnosis.json`)
         #[arg(long)]
-        diagnosis: Option<PathBuf>,
+        diagnosis: Vec<String>,
         /// Offline discovery.json from `lc discover` (renders stepped capacity curve & K8s sizing card)
         #[arg(long)]
         discovery: Option<PathBuf>,
         /// Optional metrics.json from the same run (for per-second sparklines with --diagnosis)
         #[arg(long)]
         metrics: Option<PathBuf>,
+        /// Optional custom report heading for executive multi-scenario summaries
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional production replica count for linear capacity reference in multi-scenario summaries
+        #[arg(long)]
+        prod_replicas: Option<u32>,
+        /// Optional active operations per user per minute for transparent concurrent-user estimation
+        #[arg(long)]
+        user_rpm: Option<f64>,
         /// New output directory (refuses existing paths)
         #[arg(long)]
         out: PathBuf,
@@ -749,8 +760,22 @@ where
             diagnosis,
             discovery,
             metrics,
+            title,
+            prod_replicas,
+            user_rpm,
             out,
-        } => cmd_report(diagnosis, discovery, metrics, out, lang),
+        } => cmd_report(
+            diagnosis,
+            discovery,
+            metrics,
+            SuiteReportOptions {
+                title,
+                prod_replicas,
+                user_rpm,
+            },
+            out,
+            lang,
+        ),
         Commands::Compare(args) => cmd_compare(*args, lang),
         Commands::Mcp => cmd_mcp(),
     }
@@ -1825,21 +1850,32 @@ fn cmd_diagnose(args: DiagnoseCmdArgs, lang: Lang) -> u8 {
 
 #[inline(never)]
 fn cmd_report(
-    diagnosis: Option<PathBuf>,
+    diagnoses: Vec<String>,
     discovery: Option<PathBuf>,
     metrics: Option<PathBuf>,
+    suite_opts: SuiteReportOptions,
     out: PathBuf,
     lang: Lang,
 ) -> u8 {
     if let Err(m) = ensure_new_out_dir(&out) {
         return cli_err(m);
     }
-    match (diagnosis, discovery) {
-        (Some(_), Some(_)) => cli_err("specify either --diagnosis or --discovery, not both"),
-        (None, None) => {
+    if let Some(rep) = suite_opts.prod_replicas {
+        if rep == 0 {
+            return cli_err("--prod-replicas must be greater than zero");
+        }
+    }
+    if let Some(rpm) = suite_opts.user_rpm {
+        if !rpm.is_finite() || rpm <= 0.0 {
+            return cli_err("--user-rpm must be a positive finite number");
+        }
+    }
+    match (diagnoses.as_slice(), discovery) {
+        ([_, ..], Some(_)) => cli_err("specify either --diagnosis or --discovery, not both"),
+        ([], None) => {
             cli_err("specify --diagnosis <diagnosis.json> or --discovery <discovery.json>")
         }
-        (None, Some(disc_path)) => {
+        ([], Some(disc_path)) => {
             if metrics.is_some() {
                 return cli_err("--metrics is only supported with --diagnosis");
             }
@@ -1867,7 +1903,12 @@ fn cmd_report(
             );
             0
         }
-        (Some(diag_path), None) => {
+        ([single], None)
+            if suite_opts.title.is_none()
+                && suite_opts.prod_replicas.is_none()
+                && suite_opts.user_rpm.is_none() =>
+        {
+            let (_, diag_path) = parse_labeled_diag_spec(single);
             let diag = match load_diagnosis(&diag_path) {
                 Ok(v) => v,
                 Err(_) => return cli_err("invalid report inputs or mismatched run ID"),
@@ -1910,7 +1951,57 @@ fn cmd_report(
             );
             0
         }
+        (many, None) => {
+            if metrics.is_some() {
+                return cli_err("--metrics is only supported with a single --diagnosis report");
+            }
+            let mut loaded: Vec<(Option<String>, Value)> = Vec::with_capacity(many.len());
+            for raw in many {
+                let (label, path) = parse_labeled_diag_spec(raw);
+                let diag = match load_diagnosis(&path) {
+                    Ok(v) => v,
+                    Err(e) => return cli_err(&format!("invalid diagnosis.json input: {e}")),
+                };
+                loaded.push((label, diag));
+            }
+            let inputs: Vec<SuiteScenarioInput<'_>> = loaded
+                .iter()
+                .map(|(label, diag)| SuiteScenarioInput {
+                    label: label.clone(),
+                    diagnosis: diag,
+                })
+                .collect();
+            let summary = build_suite_summary(&inputs, &suite_opts);
+            let html = render_suite_lang(&inputs, &suite_opts, lang);
+            if let Err(m) = create_out_dir(&out)
+                .and_then(|_| write_json_file(&out.join("suite.json"), &summary))
+                .and_then(|_| write_text_file(&out.join("report.html"), &html))
+            {
+                return cli_err(m);
+            }
+            let status = summary["status"].as_str().unwrap_or("review");
+            println!(
+                "{BRAND} SUITE · {status} · {}",
+                out.join("report.html").display()
+            );
+            0
+        }
     }
+}
+
+pub(crate) fn parse_labeled_diag_spec(raw: &str) -> (Option<String>, PathBuf) {
+    let direct = PathBuf::from(raw);
+    if direct.exists() {
+        return (None, direct);
+    }
+    if let Some((label, path)) = raw.split_once('=') {
+        let l = label.trim();
+        let p = path.trim();
+        if !l.is_empty() && !p.is_empty() {
+            return (Some(l.to_string()), PathBuf::from(p));
+        }
+    }
+    (None, direct)
 }
 
 #[inline(never)]
