@@ -7513,7 +7513,7 @@ fn suite_executive_report_multi_diagnosis_en_zh_and_mcp() {
             "arrival": {"steady_rps": 6.7, "actual_requests": 560, "dropped_iterations": 8, "arrival_ratio": 0.67},
             "business": {"request_success_rate": 1.0, "failed_requests": 0},
             "http": {"success_rate": 1.0, "failed_requests": 0, "observed_requests": 560},
-            "latency_ms": {"p50": 148.0, "p95": 264.6, "p99": 333.2, "max": 449.0, "observed": 560},
+            "latency_ms": {"p50": 148.0, "p95": 3240.4, "p99": 3697.5, "max": 4028.4, "observed": 560},
             "service": {
                 "oom_detected": false,
                 "diagnostics": {"restarts_delta": 0.0},
@@ -7526,7 +7526,13 @@ fn suite_executive_report_multi_diagnosis_en_zh_and_mcp() {
             "recovery": {}
         },
         "windows": {},
-        "criteria": {},
+        "criteria": {
+            "max_p95_latency_ms": 1000.0,
+            "max_service_cpu_limit_ratio": 0.85,
+            "max_service_memory_limit_ratio": 0.85,
+            "min_arrival_ratio": 0.95,
+            "min_business_success_rate": 1.0
+        },
         "gaps": [],
         "retest_plan": [],
         "counterexamples": [],
@@ -7580,6 +7586,36 @@ fn suite_executive_report_multi_diagnosis_en_zh_and_mcp() {
     assert!(html_en.contains("E2E 300/300"));
     assert!(html_en.contains("zero-residue"));
     assert!(html_en.contains("create 344.5ms"));
+    // Breached P95 (3240.4 > 1000) and CPU (91.5% > 85%) are highlighted in red; arrival shortfall in amber.
+    assert!(html_en.contains(r#"<strong class="suite-metric bad">3240.4 ms</strong>"#));
+    assert!(html_en.contains(r#"<span class="suite-metric bad">1.83C (91.5%)</span>"#));
+    assert!(html_en.contains(r#"<strong class="suite-metric warn">6.7 req/s</strong>"#));
+
+    // 1b. threshold_breached verdict maps to bottlenecks + bad badge.
+    let d4 = tmp.path().join("diag-breach.json");
+    let mut breach_doc = peak_doc.clone();
+    breach_doc["verdict"] = json!("threshold_breached");
+    fs::write(&d4, serde_json::to_string_pretty(&breach_doc).unwrap()).unwrap();
+    let out_breach = tmp.path().join("suite-breach");
+    assert_eq!(
+        run_from_args([
+            "lc",
+            "--lang",
+            "en",
+            "report",
+            "--diagnosis",
+            &format!("Read={}", d1.display()),
+            "--diagnosis",
+            &format!("Breached={}", d4.display()),
+            "--out",
+            out_breach.to_str().unwrap(),
+        ]),
+        0
+    );
+    let breach_json = read_json_file(&out_breach.join("suite.json"));
+    assert_eq!(breach_json["status"], "bottlenecks");
+    let html_breach = fs::read_to_string(out_breach.join("report.html")).unwrap();
+    assert!(html_breach.contains(r#"<span class="badge bad">Breached</span>"#));
 
     // 2. Custom title in ZH with XSS escaping check
     let out_zh = tmp.path().join("suite-zh");

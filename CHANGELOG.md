@@ -6,6 +6,14 @@ This file records notable changes to LoadCompass. It follows
 
 ## [Unreleased]
 
+### Changed
+
+- Multi-scenario executive summary reports (`templates/suite.html`) now highlight table metric cells against each scenario's `criteria` thresholds—marking breached P95 latency, business/terminal failure rates, CPU/memory limit overruns, and OOM in bold red (`bad`), and approaching limits or arrival-rate shortfalls in amber (`warn`).
+
+### Fixed
+
+- Fixed multi-scenario executive summary aggregation and badge mapping to recognize `threshold_breached` verdicts (matching `lc diagnose` output) as breached (`bad` / `bottlenecks`) instead of falling back to `inconclusive`.
+
 ## [0.4.1] - 2027-01-01
 
 ### Added
