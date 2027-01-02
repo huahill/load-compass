@@ -4206,12 +4206,17 @@ struct SuiteRowView<'a> {
     level: String,
     load_main: String,
     load_sub: String,
+    load_tone: &'a str,
     success_main: String,
     success_sub: String,
+    success_tone: &'a str,
     latency_main: String,
     latency_sub: String,
+    latency_tone: &'a str,
     cpu_peak: String,
+    cpu_tone: &'a str,
     mem_peak: String,
+    mem_tone: &'a str,
     verdict_tone: &'a str,
     verdict_label: &'a str,
 }
@@ -4282,11 +4287,17 @@ struct ParsedSuiteScenario {
     verdict: String,
     steady_rps: Option<f64>,
     planned_rps: Option<f64>,
+    arrival_ratio: Option<f64>,
     actual_reqs: i64,
     failed_reqs: i64,
     dropped_iters: i64,
     biz_ok_rate: Option<f64>,
     p95_ms: Option<f64>,
+    max_p95_ms: Option<f64>,
+    min_biz_ok_rate: f64,
+    min_arrival_ratio: f64,
+    max_cpu_ratio: f64,
+    max_mem_ratio: f64,
     e2e_p95_ms: Option<f64>,
     term_ok: Option<i64>,
     term_acc: Option<i64>,
@@ -4339,6 +4350,7 @@ fn parse_suite_scenario(input: &SuiteScenarioInput<'_>) -> ParsedSuiteScenario {
         .as_f64()
         .or_else(|| facts["planned"]["requests_per_second"].as_f64());
     let planned_rps = facts["planned"]["requests_per_second"].as_f64();
+    let arrival_ratio = facts["arrival"]["arrival_ratio"].as_f64();
     let actual_reqs = facts["arrival"]["actual_requests"]
         .as_i64()
         .or_else(|| facts["http"]["observed_requests"].as_i64())
@@ -4352,6 +4364,18 @@ fn parse_suite_scenario(input: &SuiteScenarioInput<'_>) -> ParsedSuiteScenario {
         .as_f64()
         .or_else(|| facts["http"]["success_rate"].as_f64());
     let p95_ms = facts["latency_ms"]["p95"].as_f64();
+    let criteria = &d["criteria"];
+    let max_p95_ms = criteria["max_p95_latency_ms"].as_f64();
+    let min_biz_ok_rate = criteria["min_business_success_rate"]
+        .as_f64()
+        .unwrap_or(1.0);
+    let min_arrival_ratio = criteria["min_arrival_ratio"].as_f64().unwrap_or(0.95);
+    let max_cpu_ratio = criteria["max_service_cpu_limit_ratio"]
+        .as_f64()
+        .unwrap_or(0.85);
+    let max_mem_ratio = criteria["max_service_memory_limit_ratio"]
+        .as_f64()
+        .unwrap_or(0.85);
     let write_lc = &facts["write_lifecycle"];
     let e2e_p95_ms = write_lc["completion_latency_ms"]["p95"].as_f64();
     let term_ok = write_lc["terminal_ok"].as_i64();
@@ -4430,11 +4454,17 @@ fn parse_suite_scenario(input: &SuiteScenarioInput<'_>) -> ParsedSuiteScenario {
         verdict,
         steady_rps,
         planned_rps,
+        arrival_ratio,
         actual_reqs,
         failed_reqs,
         dropped_iters,
         biz_ok_rate,
         p95_ms,
+        max_p95_ms,
+        min_biz_ok_rate,
+        min_arrival_ratio,
+        max_cpu_ratio,
+        max_mem_ratio,
         e2e_p95_ms,
         term_ok,
         term_acc,
@@ -4510,7 +4540,10 @@ fn aggregate_suite(items: &[ParsedSuiteScenario]) -> SuiteAggregates {
                 }
             }
         }
-        if it.verdict == "breached_criteria" {
+        if matches!(
+            it.verdict.as_str(),
+            "threshold_breached" | "breached_criteria"
+        ) {
             any_breach = true;
         }
         total_requests += it.actual_reqs;
@@ -4761,9 +4794,45 @@ pub fn render_suite_lang(
         .map(|it| {
             let (vt, vl) = match it.verdict.as_str() {
                 "verified_lower_bound" => ("ok", i18n::suite_rpt("v_ok", lang)),
-                "breached_criteria" => ("bad", i18n::suite_rpt("v_breach", lang)),
+                "threshold_breached" | "breached_criteria" => {
+                    ("bad", i18n::suite_rpt("v_breach", lang))
+                }
                 "invalid_measurement" => ("warn", i18n::suite_rpt("v_capped", lang)),
                 _ => ("warn", i18n::suite_rpt("v_inconclusive", lang)),
+            };
+            let load_tone = if it.dropped_iters > 0
+                || it.arrival_ratio.is_some_and(|r| r < it.min_arrival_ratio)
+            {
+                "warn"
+            } else {
+                ""
+            };
+            let success_tone = if it.failed_reqs > 0
+                || it
+                    .biz_ok_rate
+                    .is_some_and(|r| r + 1e-9 < it.min_biz_ok_rate)
+                || matches!((it.term_ok, it.term_acc), (Some(ok), Some(acc)) if acc > 0 && ok < acc)
+            {
+                "bad"
+            } else {
+                ""
+            };
+            let latency_tone = match (it.p95_ms, it.max_p95_ms) {
+                (Some(p95), Some(limit)) if limit > 0.0 && p95 > limit => "bad",
+                (Some(p95), Some(limit)) if limit > 0.0 && p95 >= limit * 0.80 => "warn",
+                _ => "",
+            };
+            let cpu_tone = match it.cpu_ratio {
+                Some(r) if r > it.max_cpu_ratio => "bad",
+                Some(r) if r >= it.max_cpu_ratio * 0.85 => "warn",
+                _ => "",
+            };
+            let mem_tone = if it.oom || it.mem_ratio.is_some_and(|r| r > it.max_mem_ratio) {
+                "bad"
+            } else if it.mem_ratio.is_some_and(|r| r >= it.max_mem_ratio * 0.85) {
+                "warn"
+            } else {
+                ""
             };
             let sub_label = if multi_service {
                 if it.sub_label.is_empty() {
@@ -4802,12 +4871,17 @@ pub fn render_suite_lang(
                 level: it.level.clone(),
                 load_main,
                 load_sub,
+                load_tone,
                 success_main,
                 success_sub,
+                success_tone,
                 latency_main,
                 latency_sub,
+                latency_tone,
                 cpu_peak: i18n::suite_cpu_cell(it.cpu_peak, it.cpu_ratio, lang),
+                cpu_tone,
                 mem_peak: i18n::suite_mem_cell(it.mem_peak, it.mem_ratio),
+                mem_tone,
                 verdict_tone: vt,
                 verdict_label: vl,
             }
@@ -4835,7 +4909,7 @@ pub fn render_suite_lang(
         .map(|it| {
             let vt = match it.verdict.as_str() {
                 "verified_lower_bound" => "ok",
-                "breached_criteria" => "bad",
+                "threshold_breached" | "breached_criteria" => "bad",
                 _ => "warn",
             };
             let planned_s = it
