@@ -807,12 +807,6 @@ details.sub-details[open] summary {
   padding: 1px 7px;
   vertical-align: middle;
 }
-.suite-cell-bad {
-  background: #fff5f5;
-}
-.suite-cell-warn {
-  background: #fffbeb;
-}
 .suite-metric.bad {
   color: #b42318;
   font-weight: 700;

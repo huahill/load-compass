@@ -57,26 +57,26 @@
           <br><small>{{ row.sub_label }}</small>
           {% endif %}
         </td>
-        <td class="num{% if !row.load_tone.is_empty() %} suite-cell-{{ row.load_tone }}{% endif %}">
+        <td class="num">
           <strong{% if !row.load_tone.is_empty() %} class="suite-metric {{ row.load_tone }}"{% endif %}>{{ row.load_main }}</strong>
           {% if !row.load_sub.is_empty() %}
           <br><small>{{ row.load_sub }}</small>
           {% endif %}
         </td>
-        <td class="num{% if !row.success_tone.is_empty() %} suite-cell-{{ row.success_tone }}{% endif %}">
+        <td class="num">
           <strong{% if !row.success_tone.is_empty() %} class="suite-metric {{ row.success_tone }}"{% endif %}>{{ row.success_main }}</strong>
           {% if !row.success_sub.is_empty() %}
           <br><small>{{ row.success_sub }}</small>
           {% endif %}
         </td>
-        <td class="num{% if !row.latency_tone.is_empty() %} suite-cell-{{ row.latency_tone }}{% endif %}">
+        <td class="num">
           <strong{% if !row.latency_tone.is_empty() %} class="suite-metric {{ row.latency_tone }}"{% endif %}>{{ row.latency_main }}</strong>
           {% if !row.latency_sub.is_empty() %}
           <br><small>{{ row.latency_sub }}</small>
           {% endif %}
         </td>
-        <td class="num{% if !row.cpu_tone.is_empty() %} suite-cell-{{ row.cpu_tone }}{% endif %}"><span{% if !row.cpu_tone.is_empty() %} class="suite-metric {{ row.cpu_tone }}"{% endif %}>{{ row.cpu_peak }}</span></td>
-        <td class="num{% if !row.mem_tone.is_empty() %} suite-cell-{{ row.mem_tone }}{% endif %}"><span{% if !row.mem_tone.is_empty() %} class="suite-metric {{ row.mem_tone }}"{% endif %}>{{ row.mem_peak }}</span></td>
+        <td class="num"><span{% if !row.cpu_tone.is_empty() %} class="suite-metric {{ row.cpu_tone }}"{% endif %}>{{ row.cpu_peak }}</span></td>
+        <td class="num"><span{% if !row.mem_tone.is_empty() %} class="suite-metric {{ row.mem_tone }}"{% endif %}>{{ row.mem_peak }}</span></td>
         <td><span class="badge {{ row.verdict_tone }}">{{ row.verdict_label }}</span></td>
       </tr>
       {% endfor %}
